@@ -18,6 +18,10 @@ pub const METHOD_SERVICE_START: &str = "service/start";
 pub const METHOD_SERVICE_STOP: &str = "service/stop";
 pub const METHOD_SERVICE_RESTART: &str = "service/restart";
 pub const METHOD_SERVICE_PERSIST: &str = "service/persist";
+pub const METHOD_REVIEW_LIST: &str = "review/list";
+pub const METHOD_REVIEW_DIFF: &str = "review/diff";
+pub const METHOD_REVIEW_ACCEPT: &str = "review/accept";
+pub const METHOD_REVIEW_TOSS: &str = "review/toss";
 pub const METHOD_EVENT: &str = "session/event";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -173,6 +177,24 @@ pub struct ServiceLogs {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRow {
+    pub id: String,
+    pub branch: String,
+    pub path: String,
+    pub base_ref: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewList {
+    pub reviews: Vec<ReviewRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewDiff {
+    pub diff: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerNotice {
     Assistant {
@@ -193,7 +215,10 @@ pub enum ServerNotice {
         text: String,
     },
     Tool {
+        id: String,
         text: String,
+        input: String,
+        output: String,
     },
     Service {
         id: String,

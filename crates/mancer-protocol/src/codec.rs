@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use crate::error::{CODE_INVALID, CODE_METHOD, CODE_PARAMS, CODE_PARSE, ProtocolError};
 use crate::message::{
     Decision, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
-    METHOD_PATHS, METHOD_PROMPT, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
+    METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
+    METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
     METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
     METHOD_THINKING, METHOD_THREADS, RequestId, ServerNotice, SessionId,
 };
@@ -91,6 +92,25 @@ pub enum ClientFrame {
         id: u64,
         session_id: SessionId,
         service_id: String,
+    },
+    ReviewList {
+        id: u64,
+        session_id: SessionId,
+    },
+    ReviewDiff {
+        id: u64,
+        session_id: SessionId,
+        review_id: String,
+    },
+    ReviewAccept {
+        id: u64,
+        session_id: SessionId,
+        review_id: String,
+    },
+    ReviewToss {
+        id: u64,
+        session_id: SessionId,
+        review_id: String,
     },
     Reject {
         id: Option<u64>,
@@ -404,6 +424,50 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 message,
             },
         },
+        METHOD_REVIEW_LIST => match session_params(&params) {
+            Ok(session_id) => ClientFrame::ReviewList { id, session_id },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_REVIEW_DIFF => match review_id_params(&params) {
+            Ok((session_id, review_id)) => ClientFrame::ReviewDiff {
+                id,
+                session_id,
+                review_id,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_REVIEW_ACCEPT => match review_id_params(&params) {
+            Ok((session_id, review_id)) => ClientFrame::ReviewAccept {
+                id,
+                session_id,
+                review_id,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_REVIEW_TOSS => match review_id_params(&params) {
+            Ok((session_id, review_id)) => ClientFrame::ReviewToss {
+                id,
+                session_id,
+                review_id,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
         METHOD_SERVICE_PERSIST => match service_id_params(&params) {
             Ok((session_id, service_id)) => ClientFrame::ServicePersist {
                 id,
@@ -491,6 +555,23 @@ fn path_params(params: &Value) -> Result<(SessionId, String), String> {
         return Err("invalid path query".to_string());
     }
     Ok((session_id, query))
+}
+
+fn review_id_params(params: &Value) -> Result<(SessionId, String), String> {
+    let session_id = session_params(params)?;
+    let review_id = required_str(params, "id")?;
+    if !valid_review_id(&review_id) {
+        return Err("invalid review id".to_string());
+    }
+    Ok((session_id, review_id))
+}
+
+fn valid_review_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
 }
 
 fn service_id_params(params: &Value) -> Result<(SessionId, String), String> {

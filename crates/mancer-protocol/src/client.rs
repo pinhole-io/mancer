@@ -14,10 +14,12 @@ use crate::codec::{ServerLine, decode_server_line, encode_request, read_frame, w
 use crate::error::ProtocolError;
 use crate::message::{
     Decision, METHOD_DECIDE, METHOD_DELETE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS,
-    METHOD_PROMPT, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
+    METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
+    METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
     METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
-    METHOD_THINKING, METHOD_THREADS, ModelList, OpenedThread, PathList, RequestId, ServerNotice,
-    ServiceList, ServiceLogs, ServiceStatus, SessionId, ThreadList, ThreadRow,
+    METHOD_THINKING, METHOD_THREADS, ModelList, OpenedThread, PathList, RequestId, ReviewDiff,
+    ReviewList, ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId,
+    ThreadList, ThreadRow,
 };
 
 enum Pending {
@@ -239,6 +241,42 @@ impl Client {
         self.call(
             METHOD_SERVICE_RESTART,
             json!({ "session_id": session.as_str(), "service_id": service_id }),
+        )?;
+        Ok(())
+    }
+
+    pub fn reviews(&self, session: &SessionId) -> Result<Vec<ReviewRow>, ProtocolError> {
+        let value = self.call(
+            METHOD_REVIEW_LIST,
+            json!({ "session_id": session.as_str() }),
+        )?;
+        let list: ReviewList = serde_json::from_value(value)
+            .map_err(|source| ProtocolError::Json(source.to_string()))?;
+        Ok(list.reviews)
+    }
+
+    pub fn review_diff(&self, session: &SessionId, id: &str) -> Result<String, ProtocolError> {
+        let value = self.call(
+            METHOD_REVIEW_DIFF,
+            json!({ "session_id": session.as_str(), "id": id }),
+        )?;
+        let diff: ReviewDiff = serde_json::from_value(value)
+            .map_err(|source| ProtocolError::Json(source.to_string()))?;
+        Ok(diff.diff)
+    }
+
+    pub fn review_accept(&self, session: &SessionId, id: &str) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_REVIEW_ACCEPT,
+            json!({ "session_id": session.as_str(), "id": id }),
+        )?;
+        Ok(())
+    }
+
+    pub fn review_toss(&self, session: &SessionId, id: &str) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_REVIEW_TOSS,
+            json!({ "session_id": session.as_str(), "id": id }),
         )?;
         Ok(())
     }
@@ -506,7 +544,11 @@ mod tests {
                 | ClientFrame::ServiceStart { id, .. }
                 | ClientFrame::ServiceStop { id, .. }
                 | ClientFrame::ServiceRestart { id, .. }
-                | ClientFrame::ServicePersist { id, .. } => {
+                | ClientFrame::ServicePersist { id, .. }
+                | ClientFrame::ReviewList { id, .. }
+                | ClientFrame::ReviewDiff { id, .. }
+                | ClientFrame::ReviewAccept { id, .. }
+                | ClientFrame::ReviewToss { id, .. } => {
                     write_frame(
                         &mut write,
                         &encode_error(Some(id), CODE_METHOD, "unknown method")?,

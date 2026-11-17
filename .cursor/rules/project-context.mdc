@@ -1,0 +1,36 @@
+---
+description: Mancer daemon, protocol, Lua, and GPL client boundaries
+alwaysApply: true
+---
+
+# mancer
+
+Chief-of-staff slice at `projects/mancer/`.
+
+## Boundary
+
+- `mancer-protocol` is MIT. The client and the daemon both use it.
+- `mancer-ui` is GPL-3.0-only. It depends on `mancer-protocol` and `gpui` only.
+- `mancer-acp`, `mancer-stub-agent`, `mancer-lua`, and `mancer-daemon` are closed.
+- Do not add a dependency from `mancer-ui` to a closed crate.
+
+## Runtime
+
+- `mancerd` owns the Unix socket, one session, the Lua state, and the agent process.
+- The socket path is `$XDG_RUNTIME_DIR/mancer/mancerd.sock`, or `~/.mancer/mancerd.sock`.
+- The directory mode is `0700`. There is no TCP listener.
+- The only agent this slice spawns is `mancer-stub-agent`.
+- The agent argv is a program plus arguments. The daemon does not use a shell.
+
+## Lua
+
+- Config lives in `config.lua`. Middleware lives in `middleware/*.lua`.
+- Host functions are `mancer.memory`, `mancer.log`, and `mancer.kv`.
+- `command` rules are Rust regexes. A Lua `%` escape becomes a regex escape.
+- `fallback = "chief"` fails at load. The chief is a later milestone.
+- Hook budgets: 200 ms for `on_prompt` and `on_turn_end`, 50 ms for `on_update`.
+
+## Docs
+
+- `docs/design.md` is the product brief.
+- `docs/protocol.md` is the local socket spec.

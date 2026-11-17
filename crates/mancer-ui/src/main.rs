@@ -21,8 +21,8 @@ use gpui::{
     px, size,
 };
 use mancer_protocol::{
-    Client, Decision, LineRole, ModelList, OpenedThread, PermissionRequest, ServerNotice,
-    ServiceStatus, SessionId, ThreadRow, default_socket_path,
+    Client, Decision, LineRole, ModelList, OpenedThread, PermissionRequest, ReviewRow,
+    ServerNotice, ServiceStatus, SessionId, ThreadRow, default_socket_path,
 };
 use mention::{Mention, active_mention, insert_mention, short_age};
 
@@ -180,12 +180,18 @@ struct Desk {
     services: Vec<ServiceStatus>,
     service_id: Option<String>,
     service_logs: String,
+    reviews: Vec<ReviewRow>,
+    review_id: Option<String>,
+    review_diff: String,
+    review_error: String,
     trace_open: bool,
     path_query: Option<String>,
     mention: Option<Mention>,
     lines: Vec<Entry>,
     tools: ToolFace,
     tool_open: Option<usize>,
+    open_tool: Option<String>,
+    agent_open: Option<(usize, String)>,
     pending: Option<PermissionRequest>,
     held: String,
     deciding: bool,
@@ -193,12 +199,28 @@ struct Desk {
     phase: u8,
 }
 
+struct ToolCard {
+    id: String,
+    title: String,
+    input: String,
+    output: String,
+}
+
+fn plain_tool(title: &str) -> Entry {
+    Entry::Tool(ToolCard {
+        id: String::new(),
+        title: title.to_string(),
+        input: String::new(),
+        output: String::new(),
+    })
+}
+
 enum Entry {
     User(String),
     Note(SharedString),
     Reply(String),
     Thinking(String),
-    Tool(String),
+    Tool(ToolCard),
 }
 
 impl Desk {
@@ -223,12 +245,18 @@ impl Desk {
             services: Vec::new(),
             service_id: None,
             service_logs: String::new(),
+            reviews: Vec::new(),
+            review_id: None,
+            review_diff: String::new(),
+            review_error: String::new(),
             trace_open: false,
             path_query: None,
             mention: None,
             lines: Vec::new(),
             tools: ToolFace::new(),
             tool_open: None,
+            open_tool: None,
+            agent_open: None,
             pending: None,
             held: String::new(),
             deciding: false,
@@ -388,6 +416,27 @@ impl Desk {
         self.link.service_restart(id);
     }
 
+    fn show_review(&mut self, id: String) {
+        if self.review_id.as_deref() == Some(id.as_str()) {
+            self.review_id = None;
+            self.review_diff.clear();
+            self.review_error.clear();
+            return;
+        }
+        self.review_id = Some(id.clone());
+        self.review_diff.clear();
+        self.review_error.clear();
+        self.link.review_diff(id);
+    }
+
+    fn accept_review(&mut self, id: String) {
+        self.link.review_accept(id);
+    }
+
+    fn toss_review(&mut self, id: String) {
+        self.link.review_toss(id);
+    }
+
     fn toggle_trace(&mut self) {
         self.trace_open = !self.trace_open;
     }
@@ -437,9 +486,40 @@ impl Desk {
                         self.paths = paths;
                     }
                 }
-                Note::CallFailed(message) => self.push_note(message),
+                Note::CallFailed(message) => {
+                    if message == "this agent has no threads" {
+                        self.status = message.into();
+                    } else {
+                        self.push_note(message);
+                    }
+                }
                 Note::Deleted { id, opened } => self.deleted(id, opened),
                 Note::Services(rows) => self.services = rows,
+                Note::Reviews(rows) => {
+                    if self
+                        .review_id
+                        .as_ref()
+                        .is_some_and(|id| !rows.iter().any(|row| &row.id == id))
+                    {
+                        self.review_id = None;
+                        self.review_diff.clear();
+                    }
+                    if self.review_id.is_none() {
+                        self.review_error.clear();
+                    }
+                    self.reviews = rows;
+                }
+                Note::ReviewDiff { id, text } => {
+                    if self.review_id.as_deref() == Some(id.as_str()) {
+                        self.review_diff = text;
+                        self.review_error.clear();
+                    }
+                }
+                Note::ReviewFailed { id, message } => {
+                    if id.is_empty() || self.review_id.as_deref() == Some(id.as_str()) {
+                        self.review_error = message;
+                    }
+                }
                 Note::ServiceLogs { id, text } => {
                     if self.service_id.as_deref() == Some(id.as_str()) {
                         self.service_logs = text;
@@ -468,11 +548,16 @@ impl Desk {
                 append_thinking(&mut self.lines, self.sending, &text);
                 self.trim_lines();
             }
-            ServerNotice::Tool { text } => {
-                if text.is_empty() {
+            ServerNotice::Tool {
+                id,
+                text,
+                input,
+                output,
+            } => {
+                if text.is_empty() && input.is_empty() && output.is_empty() {
                     return;
                 }
-                self.push_tool(text);
+                self.push_tool(id, text, input, output);
             }
             ServerNotice::PermissionRequested { request } => {
                 self.pending = Some(request);
@@ -569,7 +654,7 @@ impl Desk {
                 LineRole::User => Entry::User(line.text),
                 LineRole::Assistant => Entry::Reply(line.text),
                 LineRole::Thinking => Entry::Thinking(line.text),
-                LineRole::Tool => Entry::Tool(line.text),
+                LineRole::Tool => plain_tool(&line.text),
             })
             .collect();
         self.tools.clear();
@@ -612,12 +697,48 @@ impl Desk {
         self.trim_lines();
     }
 
-    fn push_tool(&mut self, text: String) {
+    fn push_tool(&mut self, id: String, title: String, input: String, output: String) {
+        if !id.is_empty() {
+            for entry in self.lines.iter_mut().rev() {
+                let Entry::Tool(card) = entry else {
+                    continue;
+                };
+                if card.id != id {
+                    continue;
+                }
+                if !title.is_empty() {
+                    card.title = title;
+                }
+                if !input.is_empty() {
+                    card.input = input;
+                }
+                if !output.is_empty() {
+                    card.output = output;
+                }
+                return;
+            }
+        }
         let group = tool_group_start(&self.lines);
-        self.lines.push(Entry::Tool(text));
-        let latest = self.lines.len() - 1;
-        self.tools.note(group, latest);
+        let titled = if title.is_empty() { id.clone() } else { title };
+        self.lines.push(Entry::Tool(ToolCard {
+            id: id.clone(),
+            title: titled,
+            input,
+            output,
+        }));
+        if id.is_empty() {
+            let latest = self.lines.len() - 1;
+            self.tools.note(group, latest);
+        }
         self.trim_lines();
+    }
+
+    fn toggle_card(&mut self, id: String) {
+        self.open_tool = if self.open_tool.as_deref() == Some(id.as_str()) {
+            None
+        } else {
+            Some(id)
+        };
     }
 
     fn toggle_tools(&mut self, start: usize) {
@@ -625,6 +746,18 @@ impl Desk {
             None
         } else {
             Some(start)
+        };
+    }
+
+    fn toggle_agent(&mut self, start: usize, name: String) {
+        self.agent_open = if self
+            .agent_open
+            .as_ref()
+            .is_some_and(|(at, open)| *at == start && open == &name)
+        {
+            None
+        } else {
+            Some((start, name))
         };
     }
 
@@ -638,6 +771,8 @@ impl Desk {
             self.lines.drain(0..extra);
             self.tools.clear();
             self.tool_open = None;
+            self.open_tool = None;
+            self.agent_open = None;
         }
     }
 }
@@ -728,10 +863,23 @@ impl Render for Desk {
                     None => transcript,
                 },
                 Block::Tools { start, items } => {
-                    let shown = self.tools.label_at(start, items.len());
-                    let open = self.tool_open == Some(start);
-                    transcript.child(tool_menu(cx, start, &items, shown, open))
+                    let agents = agent_rows(&items);
+                    if agents.len() > 1 {
+                        let open = self.agent_open.clone();
+                        transcript.child(agent_board(cx, start, &agents, open.as_ref()))
+                    } else {
+                        let shown = self.tools.label_at(start, items.len());
+                        let open = self.tool_open == Some(start);
+                        transcript.child(tool_menu(cx, start, &items, shown, open))
+                    }
                 }
+                Block::Card(index) => match self.lines.get(index) {
+                    Some(Entry::Tool(card)) => {
+                        let open = self.open_tool.as_deref() == Some(card.id.as_str());
+                        transcript.child(tool_card(cx, card, open))
+                    }
+                    _ => transcript,
+                },
             };
         }
         if show_wait {
@@ -829,6 +977,12 @@ impl Render for Desk {
                     logs: &self.service_logs,
                     trace: self.trace_open,
                 },
+                ReviewView {
+                    rows: &self.reviews,
+                    open: self.review_id.as_deref(),
+                    diff: &self.review_diff,
+                    error: &self.review_error,
+                },
             ))
             .child(resize_handle())
             .child(main);
@@ -861,6 +1015,7 @@ fn rail(
     search: Entity<Composer>,
     width: f32,
     services: ServiceView<'_>,
+    reviews: ReviewView<'_>,
 ) -> impl IntoElement {
     let mut list = div()
         .id("threads")
@@ -910,7 +1065,159 @@ fn rail(
         .py_3()
         .child(div().px_2().child(search))
         .child(list)
+        .child(review_pane(cx, reviews))
         .child(service_pane(cx, services))
+}
+
+struct ReviewView<'a> {
+    rows: &'a [ReviewRow],
+    open: Option<&'a str>,
+    diff: &'a str,
+    error: &'a str,
+}
+
+fn review_pane(cx: &mut Context<Desk>, reviews: ReviewView<'_>) -> impl IntoElement {
+    let ReviewView {
+        rows,
+        open,
+        diff,
+        error,
+    } = reviews;
+    let mut pane = div()
+        .id("reviews")
+        .flex_shrink_0()
+        .max_h(px(220.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .px_2()
+        .pt_2()
+        .border_t_1()
+        .border_color(style::border())
+        .child(div().text_xs().text_color(style::muted()).child("Review"));
+    if rows.is_empty() && error.is_empty() {
+        return pane.child(
+            div()
+                .text_xs()
+                .text_color(style::muted())
+                .child("No reviews."),
+        );
+    }
+    if rows.is_empty() && !error.is_empty() {
+        return pane.child(
+            div()
+                .text_xs()
+                .text_color(style::danger())
+                .child(error.to_string()),
+        );
+    }
+    for review in rows {
+        let id = review.id.clone();
+        let title: SharedString = review.branch.clone().into();
+        let row_id: SharedString = format!("review-{id}").into();
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(style::border())
+            .bg(style::raised())
+            .child(
+                div()
+                    .id(row_id)
+                    .flex()
+                    .items_center()
+                    .min_w(px(0.))
+                    .px_1()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|row| row.bg(style::row_hover()))
+                    .child(div().flex_1().min_w(px(0.)).child(title))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |desk, _, _, cx| {
+                            desk.show_review(id.clone());
+                            cx.notify();
+                        }),
+                    ),
+            );
+        if open == Some(review.id.as_str()) {
+            let accept_id = review.id.clone();
+            let toss_id = review.id.clone();
+            card = card.child(review_diff_body(&review.id, diff));
+            if !error.is_empty() {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(style::danger())
+                        .child(error.to_string()),
+                );
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(style::border())
+                    .pt_1()
+                    .child(style::menu_row(
+                        SharedString::from(format!("accept-{}", review.id)),
+                        "Accept".into(),
+                        cx.listener(move |desk, _, _, cx| {
+                            desk.accept_review(accept_id.clone());
+                            cx.notify();
+                        }),
+                    ))
+                    .child(style::menu_row(
+                        SharedString::from(format!("toss-{}", review.id)),
+                        "Toss".into(),
+                        cx.listener(move |desk, _, _, cx| {
+                            desk.toss_review(toss_id.clone());
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+        pane = pane.child(card);
+    }
+    pane
+}
+
+fn review_diff_body(id: &str, text: &str) -> AnyElement {
+    let mut body = div()
+        .id(SharedString::from(format!("review-diff-{id}")))
+        .max_h(px(160.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .bg(style::chip())
+        .px_2()
+        .py_1()
+        .text_xs()
+        .text_color(style::text());
+    if text.is_empty() {
+        body = body.child(div().child("(empty)".to_string()));
+    } else {
+        for (index, line) in text.lines().enumerate() {
+            let shown = if line.is_empty() {
+                " ".to_string()
+            } else {
+                line.to_string()
+            };
+            body = body.child(
+                div()
+                    .id(SharedString::from(format!("review-line-{id}-{index}")))
+                    .child(shown),
+            );
+        }
+    }
+    body.into_any_element()
 }
 
 fn service_pane(cx: &mut Context<Desk>, services: ServiceView<'_>) -> impl IntoElement {
@@ -1505,11 +1812,12 @@ impl ToolFace {
 enum Block {
     Line(usize),
     Tools { start: usize, items: Vec<String> },
+    Card(usize),
 }
 
 fn tool_group_start(lines: &[Entry]) -> usize {
     let mut index = lines.len();
-    while index > 0 && matches!(lines[index - 1], Entry::Tool(_)) {
+    while index > 0 && matches!(&lines[index - 1], Entry::Tool(card) if card.id.is_empty()) {
         index -= 1;
     }
     index
@@ -1519,15 +1827,23 @@ fn transcript_blocks(lines: &[Entry]) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut index = 0;
     while index < lines.len() {
-        if let Entry::Tool(text) = &lines[index] {
+        if let Entry::Tool(card) = &lines[index] {
+            if !card.id.is_empty() {
+                blocks.push(Block::Card(index));
+                index += 1;
+                continue;
+            }
             let start = index;
-            let mut items = vec![text.clone()];
+            let mut items = vec![card.title.clone()];
             index += 1;
             while index < lines.len() {
                 let Entry::Tool(next) = &lines[index] else {
                     break;
                 };
-                items.push(next.clone());
+                if !next.id.is_empty() {
+                    break;
+                }
+                items.push(next.title.clone());
                 index += 1;
             }
             blocks.push(Block::Tools { start, items });
@@ -1596,6 +1912,270 @@ fn tool_menu(
     column.into_any_element()
 }
 
+struct AgentRow {
+    name: String,
+    summary: String,
+    tools: Vec<String>,
+}
+
+fn agent_rows(items: &[String]) -> Vec<AgentRow> {
+    let mut rows = Vec::new();
+    for text in items {
+        if let Some(names) = text.strip_prefix("Spawn: ") {
+            note_agent(&mut rows, "Harn", text, text);
+            for name in names.split(", ") {
+                let name = name.trim();
+                if !name.is_empty() {
+                    note_new_agent(&mut rows, name);
+                }
+            }
+        } else if parent_tool(text) {
+            note_agent(&mut rows, "Harn", text, text);
+        } else if let Some((name, action)) = text.split_once(": ") {
+            let name = name.trim();
+            let action = action.trim();
+            if !name.is_empty() && !action.is_empty() {
+                note_agent(&mut rows, name, action, text);
+            } else {
+                note_agent(&mut rows, "Harn", text, text);
+            }
+        } else {
+            note_agent(&mut rows, "Harn", text, text);
+        }
+    }
+    rows
+}
+
+fn parent_tool(text: &str) -> bool {
+    matches!(
+        text,
+        "List agents"
+            | "Wait for agents"
+            | "Agent status"
+            | "Agent log"
+            | "Cancel agent"
+            | "Agents"
+            | "Spawn agents"
+    )
+}
+
+fn note_agent(rows: &mut Vec<AgentRow>, name: &str, summary: &str, tool: &str) {
+    if let Some(row) = rows.iter_mut().find(|row| row.name == name) {
+        row.summary = summary.to_string();
+        row.tools.push(tool.to_string());
+        return;
+    }
+    rows.push(AgentRow {
+        name: name.to_string(),
+        summary: summary.to_string(),
+        tools: vec![tool.to_string()],
+    });
+}
+
+fn note_new_agent(rows: &mut Vec<AgentRow>, name: &str) {
+    if rows.iter().any(|row| row.name == name) {
+        return;
+    }
+    rows.push(AgentRow {
+        name: name.to_string(),
+        summary: "Starting".to_string(),
+        tools: Vec::new(),
+    });
+}
+
+fn agent_board(
+    cx: &mut Context<Desk>,
+    start: usize,
+    agents: &[AgentRow],
+    open: Option<&(usize, String)>,
+) -> AnyElement {
+    let mut column = div().flex().flex_col().gap_1();
+    for agent in agents {
+        let shown = open.is_some_and(|(at, name)| *at == start && name == &agent.name);
+        let mark = if shown { "▾" } else { "▸" };
+        let name = agent.name.clone();
+        let toggle_name = name.clone();
+        let summary: SharedString = agent.summary.clone().into();
+        column = column.child(
+            div()
+                .id(SharedString::from(format!("agent-{start}-{name}")))
+                .flex()
+                .items_center()
+                .gap_2()
+                .max_w(px(640.))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(style::chip())
+                .cursor_pointer()
+                .hover(|row| row.bg(style::row_hover()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_sm()
+                        .text_color(style::text())
+                        .child(format!("{mark}  {name}")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_sm()
+                        .text_color(style::muted())
+                        .truncate()
+                        .child(summary),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |desk, _, _, cx| {
+                        desk.toggle_agent(start, toggle_name.clone());
+                        cx.notify();
+                    }),
+                ),
+        );
+        if shown && !agent.tools.is_empty() {
+            let mut list = div()
+                .id(SharedString::from(format!("agent-tools-{start}-{name}")))
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pl_3();
+            for text in &agent.tools {
+                list = list.child(
+                    div()
+                        .text_sm()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(style::chip())
+                        .text_color(style::muted())
+                        .child(text.clone()),
+                );
+            }
+            column = column.child(list);
+        }
+    }
+    column.into_any_element()
+}
+
+fn tool_card(cx: &mut Context<Desk>, card: &ToolCard, open: bool) -> AnyElement {
+    let mark = if open { "▾" } else { "▸" };
+    let id = card.id.clone();
+    let mut column = div()
+        .w_full()
+        .max_w(px(640.))
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap_1();
+    if open {
+        column = column
+            .rounded_md()
+            .border_1()
+            .border_color(style::border())
+            .bg(style::canvas())
+            .p_1();
+    }
+    column = column.child(
+        div()
+            .id(SharedString::from(format!("tool-card-{id}")))
+            .w_full()
+            .min_w(px(0.))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(style::chip())
+            .text_sm()
+            .text_color(style::text())
+            .cursor_pointer()
+            .hover(|row| row.bg(style::row_hover()))
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .whitespace_normal()
+                    .child(format!("{mark}  {}", card.title)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |desk, _, _, cx| {
+                    desk.toggle_card(id.clone());
+                    cx.notify();
+                }),
+            ),
+    );
+    if open {
+        column = column.child(tool_section(&card.id, "input", "Raw Input", &card.input));
+        column = column.child(tool_section(&card.id, "output", "Output", &card.output));
+    }
+    column.into_any_element()
+}
+
+fn tool_section(card_id: &str, kind: &str, label: &str, text: &str) -> AnyElement {
+    let lines = tool_text_lines(text);
+    let mut body = div()
+        .id(SharedString::from(format!("tool-{kind}-{card_id}")))
+        .w_full()
+        .min_w(px(0.))
+        .max_h(px(180.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .bg(style::chip())
+        .px_2()
+        .py_1()
+        .text_xs()
+        .text_color(style::text());
+    for (index, line) in lines.iter().enumerate() {
+        body = body.child(
+            div()
+                .id(SharedString::from(format!(
+                    "tool-{kind}-line-{card_id}-{index}"
+                )))
+                .w_full()
+                .min_w(px(0.))
+                .whitespace_normal()
+                .child(line.clone()),
+        );
+    }
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(style::muted())
+                .child(label.to_string()),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+/// One layout line per source line.
+///
+/// A single text child does not grow when the string contains newlines, so the
+/// tail paints outside the card.
+fn tool_text_lines(text: &str) -> Vec<String> {
+    let source = if text.is_empty() { "(empty)" } else { text };
+    source
+        .split('\n')
+        .map(|line| {
+            if line.is_empty() {
+                " ".to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
+}
+
 fn tool_caption(text: &str, count: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut caption: String = flat.chars().take(96).collect();
@@ -1630,14 +2210,14 @@ fn draw_entry(entry: &Entry) -> AnyElement {
             .gap_1()
             .children(text.lines().map(|line| div().child(line.to_string())))
             .into_any_element(),
-        Entry::Tool(text) => div()
+        Entry::Tool(card) => div()
             .text_sm()
             .px_2()
             .py_1()
             .rounded_md()
             .bg(style::chip())
             .text_color(style::muted())
-            .child(text.clone())
+            .child(card.title.clone())
             .into_any_element(),
     }
 }
@@ -1712,6 +2292,15 @@ enum Note {
         id: String,
         text: String,
     },
+    Reviews(Vec<ReviewRow>),
+    ReviewDiff {
+        id: String,
+        text: String,
+    },
+    ReviewFailed {
+        id: String,
+        message: String,
+    },
 }
 
 #[derive(Clone)]
@@ -1733,6 +2322,9 @@ enum Command {
     ServiceLogs(String),
     ServiceStop(String),
     ServiceRestart(String),
+    ReviewDiff(String),
+    ReviewAccept(String),
+    ReviewToss(String),
 }
 
 struct Slot {
@@ -1807,6 +2399,18 @@ impl Link {
     fn service_restart(&self, id: String) {
         let _ = self.commands.send(Command::ServiceRestart(id));
     }
+
+    fn review_diff(&self, id: String) {
+        let _ = self.commands.send(Command::ReviewDiff(id));
+    }
+
+    fn review_accept(&self, id: String) {
+        let _ = self.commands.send(Command::ReviewAccept(id));
+    }
+
+    fn review_toss(&self, id: String) {
+        let _ = self.commands.send(Command::ReviewToss(id));
+    }
 }
 
 fn connect_loop(slot: Arc<Slot>, notes: Sender<Note>, path: PathBuf) {
@@ -1842,6 +2446,17 @@ fn connect_loop(slot: Arc<Slot>, notes: Sender<Note>, path: PathBuf) {
                                 }
                                 Err(error) => {
                                     let _ = notes.send(Note::CallFailed(error.to_string()));
+                                }
+                            }
+                            match client.reviews(&session) {
+                                Ok(rows) => {
+                                    let _ = notes.send(Note::Reviews(rows));
+                                }
+                                Err(error) => {
+                                    let _ = notes.send(Note::ReviewFailed {
+                                        id: String::new(),
+                                        message: error.to_string(),
+                                    });
                                 }
                             }
                         }
@@ -1966,6 +2581,39 @@ fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             },
             Err(error) => Note::CallFailed(error.to_string()),
         },
+        Command::ReviewDiff(id) => match client.review_diff(&session, &id) {
+            Ok(text) => Note::ReviewDiff { id, text },
+            Err(error) => Note::ReviewFailed {
+                id,
+                message: error.to_string(),
+            },
+        },
+        Command::ReviewAccept(id) => match client.review_accept(&session, &id) {
+            Ok(()) => match client.reviews(&session) {
+                Ok(rows) => Note::Reviews(rows),
+                Err(error) => Note::ReviewFailed {
+                    id,
+                    message: error.to_string(),
+                },
+            },
+            Err(error) => Note::ReviewFailed {
+                id,
+                message: error.to_string(),
+            },
+        },
+        Command::ReviewToss(id) => match client.review_toss(&session, &id) {
+            Ok(()) => match client.reviews(&session) {
+                Ok(rows) => Note::Reviews(rows),
+                Err(error) => Note::ReviewFailed {
+                    id,
+                    message: error.to_string(),
+                },
+            },
+            Err(error) => Note::ReviewFailed {
+                id,
+                message: error.to_string(),
+            },
+        },
     };
     let _ = notes.send(note);
 }
@@ -1979,8 +2627,9 @@ mod tests {
     use mancer_protocol::{PermissionRequest, RequestId, ToolKind};
 
     use super::{
-        Block, Entry, StatusKind, ToolFace, append_reply, append_thinking, describe, fault_from,
-        rail_width_at, shown_levels, status_kind, tool_caption, transcript_blocks,
+        Block, Entry, StatusKind, ToolFace, agent_rows, append_reply, append_thinking, describe,
+        fault_from, plain_tool, rail_width_at, shown_levels, status_kind, tool_caption,
+        tool_text_lines, transcript_blocks,
     };
     use crate::style;
 
@@ -2003,7 +2652,7 @@ mod tests {
         let mut lines = Vec::new();
         append_thinking(&mut lines, true, "Look ");
         append_thinking(&mut lines, true, "at the file.");
-        lines.push(Entry::Tool("shell call echo hello".to_string()));
+        lines.push(plain_tool("shell call echo hello"));
         append_thinking(&mut lines, true, "Next.");
         if lines.len() != 3 {
             return Err(format!("line count was {}", lines.len()));
@@ -2014,11 +2663,11 @@ mod tests {
         if text != "Look at the file." {
             return Err(text.clone());
         }
-        let Entry::Tool(text) = &lines[1] else {
+        let Entry::Tool(card) = &lines[1] else {
             return Err("the tool line was missing".to_string());
         };
-        if text != "shell call echo hello" {
-            return Err(text.clone());
+        if card.title != "shell call echo hello" {
+            return Err(card.title.clone());
         }
         Ok(())
     }
@@ -2027,10 +2676,10 @@ mod tests {
     fn a_tool_run_waits_then_shows_the_latest() -> Result<(), String> {
         let lines = vec![
             Entry::User("go".to_string()),
-            Entry::Tool("shell call one".to_string()),
-            Entry::Tool("grep call two".to_string()),
+            plain_tool("shell call one"),
+            plain_tool("grep call two"),
             Entry::Reply("done".to_string()),
-            Entry::Tool("read call three".to_string()),
+            plain_tool("read call three"),
         ];
         let blocks = transcript_blocks(&lines);
         if blocks.len() != 4 {
@@ -2062,6 +2711,47 @@ mod tests {
         }
         if tool_caption("shell   call", 3) != "shell call  ·  3" {
             return Err("the caption was wrong".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_body_keeps_each_source_line() -> Result<(), String> {
+        let lines = tool_text_lines("{\n  \"scope\": []\n}\n");
+        if lines != ["{", "  \"scope\": []", "}", " "] {
+            return Err(format!("lines were {lines:?}"));
+        }
+        if tool_text_lines("") != ["(empty)"] {
+            return Err("an empty body was not marked".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn each_agent_keeps_its_own_summary() -> Result<(), String> {
+        let items = vec![
+            "Spawn: create worktree file, check the file".to_string(),
+            "List agents".to_string(),
+            "create worktree file: Write WORKTREE_TEST.txt".to_string(),
+            "Wait for agents".to_string(),
+            "check the file: Read WORKTREE_TEST.txt".to_string(),
+            "List agents".to_string(),
+        ];
+        let rows = agent_rows(&items);
+        if rows.len() != 3 {
+            return Err(format!("agent count was {}", rows.len()));
+        }
+        if rows[0].name != "Harn" || rows[0].summary != "List agents" {
+            return Err(format!("harn was {} / {}", rows[0].name, rows[0].summary));
+        }
+        if rows[1].name != "create worktree file" || rows[1].summary != "Write WORKTREE_TEST.txt" {
+            return Err(format!(
+                "implementer was {} / {}",
+                rows[1].name, rows[1].summary
+            ));
+        }
+        if rows[2].name != "check the file" || rows[2].summary != "Read WORKTREE_TEST.txt" {
+            return Err(format!("tester was {} / {}", rows[2].name, rows[2].summary));
         }
         Ok(())
     }

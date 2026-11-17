@@ -1,0 +1,455 @@
+//! Task worktrees owned by the daemon.
+//!
+//! A tree is `<repo>/.mancer/worktrees/<id>` on branch `mancer/<id>`.
+//! The base commit is `<repo>/.mancer/worktrees/<id>.base`.
+//! The id is generated here. A caller cannot pass a path or a branch.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mancer_protocol::ReviewRow;
+use serde_json::{Value, json};
+
+const DIFF_CAP: usize = 4_096;
+
+pub enum ReviewOp {
+    List,
+    Diff(String),
+    Accept(String),
+    Toss(String),
+}
+
+pub fn run(project: &Path, op: ReviewOp) -> Result<Value, String> {
+    match op {
+        ReviewOp::List => Ok(json!({ "reviews": list(project)? })),
+        ReviewOp::Diff(id) => Ok(json!({ "diff": diff(project, &id)? })),
+        ReviewOp::Accept(id) => {
+            accept(project, &id)?;
+            Ok(json!({}))
+        }
+        ReviewOp::Toss(id) => {
+            toss(project, &id)?;
+            Ok(json!({}))
+        }
+    }
+}
+
+/// Create a task worktree in the project git root.
+///
+/// The caller does not choose the path or the branch.
+pub fn open(repo: &Path) -> Result<ReviewRow, String> {
+    let repo = require_git_root(repo)?;
+    let id = unique_id();
+    let branch = branch_of(&id)?;
+    let dir = repo.join(".mancer").join("worktrees");
+    fs::create_dir_all(&dir).map_err(|_| "worktree directory cannot be created".to_string())?;
+    let path = dir.join(&id);
+    let status = host_git(&repo)
+        .args(["worktree", "add", "-b", &branch])
+        .arg(&path)
+        .arg("HEAD")
+        .status()
+        .map_err(|_| "git worktree add failed".to_string())?;
+    if !status.success() {
+        return Err("git worktree add failed".to_string());
+    }
+    let head = head_sha(&repo)?;
+    if let Err(error) = write_base(&repo, &id, &head) {
+        let _ = remove_tree(&repo, &id);
+        return Err(error);
+    }
+    Ok(ReviewRow {
+        id,
+        branch,
+        path: path.display().to_string(),
+        base_ref: head,
+    })
+}
+
+pub fn list(repo: &Path) -> Result<Vec<ReviewRow>, String> {
+    let repo = require_git_root(repo)?;
+    let dir = repo.join(".mancer").join("worktrees");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err("worktrees cannot be read".to_string()),
+    };
+    let mut rows = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !safe_id(&id) || !entry.path().join(".git").exists() {
+            continue;
+        }
+        rows.push(ReviewRow {
+            branch: format!("mancer/{id}"),
+            path: entry.path().display().to_string(),
+            base_ref: read_base(&repo, &id),
+            id,
+        });
+    }
+    rows.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(rows)
+}
+
+pub fn diff(repo: &Path, id: &str) -> Result<String, String> {
+    let repo = require_git_root(repo)?;
+    let branch = branch_of(id)?;
+    let path = tree_path(&repo, id)?;
+    if !path.join(".git").exists() {
+        return Err("worktree is missing".to_string());
+    }
+    let recorded = read_base(&repo, id);
+    let base = if recorded.is_empty() {
+        "HEAD".to_string()
+    } else {
+        recorded
+    };
+    if !safe_rev(&base) {
+        return Err("diff base is not a commit".to_string());
+    }
+    let range = format!("{base}..{branch}");
+    let stat = git_text(&repo, &["diff", "--stat", &range])?;
+    let patch = git_text(&repo, &["diff", &range])?;
+    let mut text = if stat.is_empty() {
+        patch
+    } else {
+        format!("{stat}\n{patch}")
+    };
+    if text.chars().count() > DIFF_CAP {
+        text = text.chars().take(DIFF_CAP).collect();
+        text.push_str("\n[truncated]");
+    }
+    Ok(text)
+}
+
+pub fn accept(repo: &Path, id: &str) -> Result<(), String> {
+    let repo = require_git_root(repo)?;
+    let branch = branch_of(id)?;
+    let _ = tree_path(&repo, id)?;
+    let status = host_git(&repo)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            &branch,
+        ])
+        .status()
+        .map_err(|_| "git merge failed".to_string())?;
+    if !status.success() {
+        return Err("git merge failed".to_string());
+    }
+    remove_tree(&repo, id)
+}
+
+pub fn toss(repo: &Path, id: &str) -> Result<(), String> {
+    let repo = require_git_root(repo)?;
+    let branch = branch_of(id)?;
+    let _ = tree_path(&repo, id)?;
+    if !merged_into_head(&repo, &branch)? {
+        return Err("unmerged branch".to_string());
+    }
+    remove_tree(&repo, id)
+}
+
+fn remove_tree(repo: &Path, id: &str) -> Result<(), String> {
+    let branch = branch_of(id)?;
+    let path = tree_path(repo, id)?;
+    let status = host_git(repo)
+        .args(["worktree", "remove"])
+        .arg(&path)
+        .status()
+        .map_err(|_| "git worktree remove failed".to_string())?;
+    if !status.success() {
+        return Err("git worktree remove failed".to_string());
+    }
+    let deleted = host_git(repo)
+        .args(["branch", "-d", &branch])
+        .status()
+        .map_err(|_| "git branch delete failed".to_string())?;
+    if !deleted.success() {
+        return Err("git branch delete failed".to_string());
+    }
+    let _ = fs::remove_file(
+        repo.join(".mancer")
+            .join("worktrees")
+            .join(format!("{id}.base")),
+    );
+    Ok(())
+}
+
+fn merged_into_head(repo: &Path, branch: &str) -> Result<bool, String> {
+    let status = host_git(repo)
+        .args(["merge-base", "--is-ancestor", branch, "HEAD"])
+        .status()
+        .map_err(|_| "git could not read the branch".to_string())?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err("git could not read the branch".to_string()),
+    }
+}
+
+fn require_git_root(repo: &Path) -> Result<PathBuf, String> {
+    let output = host_git(repo)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|_| "workspace is not a git root".to_string())?;
+    if !output.status.success() {
+        return Err("workspace is not a git root".to_string());
+    }
+    let reported = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let reported = fs::canonicalize(&reported).unwrap_or(reported);
+    let wanted = fs::canonicalize(repo).map_err(|_| "workspace is not a git root".to_string())?;
+    if reported != wanted {
+        return Err("workspace is not a git root".to_string());
+    }
+    Ok(wanted)
+}
+
+fn tree_path(repo: &Path, id: &str) -> Result<PathBuf, String> {
+    if !safe_id(id) {
+        return Err("unknown review".to_string());
+    }
+    let path = repo.join(".mancer").join("worktrees").join(id);
+    let path = path
+        .canonicalize()
+        .map_err(|_| "worktree is missing".to_string())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "worktree is missing".to_string())?;
+    let expected = repo.join(".mancer").join("worktrees");
+    let expected = expected.canonicalize().unwrap_or(expected);
+    if parent != expected {
+        return Err("worktree is missing".to_string());
+    }
+    Ok(path)
+}
+
+fn branch_of(id: &str) -> Result<String, String> {
+    if !safe_id(id) {
+        return Err("unknown review".to_string());
+    }
+    Ok(format!("mancer/{id}"))
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn safe_rev(rev: &str) -> bool {
+    !rev.is_empty()
+        && !rev.starts_with('-')
+        && !rev.contains("..")
+        && rev
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
+}
+
+fn read_base(repo: &Path, id: &str) -> String {
+    fs::read_to_string(
+        repo.join(".mancer")
+            .join("worktrees")
+            .join(format!("{id}.base")),
+    )
+    .unwrap_or_default()
+    .trim()
+    .to_string()
+}
+
+fn write_base(repo: &Path, id: &str, sha: &str) -> Result<(), String> {
+    fs::write(
+        repo.join(".mancer")
+            .join("worktrees")
+            .join(format!("{id}.base")),
+        sha,
+    )
+    .map_err(|_| "worktree base cannot be saved".to_string())
+}
+
+fn head_sha(repo: &Path) -> Result<String, String> {
+    let text = git_text(repo, &["rev-parse", "HEAD"])?;
+    if text.is_empty() {
+        return Err("git could not read HEAD".to_string());
+    }
+    Ok(text)
+}
+
+fn git_text(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let output = host_git(repo)
+        .args(args)
+        .output()
+        .map_err(|_| "git failed".to_string())?;
+    if !output.status.success() {
+        return Err("git failed".to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn host_git(repo: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(repo).args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ]);
+    command
+}
+
+fn unique_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let tick = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{tick:x}{n:x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{accept, diff, list, open, toss};
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> Result<(), String> {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .map_err(|error| error.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("git failed: {args:?}"))
+        }
+    }
+
+    fn repo(branch: &str) -> Result<std::path::PathBuf, String> {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("mancer-review-{}-{branch}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        git(&root, &["init", "-q", "-b", branch])?;
+        git(&root, &["config", "user.email", "test@example.com"])?;
+        git(&root, &["config", "user.name", "test"])?;
+        git(
+            &root,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        )?;
+        std::fs::canonicalize(&root).map_err(|error| error.to_string())
+    }
+
+    fn commit_file(tree: &std::path::Path, name: &str, body: &str) -> Result<(), String> {
+        std::fs::write(tree.join(name), body).map_err(|error| error.to_string())?;
+        git(tree, &["add", name])?;
+        git(
+            tree,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "note"],
+        )
+    }
+
+    #[test]
+    fn a_tree_is_listed_and_a_long_diff_is_capped() -> Result<(), String> {
+        let root = repo("dev")?;
+        let row = open(&root)?;
+        let listed = list(&root)?;
+        if listed.len() != 1
+            || listed[0].id != row.id
+            || listed[0].branch != format!("mancer/{}", row.id)
+        {
+            return Err("list did not return the opened tree".to_string());
+        }
+        if listed[0].base_ref.is_empty() {
+            return Err("base is empty".to_string());
+        }
+        let body = "a".repeat(5_000);
+        commit_file(std::path::Path::new(&row.path), "note.txt", &body)?;
+        let text = diff(&root, &row.id)?;
+        if !text.ends_with("\n[truncated]") {
+            return Err("diff was not capped".to_string());
+        }
+        if text.chars().count() > 4_096 + "\n[truncated]".chars().count() {
+            return Err("diff is longer than the cap".to_string());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn accept_merges_into_main_and_removes_the_tree() -> Result<(), String> {
+        let root = repo("main")?;
+        let row = open(&root)?;
+        commit_file(std::path::Path::new(&row.path), "note.txt", "hello")?;
+        accept(&root, &row.id)?;
+        let note =
+            std::fs::read_to_string(root.join("note.txt")).map_err(|error| error.to_string())?;
+        if note != "hello" {
+            return Err(note);
+        }
+        if !list(&root)?.is_empty() || std::path::Path::new(&row.path).exists() {
+            return Err("the tree is still present".to_string());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn toss_refuses_an_unmerged_branch() -> Result<(), String> {
+        let root = repo("main")?;
+        let row = open(&root)?;
+        commit_file(std::path::Path::new(&row.path), "note.txt", "keep")?;
+        match toss(&root, &row.id) {
+            Err(error) if error == "unmerged branch" => {}
+            Err(error) => return Err(error),
+            Ok(()) => return Err("toss removed an unmerged branch".to_string()),
+        }
+        if !std::path::Path::new(&row.path).exists() || list(&root)?.len() != 1 {
+            return Err("the unmerged tree was removed".to_string());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_directory_that_is_not_the_git_root_is_refused() -> Result<(), String> {
+        let root = repo("dev")?;
+        let child = root.join("nested");
+        std::fs::create_dir_all(&child).map_err(|error| error.to_string())?;
+        match list(&child) {
+            Err(error) if error == "workspace is not a git root" => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err("a nested directory was accepted".to_string()),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+}

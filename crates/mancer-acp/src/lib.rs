@@ -3,17 +3,18 @@
 //! The client advertises permission requests. It does not advertise file or
 //! terminal capabilities.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    ClientCapabilities, ContentBlock, FileSystemCapabilities, Implementation, InitializeRequest,
-    NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate, TextContent,
-    ToolKind as AcpToolKind,
+    ClientCapabilities, ContentBlock, DeleteSessionRequest, FileSystemCapabilities, Implementation,
+    InitializeRequest, ListSessionsRequest, LoadSessionRequest, NewSessionRequest,
+    PermissionOption, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, TextContent,
+    ToolCallContent, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, Client, Protocol, on_receive_notification, on_receive_request,
@@ -21,6 +22,10 @@ use agent_client_protocol::{
 use mancer_protocol::{Decision, ToolKind};
 use thiserror::Error;
 use tokio::sync::{mpsc as async_mpsc, oneshot};
+
+mod desk;
+
+pub use desk::{AcpLine, AcpModels, AcpOpened, AcpThread};
 
 #[derive(Debug, Error)]
 pub enum AcpError {
@@ -44,6 +49,7 @@ pub enum UpdateKind {
     ToolCall,
     Thinking,
     Plan,
+    User,
     Other,
 }
 
@@ -54,6 +60,7 @@ impl UpdateKind {
             Self::ToolCall => "tool_call",
             Self::Thinking => "thinking",
             Self::Plan => "plan",
+            Self::User => "user",
             Self::Other => "other",
         }
     }
@@ -63,6 +70,21 @@ impl UpdateKind {
 pub struct AgentUpdate {
     pub kind: UpdateKind,
     pub text: String,
+    pub tool_id: String,
+    pub tool_input: String,
+    pub tool_output: String,
+}
+
+impl AgentUpdate {
+    pub fn text(kind: UpdateKind, text: String) -> Self {
+        Self {
+            kind,
+            text,
+            tool_id: String::new(),
+            tool_input: String::new(),
+            tool_output: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,8 +98,14 @@ struct PromptJob {
     done: Sender<Result<TurnOutput, AcpError>>,
 }
 
+enum Work {
+    Prompt(PromptJob),
+    Desk(desk::DeskJob),
+}
+
+#[derive(Clone)]
 pub struct AgentHandle {
-    jobs: async_mpsc::Sender<PromptJob>,
+    jobs: async_mpsc::Sender<Work>,
 }
 
 impl AgentHandle {
@@ -92,7 +120,7 @@ impl AgentHandle {
         if argv.is_empty() {
             return Err(AcpError::Message("the agent argv is empty".to_string()));
         }
-        let (jobs_tx, jobs_rx) = async_mpsc::channel(4);
+        let (jobs_tx, jobs_rx) = async_mpsc::channel::<Work>(8);
         let (ready_tx, ready_rx) = oneshot::channel();
         let ready = Arc::new(Mutex::new(Some(ready_tx)));
         let ready_task = Arc::clone(&ready);
@@ -115,11 +143,11 @@ impl AgentHandle {
         let (updates_tx, updates_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         self.jobs
-            .blocking_send(PromptJob {
+            .blocking_send(Work::Prompt(PromptJob {
                 text: text.to_string(),
                 updates: updates_tx,
                 done: done_tx,
-            })
+            }))
             .map_err(|_| AcpError::Message("the agent stopped".to_string()))?;
         let updates = std::thread::spawn(move || {
             while let Ok(update) = updates_rx.recv() {
@@ -131,6 +159,61 @@ impl AgentHandle {
             .map_err(|_| AcpError::Message("the agent stopped during the turn".to_string()))?;
         let _ = updates.join();
         result
+    }
+
+    pub fn threads(&self) -> Result<Vec<AcpThread>, AcpError> {
+        match self.desk(desk::DeskOp::Threads)? {
+            desk::DeskOut::Threads(rows) => Ok(rows),
+            _ => Err(AcpError::Message("the thread list was empty".to_string())),
+        }
+    }
+
+    pub fn open(&self, id: Option<&str>) -> Result<AcpOpened, AcpError> {
+        let id = id.map(str::to_string).filter(|id| !id.is_empty());
+        match self.desk(desk::DeskOp::Open(id))? {
+            desk::DeskOut::Opened(opened) => Ok(opened),
+            _ => Err(AcpError::Message("the thread did not open".to_string())),
+        }
+    }
+
+    pub fn models(&self) -> Result<AcpModels, AcpError> {
+        match self.desk(desk::DeskOp::Models)? {
+            desk::DeskOut::Models(models) => Ok(models),
+            _ => Err(AcpError::Message("the model list was empty".to_string())),
+        }
+    }
+
+    pub fn set_model(&self, model: &str) -> Result<Vec<String>, AcpError> {
+        match self.desk(desk::DeskOp::Model(model.to_string()))? {
+            desk::DeskOut::Levels(levels) => Ok(levels),
+            _ => Err(AcpError::Message("the model was not set".to_string())),
+        }
+    }
+
+    pub fn set_thinking(&self, level: &str) -> Result<(), AcpError> {
+        match self.desk(desk::DeskOp::Thinking(level.to_string()))? {
+            desk::DeskOut::Levels(_) => Ok(()),
+            _ => Err(AcpError::Message(
+                "the thinking level was not set".to_string(),
+            )),
+        }
+    }
+
+    pub fn delete(&self, id: &str) -> Result<Option<AcpOpened>, AcpError> {
+        match self.desk(desk::DeskOp::Delete(id.to_string()))? {
+            desk::DeskOut::MaybeOpened(opened) => Ok(opened),
+            _ => Err(AcpError::Message("the thread was not deleted".to_string())),
+        }
+    }
+
+    fn desk(&self, op: desk::DeskOp) -> Result<desk::DeskOut, AcpError> {
+        let (done_tx, done_rx) = mpsc::channel();
+        self.jobs
+            .blocking_send(Work::Desk(desk::DeskJob { op, done: done_tx }))
+            .map_err(|_| AcpError::Message("the agent stopped".to_string()))?;
+        done_rx
+            .recv()
+            .map_err(|_| AcpError::Message("the agent stopped".to_string()))?
     }
 }
 
@@ -146,11 +229,27 @@ fn send_ready(slot: &ReadySlot, result: Result<(), AcpError>) {
     }
 }
 
+enum Feed {
+    Idle,
+    Prompt(Sender<AgentUpdate>),
+    Capture,
+}
+
+struct FeedBox {
+    mode: Feed,
+    captured: Vec<AgentUpdate>,
+}
+
+struct OpenSession {
+    id: Option<SessionId>,
+    options: Vec<agent_client_protocol::v1::schema::SessionConfigOption>,
+}
+
 async fn drive<F>(
     argv: Vec<String>,
     cwd: PathBuf,
     on_permission: F,
-    mut jobs: async_mpsc::Receiver<PromptJob>,
+    mut jobs: async_mpsc::Receiver<Work>,
     ready: ReadySlot,
 ) -> Result<(), AcpError>
 where
@@ -159,18 +258,25 @@ where
     let agent = AcpAgent::from_args(argv).map_err(|error| AcpError::Message(error.to_string()))?;
     let on_permission = Arc::new(on_permission);
     let ready_for_session = Arc::clone(&ready);
-    let updates: Arc<Mutex<Option<Sender<AgentUpdate>>>> = Arc::new(Mutex::new(None));
+    let feed = Arc::new(Mutex::new(FeedBox {
+        mode: Feed::Idle,
+        captured: Vec::new(),
+    }));
     let result = Client
         .v1()
         .name("mancerd")
         .on_receive_notification(
             {
-                let updates = Arc::clone(&updates);
+                let feed = Arc::clone(&feed);
                 async move |notification: SessionNotification, _connection| {
                     if let Some(update) = note_to_update(&notification) {
-                        let sender = lock(&updates).clone();
-                        if let Some(sender) = sender {
-                            let _ = sender.send(update);
+                        let mut feed = lock(&feed);
+                        match &feed.mode {
+                            Feed::Prompt(sender) => {
+                                let _ = sender.send(update);
+                            }
+                            Feed::Capture => feed.captured.push(update),
+                            Feed::Idle => {}
                         }
                     }
                     Ok(())
@@ -197,33 +303,236 @@ where
                 )
                 .client_info(Implementation::new("mancerd", "0.1.0"));
             connection.send_request(init).block_task().await?;
-            let created = connection
-                .send_request(NewSessionRequest::new(cwd))
-                .block_task()
-                .await?;
             send_ready(&ready_for_session, Ok(()));
-            while let Some(job) = jobs.recv().await {
-                *lock(&updates) = Some(job.updates);
-                let response = connection
-                    .send_request(PromptRequest::new(
-                        created.session_id.clone(),
-                        vec![ContentBlock::Text(TextContent::new(job.text))],
-                    ))
-                    .block_task()
-                    .await;
-                *lock(&updates) = None;
-                let result = match response {
-                    Ok(_) => Ok(TurnOutput {
-                        assistant: String::new(),
-                    }),
-                    Err(error) => Err(AcpError::Message(error.to_string())),
-                };
-                let _ = job.done.send(result);
+            let mut open = OpenSession {
+                id: None,
+                options: Vec::new(),
+            };
+            while let Some(work) = jobs.recv().await {
+                match work {
+                    Work::Prompt(job) => {
+                        let Some(session_id) = open.id.clone() else {
+                            let _ = job
+                                .done
+                                .send(Err(AcpError::Message("open a thread first".to_string())));
+                            continue;
+                        };
+                        lock(&feed).mode = Feed::Prompt(job.updates);
+                        let response = connection
+                            .send_request(PromptRequest::new(
+                                session_id,
+                                vec![ContentBlock::Text(TextContent::new(job.text))],
+                            ))
+                            .block_task()
+                            .await;
+                        lock(&feed).mode = Feed::Idle;
+                        let result = match response {
+                            Ok(_) => Ok(TurnOutput {
+                                assistant: String::new(),
+                            }),
+                            Err(error) => Err(AcpError::Message(error.to_string())),
+                        };
+                        let _ = job.done.send(result);
+                    }
+                    Work::Desk(job) => {
+                        let result = desk_op(&connection, &cwd, &feed, &mut open, job.op).await;
+                        let _ = job.done.send(result);
+                    }
+                }
             }
             Ok(())
         })
         .await;
     result.map_err(acp_message)
+}
+
+async fn desk_op(
+    connection: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
+    cwd: &Path,
+    feed: &Mutex<FeedBox>,
+    open: &mut OpenSession,
+    op: desk::DeskOp,
+) -> Result<desk::DeskOut, AcpError> {
+    match op {
+        desk::DeskOp::Threads => {
+            let listed = connection
+                .send_request(ListSessionsRequest::new().cwd(cwd.to_path_buf()))
+                .block_task()
+                .await
+                .map_err(acp_message)?;
+            let threads = listed
+                .sessions
+                .into_iter()
+                .map(|session| AcpThread {
+                    id: session.session_id.0.to_string(),
+                    preview: session.title.unwrap_or_else(|| "New thread".to_string()),
+                    updated_at: session.updated_at.unwrap_or_default(),
+                })
+                .collect();
+            Ok(desk::DeskOut::Threads(threads))
+        }
+        desk::DeskOp::Open(id) => {
+            let opened = match id {
+                None => create_thread(connection, cwd, open).await?,
+                Some(id) => load_thread(connection, cwd, feed, open, &id).await?,
+            };
+            Ok(desk::DeskOut::Opened(opened))
+        }
+        desk::DeskOp::Models => {
+            let picked = desk::picker(&open.options);
+            Ok(desk::DeskOut::Models(AcpModels {
+                current: picked.model,
+                thinking: picked.thinking,
+                models: picked.models,
+                levels: picked.levels,
+            }))
+        }
+        desk::DeskOp::Model(model) => {
+            let levels = set_option(connection, open, "model", &model).await?;
+            Ok(desk::DeskOut::Levels(levels))
+        }
+        desk::DeskOp::Thinking(level) => {
+            let levels = set_option(connection, open, "thinking", &level).await?;
+            Ok(desk::DeskOut::Levels(levels))
+        }
+        desk::DeskOp::Delete(id) => {
+            let opened = delete_thread(connection, cwd, feed, open, &id).await?;
+            Ok(desk::DeskOut::MaybeOpened(opened))
+        }
+    }
+}
+
+async fn create_thread(
+    connection: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
+    cwd: &Path,
+    open: &mut OpenSession,
+) -> Result<AcpOpened, AcpError> {
+    let created = connection
+        .send_request(NewSessionRequest::new(cwd.to_path_buf()))
+        .block_task()
+        .await
+        .map_err(acp_message)?;
+    let options = created.config_options.unwrap_or_default();
+    let id = created.session_id.0.to_string();
+    open.id = Some(created.session_id);
+    open.options = options.clone();
+    Ok(desk::opened_from(&id, "", "", &options, Vec::new()))
+}
+
+async fn load_thread(
+    connection: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
+    cwd: &Path,
+    feed: &Mutex<FeedBox>,
+    open: &mut OpenSession,
+    id: &str,
+) -> Result<AcpOpened, AcpError> {
+    let listed = connection
+        .send_request(ListSessionsRequest::new().cwd(cwd.to_path_buf()))
+        .block_task()
+        .await
+        .map_err(acp_message)?;
+    let row = listed
+        .sessions
+        .iter()
+        .find(|session| session.session_id.0.as_ref() == id);
+    let preview = row
+        .and_then(|session| session.title.clone())
+        .unwrap_or_default();
+    let updated_at = row
+        .and_then(|session| session.updated_at.clone())
+        .unwrap_or_default();
+    {
+        let mut feed = lock(feed);
+        feed.captured.clear();
+        feed.mode = Feed::Capture;
+    }
+    let loaded = connection
+        .send_request(LoadSessionRequest::new(
+            SessionId::new(id),
+            cwd.to_path_buf(),
+        ))
+        .block_task()
+        .await
+        .map_err(acp_message);
+    let captured = {
+        let mut feed = lock(feed);
+        feed.mode = Feed::Idle;
+        std::mem::take(&mut feed.captured)
+    };
+    let loaded = loaded?;
+    let options = loaded.config_options.unwrap_or_default();
+    open.id = Some(SessionId::new(id));
+    open.options = options.clone();
+    Ok(desk::opened_from(
+        id,
+        &preview,
+        &updated_at,
+        &options,
+        desk::lines_from(&captured),
+    ))
+}
+
+async fn set_option(
+    connection: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
+    open: &mut OpenSession,
+    config_id: &str,
+    value: &str,
+) -> Result<Vec<String>, AcpError> {
+    let Some(session_id) = open.id.clone() else {
+        return Err(AcpError::Message("open a thread first".to_string()));
+    };
+    let config_id = config_id.to_string();
+    let value = value.to_string();
+    let updated = connection
+        .send_request(SetSessionConfigOptionRequest::new(
+            session_id,
+            config_id,
+            agent_client_protocol::v1::schema::SessionConfigOptionValue::value_id(value),
+        ))
+        .block_task()
+        .await
+        .map_err(acp_message)?;
+    open.options = updated.config_options;
+    Ok(desk::picker(&open.options).levels)
+}
+
+async fn delete_thread(
+    connection: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
+    cwd: &Path,
+    feed: &Mutex<FeedBox>,
+    open: &mut OpenSession,
+    id: &str,
+) -> Result<Option<AcpOpened>, AcpError> {
+    let active = open
+        .id
+        .as_ref()
+        .is_some_and(|session| session.0.as_ref() == id);
+    connection
+        .send_request(DeleteSessionRequest::new(SessionId::new(id)))
+        .block_task()
+        .await
+        .map_err(acp_message)?;
+    if !active {
+        return Ok(None);
+    }
+    open.id = None;
+    open.options.clear();
+    let listed = connection
+        .send_request(ListSessionsRequest::new().cwd(cwd.to_path_buf()))
+        .block_task()
+        .await
+        .map_err(acp_message)?;
+    let next = listed
+        .sessions
+        .into_iter()
+        .find(|session| session.session_id.0.as_ref() != id);
+    let opened = match next {
+        Some(session) => {
+            load_thread(connection, cwd, feed, open, session.session_id.0.as_ref()).await?
+        }
+        None => create_thread(connection, cwd, open).await?,
+    };
+    Ok(Some(opened))
 }
 
 async fn answer_permission<F, P>(
@@ -321,34 +630,86 @@ fn map_kind(kind: Option<AcpToolKind>) -> ToolKind {
     }
 }
 
+fn json_body(value: Option<&serde_json::Value>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    let text = if let serde_json::Value::String(text) = value {
+        text.clone()
+    } else {
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    };
+    clip_body(text)
+}
+
+fn tool_body(raw: Option<&serde_json::Value>, content: &[ToolCallContent]) -> String {
+    let raw = json_body(raw);
+    if !raw.is_empty() {
+        return raw;
+    }
+    let mut lines = Vec::new();
+    for item in content {
+        let ToolCallContent::Content(block) = item else {
+            continue;
+        };
+        if let ContentBlock::Text(text) = &block.content
+            && !text.text.is_empty()
+        {
+            lines.push(text.text.clone());
+        }
+    }
+    clip_body(lines.join("\n"))
+}
+
+fn clip_body(text: String) -> String {
+    const MAX: usize = 4_000;
+    if text.chars().count() <= MAX {
+        return text;
+    }
+    let mut out = text.chars().take(MAX).collect::<String>();
+    out.push('\n');
+    out.push('…');
+    out
+}
+
 fn note_to_update(note: &SessionNotification) -> Option<AgentUpdate> {
     match &note.update {
+        SessionUpdate::UserMessageChunk(chunk) => match &chunk.content {
+            ContentBlock::Text(text) => {
+                Some(AgentUpdate::text(UpdateKind::User, text.text.clone()))
+            }
+            _ => None,
+        },
         SessionUpdate::AgentMessageChunk(chunk) => match &chunk.content {
-            ContentBlock::Text(text) => Some(AgentUpdate {
-                kind: UpdateKind::Assistant,
-                text: text.text.clone(),
-            }),
+            ContentBlock::Text(text) => {
+                Some(AgentUpdate::text(UpdateKind::Assistant, text.text.clone()))
+            }
             _ => None,
         },
         SessionUpdate::AgentThoughtChunk(chunk) => match &chunk.content {
-            ContentBlock::Text(text) => Some(AgentUpdate {
-                kind: UpdateKind::Thinking,
-                text: text.text.clone(),
-            }),
+            ContentBlock::Text(text) => {
+                Some(AgentUpdate::text(UpdateKind::Thinking, text.text.clone()))
+            }
             _ => None,
         },
         SessionUpdate::ToolCall(call) => Some(AgentUpdate {
             kind: UpdateKind::ToolCall,
             text: call.title.clone(),
+            tool_id: call.tool_call_id.to_string(),
+            tool_input: json_body(call.raw_input.as_ref()),
+            tool_output: tool_body(call.raw_output.as_ref(), &call.content),
         }),
         SessionUpdate::ToolCallUpdate(update) => Some(AgentUpdate {
             kind: UpdateKind::ToolCall,
             text: update.fields.title.clone().unwrap_or_default(),
+            tool_id: update.tool_call_id.to_string(),
+            tool_input: json_body(update.fields.raw_input.as_ref()),
+            tool_output: tool_body(
+                update.fields.raw_output.as_ref(),
+                update.fields.content.as_deref().unwrap_or(&[]),
+            ),
         }),
-        SessionUpdate::Plan(_) => Some(AgentUpdate {
-            kind: UpdateKind::Plan,
-            text: String::new(),
-        }),
+        SessionUpdate::Plan(_) => Some(AgentUpdate::text(UpdateKind::Plan, String::new())),
         _ => None,
     }
 }

@@ -20,11 +20,12 @@ pub use error::{
 };
 pub use message::{
     Decision, LineRole, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_MODEL, METHOD_MODELS,
-    METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS,
+    METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF,
+    METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS,
     METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP,
     METHOD_START, METHOD_THINKING, METHOD_THREADS, MemoryMarker, ModelList, OpenedThread, PathList,
-    PermissionRequest, RequestId, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId,
-    ThreadList, ThreadRow, ToolKind, TranscriptLine,
+    PermissionRequest, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList,
+    ServiceLogs, ServiceStatus, SessionId, ThreadList, ThreadRow, ToolKind, TranscriptLine,
 };
 pub use socket::{MAX_FRAME_BYTES, default_socket_dir, default_socket_path, prepare_socket_dir};
 

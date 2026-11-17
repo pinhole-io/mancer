@@ -1,7 +1,10 @@
 //! Closed daemon. The window talks to this process over the local socket.
 
+mod review;
 mod server;
 mod services;
+
+pub use review::open;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

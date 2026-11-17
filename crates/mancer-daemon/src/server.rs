@@ -20,6 +20,7 @@ use mancer_protocol::{
 };
 use tokio::runtime::Handle;
 
+use crate::review::{self, ReviewOp};
 use crate::services::{self, ServiceHost, ServiceOp};
 use crate::{AGENT_NAME, DaemonError, Settings, resolve_argv};
 
@@ -188,10 +189,7 @@ fn accept_loop(listener: &UnixListener, stop: &AtomicBool, parts: &Loop<'_>) {
 
 fn serve_stream(stream: UnixStream, stop: &AtomicBool, parts: &Loop<'_>) {
     let Loop {
-        hub,
-        lua,
-        services,
-        ..
+        hub, lua, services, ..
     } = *parts;
     if stream.set_read_timeout(Some(READ_WAIT)).is_err() {
         return;
@@ -419,7 +417,43 @@ fn dispatch(bytes: &[u8], parts: &Loop<'_>) {
             lua,
             ServiceOp::Persist(service_id),
         ),
+        ClientFrame::ReviewList { id, session_id } => {
+            review_call(hub, id, &session_id, ReviewOp::List);
+        }
+        ClientFrame::ReviewDiff {
+            id,
+            session_id,
+            review_id,
+        } => review_call(hub, id, &session_id, ReviewOp::Diff(review_id)),
+        ClientFrame::ReviewAccept {
+            id,
+            session_id,
+            review_id,
+        } => review_call(hub, id, &session_id, ReviewOp::Accept(review_id)),
+        ClientFrame::ReviewToss {
+            id,
+            session_id,
+            review_id,
+        } => review_call(hub, id, &session_id, ReviewOp::Toss(review_id)),
         ClientFrame::Reject { id, code, message } => hub.send_error(id, code, &message),
+    }
+}
+
+fn review_call(hub: &Arc<Hub>, id: u64, session: &SessionId, op: ReviewOp) {
+    if let Err((code, message)) = hub.ready(session, false) {
+        hub.send_error(Some(id), code, message);
+        return;
+    }
+    let worker = Arc::clone(hub);
+    let project = worker.project.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mancer-desk".to_string())
+        .spawn(move || match review::run(&project, op) {
+            Ok(value) => worker.send_result(id, &value),
+            Err(message) => worker.send_error(Some(id), CODE_INTERNAL, &message),
+        });
+    if spawned.is_err() {
+        hub.send_error(Some(id), CODE_TURN, "the review call failed");
     }
 }
 
@@ -480,8 +514,8 @@ fn desk(
         hub.send_error(Some(id), code, message);
         return;
     }
-    if !matches!(brain.as_ref(), Brain::Harn(_)) {
-        hub.send_error(Some(id), CODE_TURN, "this agent has no threads");
+    if let Brain::Acp(agent) = brain.as_ref() {
+        acp_desk(hub, id, agent, call);
         return;
     }
     let hub = Arc::clone(hub);
@@ -568,6 +602,139 @@ async fn run_desk(brain: &Brain, call: DeskCall) -> Result<serde_json::Value, St
             Ok(serde_json::json!({ "paths": paths }))
         }
     }
+}
+
+fn acp_desk(hub: &Arc<Hub>, id: u64, agent: &mancer_acp::AgentHandle, call: DeskCall) {
+    let agent = agent.clone();
+    let project = hub.project.clone();
+    let worker = Arc::clone(hub);
+    let spawned = std::thread::Builder::new()
+        .name("mancer-desk".to_string())
+        .spawn(move || {
+            let result = match call {
+                DeskCall::Threads => agent.threads().map(|threads| {
+                    serde_json::json!({
+                        "threads": threads
+                            .into_iter()
+                            .map(|row| serde_json::json!({
+                                "id": row.id,
+                                "preview": row.preview,
+                                "updated_at": row.updated_at,
+                            }))
+                            .collect::<Vec<_>>()
+                    })
+                }),
+                DeskCall::Open(thread_id) => agent
+                    .open(thread_id.as_deref())
+                    .map(|opened| acp_opened_json(&opened)),
+                DeskCall::Models => agent.models().map(|list| {
+                    serde_json::json!({
+                        "current": list.current,
+                        "thinking": list.thinking,
+                        "models": list.models,
+                        "levels": list.levels,
+                    })
+                }),
+                DeskCall::Model(model) => agent
+                    .set_model(&model)
+                    .map(|levels| serde_json::json!({ "levels": levels })),
+                DeskCall::Thinking(level) => {
+                    agent.set_thinking(&level).map(|()| serde_json::json!({}))
+                }
+                DeskCall::Paths(query) => Ok(serde_json::json!({
+                    "paths": project_paths(&project, &query)
+                })),
+                DeskCall::Delete(thread_id) => agent.delete(&thread_id).map(|opened| {
+                    serde_json::json!({
+                        "opened": opened.as_ref().map(acp_opened_json),
+                    })
+                }),
+            };
+            match result {
+                Ok(value) => worker.send_result(id, &value),
+                Err(error) => worker.send_error(Some(id), CODE_TURN, &error.to_string()),
+            }
+        });
+    if spawned.is_err() {
+        hub.send_error(Some(id), CODE_TURN, "the desk call failed");
+    }
+}
+
+fn acp_opened_json(opened: &mancer_acp::AcpOpened) -> serde_json::Value {
+    serde_json::json!({
+        "id": opened.id,
+        "preview": opened.preview,
+        "updated_at": opened.updated_at,
+        "model": opened.model,
+        "thinking": opened.thinking,
+        "levels": opened.levels,
+        "lines": opened.lines.iter().map(|line| serde_json::json!({
+            "role": line.role,
+            "text": line.text,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn project_paths(root: &Path, query: &str) -> Vec<String> {
+    const SCAN: usize = 4_000;
+    let needle = query.trim().to_lowercase();
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > SCAN {
+                return filter_paths(&needle, &found);
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if matches!(name, ".git" | ".harn" | "target" | "node_modules") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let text = relative.to_string_lossy().replace('\\', "/");
+            if path.is_dir() {
+                pending.push(path);
+            }
+            if !text.is_empty() {
+                found.push(text);
+            }
+        }
+    }
+    filter_paths(&needle, &found)
+}
+
+fn filter_paths(needle: &str, paths: &[String]) -> Vec<String> {
+    const MAX: usize = 20;
+    let mut starts = Vec::new();
+    let mut rest = Vec::new();
+    for path in paths {
+        let lower = path.to_lowercase();
+        let name = lower.rsplit('/').next().unwrap_or(&lower);
+        if needle.is_empty() || lower.starts_with(needle) || name.starts_with(needle) {
+            starts.push(path.clone());
+        } else if lower.contains(needle) {
+            rest.push(path.clone());
+        }
+        if needle.is_empty() && starts.len() == MAX {
+            break;
+        }
+    }
+    starts.truncate(MAX);
+    if starts.len() < MAX {
+        let room = MAX - starts.len();
+        starts.extend(rest.into_iter().take(room));
+    }
+    starts
 }
 
 fn opened_json(view: harn::runtime::ThreadView) -> serde_json::Value {
@@ -703,9 +870,16 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
                         UpdateKind::Assistant if !update.text.is_empty() => {
                             remember_assistant(&transcript, &hub, &update.text);
                         }
-                        UpdateKind::ToolCall if !update.text.is_empty() => {
+                        UpdateKind::ToolCall
+                            if !update.text.is_empty()
+                                || !update.tool_input.is_empty()
+                                || !update.tool_output.is_empty() =>
+                        {
                             hub.send_event(ServerNotice::Tool {
+                                id: update.tool_id.clone(),
                                 text: clip(&update.text, 500),
+                                input: update.tool_input.clone(),
+                                output: update.tool_output.clone(),
                             });
                         }
                         UpdateKind::Thinking if !update.text.is_empty() => {
@@ -717,6 +891,7 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
                         | UpdateKind::ToolCall
                         | UpdateKind::Thinking
                         | UpdateKind::Plan
+                        | UpdateKind::User
                         | UpdateKind::Other => {}
                     }
                     observe(&lua, &hub, &session, &update, &failed);
@@ -760,10 +935,7 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
                                 return;
                             }
                             remember_assistant(&transcript, &hub, &text);
-                            let update = mancer_acp::AgentUpdate {
-                                kind: UpdateKind::Assistant,
-                                text,
-                            };
+                            let update = mancer_acp::AgentUpdate::text(UpdateKind::Assistant, text);
                             observe(&lua, &hub, &session, &update, &failed);
                         }
                         TurnTrace::Thinking(text) => {
@@ -779,12 +951,12 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
                                 return;
                             }
                             hub.send_event(ServerNotice::Tool {
+                                id: String::new(),
                                 text: clip(&text, 500),
+                                input: String::new(),
+                                output: String::new(),
                             });
-                            let update = mancer_acp::AgentUpdate {
-                                kind: UpdateKind::ToolCall,
-                                text,
-                            };
+                            let update = mancer_acp::AgentUpdate::text(UpdateKind::ToolCall, text);
                             observe(&lua, &hub, &session, &update, &failed);
                         }
                     }

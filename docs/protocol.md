@@ -258,6 +258,62 @@ Result: `{}`
 
 This writes `automations/agent/<name>.lua` in the config directory and reloads it. The file mode is `0600`. A missing config directory is an error.
 
+### `review/list`
+
+Params:
+
+```json
+{ "session_id": "..." }
+```
+
+Result:
+
+```json
+{ "reviews": [ { "id": "abc", "branch": "mancer/abc", "path": "/work/acme/.mancer/worktrees/abc", "base_ref": "abc123" } ] }
+```
+
+The list is the daemon's task worktrees for the project directory. It does not include another agent's trees. If the project directory is not the git root, the call returns an error. This call does not wait for a turn.
+
+### `review/diff`
+
+Params:
+
+```json
+{ "session_id": "...", "id": "abc" }
+```
+
+Result:
+
+```json
+{ "diff": "..." }
+```
+
+`diff` is capped. The base is the recorded base, then `HEAD`.
+
+### `review/accept`
+
+Params:
+
+```json
+{ "session_id": "...", "id": "abc" }
+```
+
+Result: `{}`
+
+This merges `mancer/<id>` into the current branch, then removes the worktree and the branch. The merge is allowed on `main` and `master`. There is no push.
+
+### `review/toss`
+
+Params:
+
+```json
+{ "session_id": "...", "id": "abc" }
+```
+
+Result: `{}`
+
+This removes the worktree and the branch. An unmerged branch is refused.
+
 ## Events
 
 Method: `session/event`
