@@ -1,0 +1,667 @@
+use std::io::{BufRead, Write};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::error::{CODE_INVALID, CODE_METHOD, CODE_PARAMS, CODE_PARSE, ProtocolError};
+use crate::message::{
+    Decision, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
+    METHOD_PATHS, METHOD_PROMPT, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
+    METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
+    METHOD_THINKING, METHOD_THREADS, RequestId, ServerNotice, SessionId,
+};
+use crate::socket::{MAX_FRAME_BYTES, set_mode};
+
+#[derive(Debug)]
+pub enum ClientFrame {
+    Start {
+        id: u64,
+    },
+    Prompt {
+        id: u64,
+        session_id: SessionId,
+        text: String,
+    },
+    Decide {
+        id: u64,
+        session_id: SessionId,
+        request_id: RequestId,
+        decision: Decision,
+    },
+    Threads {
+        id: u64,
+        session_id: SessionId,
+    },
+    Open {
+        id: u64,
+        session_id: SessionId,
+        thread_id: Option<String>,
+    },
+    Models {
+        id: u64,
+        session_id: SessionId,
+    },
+    Model {
+        id: u64,
+        session_id: SessionId,
+        model: String,
+    },
+    Thinking {
+        id: u64,
+        session_id: SessionId,
+        level: String,
+    },
+    Paths {
+        id: u64,
+        session_id: SessionId,
+        query: String,
+    },
+    Delete {
+        id: u64,
+        session_id: SessionId,
+        thread_id: String,
+    },
+    ServiceList {
+        id: u64,
+        session_id: SessionId,
+    },
+    ServiceLogs {
+        id: u64,
+        session_id: SessionId,
+        service_id: String,
+    },
+    ServiceStart {
+        id: u64,
+        session_id: SessionId,
+        name: String,
+        project: String,
+        run: String,
+    },
+    ServiceStop {
+        id: u64,
+        session_id: SessionId,
+        service_id: String,
+    },
+    ServiceRestart {
+        id: u64,
+        session_id: SessionId,
+        service_id: String,
+    },
+    ServicePersist {
+        id: u64,
+        session_id: SessionId,
+        service_id: String,
+    },
+    Reject {
+        id: Option<u64>,
+        code: i64,
+        message: String,
+    },
+}
+
+pub fn read_frame(reader: &mut impl BufRead) -> Result<Vec<u8>, ProtocolError> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().map_err(|source| ProtocolError::Io {
+            path: std::path::PathBuf::from("socket"),
+            source,
+        })?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Err(ProtocolError::Disconnected);
+            }
+            return Err(ProtocolError::Message(
+                "the frame has no newline".to_string(),
+            ));
+        }
+        if let Some(pos) = available.iter().position(|byte| *byte == b'\n') {
+            if buf.len().saturating_add(pos) > MAX_FRAME_BYTES {
+                reader.consume(pos.saturating_add(1));
+                return Err(ProtocolError::FrameTooLarge);
+            }
+            buf.extend_from_slice(&available[..=pos]);
+            reader.consume(pos.saturating_add(1));
+            pop_newline(&mut buf);
+            return Ok(buf);
+        }
+        if buf.len().saturating_add(available.len()) > MAX_FRAME_BYTES {
+            drain_until_newline(reader)?;
+            return Err(ProtocolError::FrameTooLarge);
+        }
+        let count = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(count);
+    }
+}
+
+fn drain_until_newline(reader: &mut impl BufRead) -> Result<(), ProtocolError> {
+    loop {
+        let available = reader.fill_buf().map_err(|source| ProtocolError::Io {
+            path: std::path::PathBuf::from("socket"),
+            source,
+        })?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = available.iter().position(|byte| *byte == b'\n') {
+            reader.consume(pos.saturating_add(1));
+            return Ok(());
+        }
+        let count = available.len();
+        reader.consume(count);
+    }
+}
+
+fn pop_newline(buf: &mut Vec<u8>) {
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+}
+
+pub fn write_frame(writer: &mut impl Write, bytes: &[u8]) -> Result<(), ProtocolError> {
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge);
+    }
+    writer
+        .write_all(bytes)
+        .and_then(|_| writer.write_all(b"\n"))
+        .and_then(|_| writer.flush())
+        .map_err(|source| ProtocolError::Io {
+            path: std::path::PathBuf::from("socket"),
+            source,
+        })
+}
+
+pub fn encode_result(id: u64, result: &impl Serialize) -> Result<Vec<u8>, ProtocolError> {
+    encode(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    }))
+}
+
+pub fn encode_error(id: Option<u64>, code: i64, message: &str) -> Result<Vec<u8>, ProtocolError> {
+    let mut body = json!({
+        "jsonrpc": "2.0",
+        "error": { "code": code, "message": cap(message) },
+    });
+    if let Some(id) = id {
+        body["id"] = json!(id);
+    }
+    encode(&body)
+}
+
+pub fn encode_event(notice: &ServerNotice) -> Result<Vec<u8>, ProtocolError> {
+    encode(&json!({
+        "jsonrpc": "2.0",
+        "method": METHOD_EVENT,
+        "params": notice,
+    }))
+}
+
+pub fn encode_request(id: u64, method: &str, params: Value) -> Result<Vec<u8>, ProtocolError> {
+    encode(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    }))
+}
+
+fn encode(value: &Value) -> Result<Vec<u8>, ProtocolError> {
+    serde_json::to_vec(value).map_err(|source| ProtocolError::Json(source.to_string()))
+}
+
+pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
+    let value: Value = match serde_json::from_slice(bytes) {
+        Ok(value) => value,
+        Err(source) => {
+            return ClientFrame::Reject {
+                id: None,
+                code: CODE_PARSE,
+                message: source.to_string(),
+            };
+        }
+    };
+    let id = value.get("id").and_then(Value::as_u64);
+    if value.get("method").is_none() {
+        return ClientFrame::Reject {
+            id,
+            code: CODE_INVALID,
+            message: "the frame is not a request".to_string(),
+        };
+    }
+    let Some(id) = id else {
+        return ClientFrame::Reject {
+            id: None,
+            code: CODE_INVALID,
+            message: "the request has no numeric id".to_string(),
+        };
+    };
+    let method = value["method"].as_str().unwrap_or("");
+    let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
+    match method {
+        METHOD_START => ClientFrame::Start { id },
+        METHOD_PROMPT => match prompt_params(&params) {
+            Ok((session_id, text)) => ClientFrame::Prompt {
+                id,
+                session_id,
+                text,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_DECIDE => match decide_params(&params) {
+            Ok((session_id, request_id, decision)) => ClientFrame::Decide {
+                id,
+                session_id,
+                request_id,
+                decision,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_THREADS => match session_params(&params) {
+            Ok(session_id) => ClientFrame::Threads { id, session_id },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_OPEN => match open_params(&params) {
+            Ok((session_id, thread_id)) => ClientFrame::Open {
+                id,
+                session_id,
+                thread_id,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_MODELS => match session_params(&params) {
+            Ok(session_id) => ClientFrame::Models { id, session_id },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_MODEL => match model_params(&params) {
+            Ok((session_id, model)) => ClientFrame::Model {
+                id,
+                session_id,
+                model,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_THINKING => match thinking_params(&params) {
+            Ok((session_id, level)) => ClientFrame::Thinking {
+                id,
+                session_id,
+                level,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_DELETE => match delete_params(&params) {
+            Ok((session_id, thread_id)) => ClientFrame::Delete {
+                id,
+                session_id,
+                thread_id,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_PATHS => match path_params(&params) {
+            Ok((session_id, query)) => ClientFrame::Paths {
+                id,
+                session_id,
+                query,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_SERVICE_LIST => match session_params(&params) {
+            Ok(session_id) => ClientFrame::ServiceList { id, session_id },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_SERVICE_LOGS => match service_id_params(&params) {
+            Ok((session_id, service_id)) => ClientFrame::ServiceLogs {
+                id,
+                session_id,
+                service_id,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_SERVICE_START => match service_start_params(&params) {
+            Ok((session_id, name, project, run)) => ClientFrame::ServiceStart {
+                id,
+                session_id,
+                name,
+                project,
+                run,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_SERVICE_STOP => match service_id_params(&params) {
+            Ok((session_id, service_id)) => ClientFrame::ServiceStop {
+                id,
+                session_id,
+                service_id,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_SERVICE_RESTART => match service_id_params(&params) {
+            Ok((session_id, service_id)) => ClientFrame::ServiceRestart {
+                id,
+                session_id,
+                service_id,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_SERVICE_PERSIST => match service_id_params(&params) {
+            Ok((session_id, service_id)) => ClientFrame::ServicePersist {
+                id,
+                session_id,
+                service_id,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        _ => ClientFrame::Reject {
+            id: Some(id),
+            code: CODE_METHOD,
+            message: "unknown method".to_string(),
+        },
+    }
+}
+
+fn prompt_params(params: &Value) -> Result<(SessionId, String), String> {
+    let session_id =
+        SessionId::new(required_str(params, "session_id")?).map_err(|error| error.to_string())?;
+    let text = required_str(params, "text")?;
+    if text.len() > MAX_FRAME_BYTES {
+        return Err("the prompt is too large".to_string());
+    }
+    Ok((session_id, text))
+}
+
+fn session_params(params: &Value) -> Result<SessionId, String> {
+    SessionId::new(required_str(params, "session_id")?).map_err(|error| error.to_string())
+}
+
+fn open_params(params: &Value) -> Result<(SessionId, Option<String>), String> {
+    let session_id = session_params(params)?;
+    let thread_id = params
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|id| !id.is_empty());
+    if let Some(id) = &thread_id
+        && (id.len() > 128 || id.contains(['\n', '\r']))
+    {
+        return Err("invalid thread id".to_string());
+    }
+    Ok((session_id, thread_id))
+}
+
+fn model_params(params: &Value) -> Result<(SessionId, String), String> {
+    let session_id = session_params(params)?;
+    let model = required_str(params, "model")?;
+    if model.is_empty() || model.len() > 200 || model.contains(['\n', '\r']) {
+        return Err("invalid model".to_string());
+    }
+    Ok((session_id, model))
+}
+
+fn thinking_params(params: &Value) -> Result<(SessionId, String), String> {
+    let session_id = session_params(params)?;
+    let level = required_str(params, "level")?;
+    if level.is_empty() || level.len() > 16 || level.contains(['\n', '\r']) {
+        return Err("invalid thinking level".to_string());
+    }
+    Ok((session_id, level))
+}
+
+fn delete_params(params: &Value) -> Result<(SessionId, String), String> {
+    let session_id = session_params(params)?;
+    let thread_id = required_str(params, "thread_id")?;
+    if thread_id.is_empty() || thread_id.len() > 128 || thread_id.contains(['\n', '\r']) {
+        return Err("invalid thread id".to_string());
+    }
+    Ok((session_id, thread_id))
+}
+
+fn path_params(params: &Value) -> Result<(SessionId, String), String> {
+    let session_id = session_params(params)?;
+    let query = params
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if query.len() > 200 || query.contains(['\n', '\r']) {
+        return Err("invalid path query".to_string());
+    }
+    Ok((session_id, query))
+}
+
+fn service_id_params(params: &Value) -> Result<(SessionId, String), String> {
+    let session_id = session_params(params)?;
+    let service_id = required_str(params, "service_id")?;
+    if !valid_service_id(&service_id) {
+        return Err("invalid service id".to_string());
+    }
+    Ok((session_id, service_id))
+}
+
+fn service_start_params(params: &Value) -> Result<(SessionId, String, String, String), String> {
+    let session_id = session_params(params)?;
+    let name = required_str(params, "name")?;
+    let project = required_str(params, "project")?;
+    let run = required_str(params, "run")?;
+    if name.is_empty()
+        || name.len() > 64
+        || project.is_empty()
+        || project.len() > 512
+        || run.is_empty()
+        || run.len() > 1024
+        || name.contains(['\n', '\r', '\0'])
+        || project.contains(['\n', '\r', '\0'])
+        || run.contains(['\n', '\r', '\0'])
+    {
+        return Err("invalid service start".to_string());
+    }
+    Ok((session_id, name, project, run))
+}
+
+fn valid_service_id(id: &str) -> bool {
+    let Some(name) = id.strip_prefix("local/") else {
+        return false;
+    };
+    !name.is_empty()
+        && name.len() <= 80
+        && name.matches('~').count() <= 1
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '~')
+}
+
+fn decide_params(params: &Value) -> Result<(SessionId, RequestId, Decision), String> {
+    let session_id =
+        SessionId::new(required_str(params, "session_id")?).map_err(|error| error.to_string())?;
+    let request_id =
+        RequestId::new(required_str(params, "request_id")?).map_err(|error| error.to_string())?;
+    let decision = match required_str(params, "decision")?.as_str() {
+        "allow" => Decision::Allow,
+        "deny" => Decision::Deny,
+        _ => return Err("decision must be allow or deny".to_string()),
+    };
+    Ok((session_id, request_id, decision))
+}
+
+fn required_str(params: &Value, key: &str) -> Result<String, String> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing {key}"))
+}
+
+pub fn decode_server_line(bytes: &[u8]) -> Result<ServerLine, ProtocolError> {
+    let value: Value =
+        serde_json::from_slice(bytes).map_err(|source| ProtocolError::Json(source.to_string()))?;
+    if let Some(method) = value.get("method").and_then(Value::as_str) {
+        if method == METHOD_EVENT {
+            let notice: ServerNotice = serde_json::from_value(value["params"].clone())
+                .map_err(|source| ProtocolError::Json(source.to_string()))?;
+            return Ok(ServerLine::Event(notice));
+        }
+        return Err(ProtocolError::Message(
+            "unexpected method from the daemon".to_string(),
+        ));
+    }
+    let id = value
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ProtocolError::Message("the response has no numeric id".to_string()))?;
+    if let Some(error) = value.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("daemon error")
+            .to_string();
+        return Ok(ServerLine::Error { id, message });
+    }
+    Ok(ServerLine::Result {
+        id,
+        result: value.get("result").cloned().unwrap_or_else(|| json!({})),
+    })
+}
+
+#[derive(Debug)]
+pub enum ServerLine {
+    Result { id: u64, result: Value },
+    Error { id: u64, message: String },
+    Event(ServerNotice),
+}
+
+pub fn cap(message: &str) -> String {
+    const MAX: usize = 400;
+    let mut out = String::new();
+    for ch in message.chars().take(MAX) {
+        out.push(ch);
+    }
+    if message.chars().nth(MAX).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+pub fn chmod_socket(path: &std::path::Path) -> Result<(), ProtocolError> {
+    set_mode(path, 0o700)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn oversized_frame_is_rejected() -> Result<(), ProtocolError> {
+        let mut raw = vec![b'a'; MAX_FRAME_BYTES + 8];
+        raw.push(b'\n');
+        let error = match read_frame(&mut Cursor::new(raw)) {
+            Ok(_) => {
+                return Err(ProtocolError::Message(
+                    "oversized frame was accepted".to_string(),
+                ));
+            }
+            Err(error) => error,
+        };
+        if !matches!(error, ProtocolError::FrameTooLarge) {
+            return Err(ProtocolError::Message(error.to_string()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_open_without_an_id_creates_a_thread() -> Result<(), ProtocolError> {
+        let frame = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":3,"method":"session/open","params":{"session_id":"s1"}}"#,
+        );
+        match frame {
+            ClientFrame::Open {
+                id: 3,
+                thread_id: None,
+                ..
+            } => Ok(()),
+            _ => Err(ProtocolError::Message(
+                "open did not create a thread".to_string(),
+            )),
+        }
+    }
+
+    #[test]
+    fn unknown_method_keeps_the_id() -> Result<(), ProtocolError> {
+        let frame = decode_client_frame(br#"{"jsonrpc":"2.0","id":7,"method":"nope","params":{}}"#);
+        match frame {
+            ClientFrame::Reject {
+                id: Some(7), code, ..
+            } => {
+                if code != CODE_METHOD {
+                    return Err(ProtocolError::Message(format!("code {code}")));
+                }
+                Ok(())
+            }
+            _ => Err(ProtocolError::Message("the id was dropped".to_string())),
+        }
+    }
+}

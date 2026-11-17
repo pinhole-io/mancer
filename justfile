@@ -1,0 +1,53 @@
+config := env_var_or_default("MANCER_CONFIG", "examples/config")
+
+# Start mancerd, wait until the socket listens, then open the window.
+default *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    umask 077
+    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+        bin_dir="${CARGO_TARGET_DIR}/debug"
+    else
+        bin_dir="${PWD}/target/debug"
+    fi
+    export PATH="${bin_dir}:${PATH}"
+    if [[ -z "${MANCER_SOCKET:-}" ]]; then
+        if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+            export MANCER_SOCKET="${XDG_RUNTIME_DIR}/mancer/mancerd.sock"
+        else
+            export MANCER_SOCKET="${HOME:-.}/.mancer/mancerd.sock"
+        fi
+    fi
+    log="$(dirname "$MANCER_SOCKET")/mancerd.log"
+    mkdir -p "$(dirname "$log")"
+    : >"$log"
+    chmod 600 "$log"
+    cargo build -p mancer-stub-agent -p mancer-daemon -p mancer-ui
+    "${bin_dir}/mancerd" --config "{{config}}" --socket "$MANCER_SOCKET" {{args}} >>"$log" 2>&1 &
+    daemon_pid=$!
+    trap 'kill "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" 2>/dev/null || true' EXIT INT TERM
+    while ! ss -lxn | grep -F -q -- "$MANCER_SOCKET"; do
+        if ! kill -0 "$daemon_pid" 2>/dev/null; then
+            echo "mancerd exited before the socket was ready; see $log" >&2
+            exit 1
+        fi
+        sleep 0.2
+    done
+    "${bin_dir}/mancer-ui"
+
+# Start the daemon. An empty agent argv runs the Harn turn loop.
+daemon *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+        bin_dir="${CARGO_TARGET_DIR}/debug"
+    else
+        bin_dir="${PWD}/target/debug"
+    fi
+    export PATH="${bin_dir}:${PATH}"
+    cargo build -p mancer-stub-agent -p mancer-daemon
+    exec "${bin_dir}/mancerd" --config "{{config}}" {{args}}
+
+# Open the window.
+ui:
+    cargo run -p mancer-ui

@@ -1,0 +1,291 @@
+# Local protocol
+
+The desktop client and `mancerd` speak newline-delimited JSON-RPC 2.0 on a Unix socket.
+
+There is no TCP listener. Remote and web transports are still open.
+
+## Socket
+
+- Path: `$XDG_RUNTIME_DIR/mancer/mancerd.sock`
+- Fallback: `~/.mancer/mancerd.sock`
+- Directory mode: `0700`
+- Socket mode: `0700`
+
+## Frames
+
+- One JSON object per line.
+- A line ends with `\n`. A trailing `\r` is allowed.
+- A frame larger than 1 MiB is rejected.
+- A bad frame returns a JSON-RPC error when the frame has an id.
+- A bad frame with no id becomes a `session/event` error.
+- The open session stays as it was.
+
+## Methods
+
+### `session/start`
+
+Params: `{}`
+
+Result:
+
+```json
+{ "session_id": "..." }
+```
+
+A second start returns error `-32001`. The first session stays open.
+
+### `session/prompt`
+
+Params:
+
+```json
+{ "session_id": "...", "text": "..." }
+```
+
+Result: `{}`
+
+The result arrives when the turn ends. Events arrive before that result.
+
+### `session/decide`
+
+Params:
+
+```json
+{ "session_id": "...", "request_id": "...", "decision": "allow" }
+```
+
+`decision` is `allow` or `deny`.
+
+Result: `{}`
+
+One permission is open at a time. A decide with no open permission returns error `-32003`.
+
+### `session/threads`
+
+Params:
+
+```json
+{ "session_id": "..." }
+```
+
+Result:
+
+```json
+{ "threads": [ { "id": "...", "preview": "New thread", "updated_at": "..." } ] }
+```
+
+`preview` is the first prompt. An empty conversation uses `New thread`. `updated_at` is UTC, `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+
+### `session/open`
+
+Params:
+
+```json
+{ "session_id": "...", "thread_id": "..." }
+```
+
+Omit `thread_id` to create a thread.
+
+Result:
+
+```json
+{
+  "id": "...",
+  "preview": "New thread",
+  "updated_at": "...",
+  "model": "...",
+  "thinking": "none",
+  "levels": ["none", "low", "medium", "high"],
+  "lines": [ { "role": "user", "text": "..." } ]
+}
+```
+
+`role` is `user`, `assistant`, `thinking`, or `tool`. `thinking` is the model reasoning. `tool` is one tool call, result, or block. The lines are the visible transcript, newest last. A long transcript keeps the newest lines. Older lines stay in Harn.
+
+A thread switch is rejected while a turn or a permission is open. The error is `-32004`.
+
+### `session/delete`
+
+Params:
+
+```json
+{ "session_id": "...", "thread_id": "..." }
+```
+
+Result:
+
+```json
+{ "opened": null }
+```
+
+`opened` is the next thread when the deleted thread was on screen. It uses the same fields as `session/open`. A delete is rejected while a turn or a permission is open.
+
+### `session/models`
+
+Params:
+
+```json
+{ "session_id": "..." }
+```
+
+Result:
+
+```json
+{ "current": "...", "thinking": "none", "models": ["..."], "levels": ["none", "low"] }
+```
+
+`models` leaves out embedding models. `levels` is the reasoning list for the current model. A catalog failure returns a short error. The current model stays.
+
+### `session/model`
+
+Params:
+
+```json
+{ "session_id": "...", "model": "..." }
+```
+
+Result:
+
+```json
+{ "levels": ["none", "low"] }
+```
+
+This sets the model on the active thread. It does not write a Mancer config key. `levels` is the reasoning list for the new model. A change is rejected while a turn or a permission is open.
+
+### `session/thinking`
+
+Params:
+
+```json
+{ "session_id": "...", "level": "low" }
+```
+
+Result: `{}`
+
+This sets the reasoning level on the active thread. A level the model does not accept is rejected. A change is rejected while a turn or a permission is open.
+
+### `session/paths`
+
+Params:
+
+```json
+{ "session_id": "...", "query": "src" }
+```
+
+`query` may be empty.
+
+Result:
+
+```json
+{ "paths": ["src/main.rs"] }
+```
+
+The list has at most 20 workspace paths. The window inserts `@` plus the path.
+
+### `service/list`
+
+Params:
+
+```json
+{ "session_id": "..." }
+```
+
+Result:
+
+```json
+{ "services": [ { "id": "local/api", "name": "api", "state": "running", "port": 41000, "on_crash": "report" } ] }
+```
+
+`state` is `stopped`, `starting`, `running`, `unhealthy`, `backing_off`, or `failed`. `on_crash` is `report` or `investigate`. `investigate` is recorded only. It does not start an agent. This call does not wait for a turn.
+
+### `service/logs`
+
+Params:
+
+```json
+{ "session_id": "...", "service_id": "local/api" }
+```
+
+Result:
+
+```json
+{ "text": "..." }
+```
+
+`text` is the tail of the process output. It does not include environment values.
+
+### `service/start`
+
+Params:
+
+```json
+{ "session_id": "...", "name": "api", "project": "/work/acme", "run": "cargo run --bin api" }
+```
+
+Result: one service object, the same fields as a list row.
+
+This starts an ephemeral service for the session. The result arrives when the process is spawned. It does not wait until the process is healthy. A second copy of the same name gets another port.
+
+### `service/stop`
+
+Params:
+
+```json
+{ "session_id": "...", "service_id": "local/api" }
+```
+
+Result: `{}`
+
+### `service/restart`
+
+Params:
+
+```json
+{ "session_id": "...", "service_id": "local/api" }
+```
+
+Result: `{}`
+
+### `service/persist`
+
+Params:
+
+```json
+{ "session_id": "...", "service_id": "local/api" }
+```
+
+Result: `{}`
+
+This writes `automations/agent/<name>.lua` in the config directory and reloads it. The file mode is `0600`. A missing config directory is an error.
+
+## Events
+
+Method: `session/event`
+
+The params object has a `type` field.
+
+| `type` | Fields |
+| --- | --- |
+| `assistant` | `text` |
+| `thinking` | `text` |
+| `tool` | `text` |
+| `permission_requested` | `request` (`id`, `kind`, `title`, optional `command`, optional `path`) |
+| `memory` | `marker` (`injected` or `saved`), `text` |
+| `turn_ended` | none |
+| `error` | `message` |
+| `service` | `id`, `name`, `state`, `on_crash` |
+
+`kind` is `read`, `edit`, `execute`, or `fetch`.
+
+## Errors
+
+| Code | Meaning |
+| --- | --- |
+| `-32700` | The frame is not JSON |
+| `-32600` | The frame is not a request |
+| `-32601` | The method is unknown |
+| `-32602` | The params are invalid |
+| `-32001` | A session is already open |
+| `-32002` | The session id does not match |
+| `-32003` | No permission is waiting |
+| `-32004` | A turn is already running, or the turn failed |

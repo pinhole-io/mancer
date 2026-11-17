@@ -1,0 +1,42 @@
+[workspace]
+members = [
+    "crates/mancer-protocol",
+    "crates/mancer-acp",
+    "crates/mancer-stub-agent",
+    "crates/mancer-lua",
+    "crates/mancer-services",
+    "crates/mancer-daemon",
+    "crates/mancer-ui",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[workspace.dependencies]
+agent-client-protocol = "=5.3.0"
+clap = { version = "4", features = ["derive"] }
+mlua = { version = "0.10", features = ["lua54", "vendored"] }
+mancer-acp = { path = "crates/mancer-acp" }
+mancer-daemon = { path = "crates/mancer-daemon" }
+mancer-lua = { path = "crates/mancer-lua" }
+mancer-protocol = { path = "crates/mancer-protocol" }
+mancer-services = { path = "crates/mancer-services" }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "net", "process", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "ansi"] }
+
+[workspace.lints.clippy]
+expect_used = "warn"
+unwrap_used = "warn"
+
+# xattr 0.2.3 reads `libc::ENOATTR`. Current libc does not define that name on Linux.
+[patch.crates-io]
+xattr = { path = "third_party/xattr" }

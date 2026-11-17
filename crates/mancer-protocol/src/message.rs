@@ -1,0 +1,204 @@
+use serde::{Deserialize, Serialize};
+
+use crate::error::ProtocolError;
+
+pub const METHOD_START: &str = "session/start";
+pub const METHOD_PROMPT: &str = "session/prompt";
+pub const METHOD_DECIDE: &str = "session/decide";
+pub const METHOD_THREADS: &str = "session/threads";
+pub const METHOD_OPEN: &str = "session/open";
+pub const METHOD_MODELS: &str = "session/models";
+pub const METHOD_MODEL: &str = "session/model";
+pub const METHOD_THINKING: &str = "session/thinking";
+pub const METHOD_PATHS: &str = "session/paths";
+pub const METHOD_DELETE: &str = "session/delete";
+pub const METHOD_SERVICE_LIST: &str = "service/list";
+pub const METHOD_SERVICE_LOGS: &str = "service/logs";
+pub const METHOD_SERVICE_START: &str = "service/start";
+pub const METHOD_SERVICE_STOP: &str = "service/stop";
+pub const METHOD_SERVICE_RESTART: &str = "service/restart";
+pub const METHOD_SERVICE_PERSIST: &str = "service/persist";
+pub const METHOD_EVENT: &str = "session/event";
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionId(String);
+
+impl SessionId {
+    pub fn new(value: impl Into<String>) -> Result<Self, ProtocolError> {
+        parse_id(value.into(), "session id").map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RequestId(String);
+
+impl RequestId {
+    pub fn new(value: impl Into<String>) -> Result<Self, ProtocolError> {
+        parse_id(value.into(), "request id").map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn parse_id(value: String, label: &str) -> Result<String, ProtocolError> {
+    if value.is_empty() || value.len() > 128 || value.contains(['\n', '\r']) {
+        return Err(ProtocolError::Message(format!("invalid {label}")));
+    }
+    Ok(value)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolKind {
+    Read,
+    Edit,
+    Execute,
+    Fetch,
+}
+
+impl ToolKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Execute => "execute",
+            Self::Fetch => "fetch",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryMarker {
+    Injected,
+    Saved,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    pub id: RequestId,
+    pub kind: ToolKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRow {
+    pub id: String,
+    pub preview: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadList {
+    pub threads: Vec<ThreadRow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineRole {
+    User,
+    Assistant,
+    Thinking,
+    Tool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptLine {
+    pub role: LineRole,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenedThread {
+    pub id: String,
+    pub preview: String,
+    pub updated_at: String,
+    pub model: String,
+    pub thinking: String,
+    #[serde(default)]
+    pub levels: Vec<String>,
+    pub lines: Vec<TranscriptLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelList {
+    pub current: String,
+    pub thinking: String,
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub levels: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathList {
+    pub paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub port: u16,
+    pub on_crash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceList {
+    pub services: Vec<ServiceStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceLogs {
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerNotice {
+    Assistant {
+        text: String,
+    },
+    PermissionRequested {
+        request: PermissionRequest,
+    },
+    Memory {
+        marker: MemoryMarker,
+        text: String,
+    },
+    TurnEnded,
+    Error {
+        message: String,
+    },
+    Thinking {
+        text: String,
+    },
+    Tool {
+        text: String,
+    },
+    Service {
+        id: String,
+        name: String,
+        state: String,
+        on_crash: String,
+    },
+}

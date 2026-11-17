@@ -1,0 +1,2152 @@
+//! GPL desktop window. It speaks the public socket protocol only.
+
+mod composer;
+mod markdown;
+mod mention;
+mod style;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+use composer::{
+    Backspace, Composer, ComposerEvent, InsertNewline, MoveLeft, MoveRight, Paste, Submit,
+};
+use gpui::{
+    AnyElement, App, Application, Bounds, Context, DragMoveEvent, Entity, KeyBinding, MouseButton,
+    Rgba, ScrollHandle, SharedString, Timer, Window, WindowBounds, WindowOptions, div, prelude::*,
+    px, size,
+};
+use mancer_protocol::{
+    Client, Decision, LineRole, ModelList, OpenedThread, PermissionRequest, ServerNotice,
+    ServiceStatus, SessionId, ThreadRow, default_socket_path,
+};
+use mention::{Mention, active_mention, insert_mention, short_age};
+
+fn main() {
+    Application::new().run(|cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("enter", Submit, Some("Composer")),
+            KeyBinding::new("shift-enter", InsertNewline, Some("Composer")),
+            KeyBinding::new("backspace", Backspace, Some("Composer")),
+            KeyBinding::new("left", MoveLeft, Some("Composer")),
+            KeyBinding::new("right", MoveRight, Some("Composer")),
+            KeyBinding::new("secondary-v", Paste, Some("Composer")),
+            KeyBinding::new("shift-insert", Paste, Some("Composer")),
+            KeyBinding::new("paste", Paste, Some("Composer")),
+        ]);
+        let (notes_tx, notes_rx) = mpsc::channel();
+        let link = Link::start(socket_path(), notes_tx);
+        let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
+        let window = match cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            |window, cx| {
+                cx.new(|cx| {
+                    let composer = cx.new(Composer::new);
+                    let search = cx.new(Composer::search);
+                    composer.read(cx).focus(window);
+                    Desk::new(composer, search, link)
+                })
+            },
+        ) {
+            Ok(window) => window,
+            Err(error) => {
+                eprintln!("mancer: {error}");
+                return;
+            }
+        };
+        let desk = match window.update(cx, |_, _, cx| cx.entity()) {
+            Ok(desk) => desk,
+            Err(error) => {
+                eprintln!("mancer: {error}");
+                return;
+            }
+        };
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let _ = window.update(cx, |desk, window, cx| {
+            desk.composer.read(cx).focus(window);
+            let composer = desk.composer.clone();
+            let search = desk.search.clone();
+            cx.subscribe(
+                &composer,
+                |desk, _, event: &ComposerEvent, cx| match event {
+                    ComposerEvent::Submit(text) => desk.send_prompt(text.clone(), cx),
+                    ComposerEvent::Edit { text, cursor } => desk.on_draft(text, *cursor, cx),
+                },
+            )
+            .detach();
+            cx.subscribe(&search, |desk, _, event: &ComposerEvent, cx| {
+                if let ComposerEvent::Edit { text, .. } = event {
+                    desk.filter = text.clone();
+                    cx.notify();
+                }
+            })
+            .detach();
+        });
+        cx.spawn(async move |cx| {
+            let mut tick = 0u8;
+            loop {
+                Timer::after(Duration::from_millis(40)).await;
+                let mut batch = Vec::new();
+                while let Ok(note) = notes_rx.try_recv() {
+                    batch.push(note);
+                }
+                tick = tick.wrapping_add(1);
+                let pulse = tick.is_multiple_of(8);
+                let tool_tick = tick.is_multiple_of(10);
+                if batch.is_empty() && !pulse && !tool_tick {
+                    continue;
+                }
+                let applied = cx.update(|cx| {
+                    desk.update(cx, |desk, cx| {
+                        let fresh = !batch.is_empty();
+                        if fresh {
+                            desk.apply(batch);
+                        }
+                        let settled = tool_tick && desk.tick_tools();
+                        if pulse && desk.thinking() {
+                            desk.pulse();
+                            cx.notify();
+                        } else if fresh || settled {
+                            cx.notify();
+                        }
+                    });
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+}
+
+fn socket_path() -> PathBuf {
+    match std::env::var_os("MANCER_SOCKET") {
+        Some(value) => PathBuf::from(value),
+        None => default_socket_path(),
+    }
+}
+
+const RAIL_MIN: f32 = 180.;
+const RAIL_MAX: f32 = 480.;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Menu {
+    Closed,
+    Models,
+    Thinking,
+}
+
+struct RailDrag;
+
+struct DragGhost;
+
+impl Render for DragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+struct Desk {
+    composer: Entity<Composer>,
+    search: Entity<Composer>,
+    link: Link,
+    scroll: ScrollHandle,
+    status: SharedString,
+    preview: String,
+    thread_id: String,
+    threads: Vec<ThreadRow>,
+    filter: String,
+    model: String,
+    thinking: String,
+    models: Vec<String>,
+    levels: Vec<String>,
+    menu: Menu,
+    rail_width: f32,
+    paths: Vec<String>,
+    services: Vec<ServiceStatus>,
+    service_id: Option<String>,
+    service_logs: String,
+    trace_open: bool,
+    path_query: Option<String>,
+    mention: Option<Mention>,
+    lines: Vec<Entry>,
+    tools: ToolFace,
+    tool_open: Option<usize>,
+    pending: Option<PermissionRequest>,
+    held: String,
+    deciding: bool,
+    sending: bool,
+    phase: u8,
+}
+
+enum Entry {
+    User(String),
+    Note(SharedString),
+    Reply(String),
+    Thinking(String),
+    Tool(String),
+}
+
+impl Desk {
+    fn new(composer: Entity<Composer>, search: Entity<Composer>, link: Link) -> Self {
+        Self {
+            composer,
+            search,
+            link,
+            scroll: ScrollHandle::new(),
+            status: "Looking for the daemon.".into(),
+            preview: "New thread".to_string(),
+            thread_id: String::new(),
+            threads: Vec::new(),
+            filter: String::new(),
+            model: String::new(),
+            thinking: String::new(),
+            models: Vec::new(),
+            levels: Vec::new(),
+            menu: Menu::Closed,
+            rail_width: 240.,
+            paths: Vec::new(),
+            services: Vec::new(),
+            service_id: None,
+            service_logs: String::new(),
+            trace_open: false,
+            path_query: None,
+            mention: None,
+            lines: Vec::new(),
+            tools: ToolFace::new(),
+            tool_open: None,
+            pending: None,
+            held: String::new(),
+            deciding: false,
+            sending: false,
+            phase: 0,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.sending || self.pending.is_some()
+    }
+
+    fn thinking(&self) -> bool {
+        self.sending && self.pending.is_none()
+    }
+
+    fn pulse(&mut self) {
+        self.phase = self.phase.wrapping_add(1) % 3;
+    }
+
+    fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.sending || self.pending.is_some() {
+            return;
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let text = text.to_string();
+        self.composer.update(cx, |composer, cx| composer.clear(cx));
+        self.mention = None;
+        self.paths.clear();
+        self.lines.push(Entry::User(text.clone()));
+        if self.preview == "New thread" {
+            self.preview = clip_preview(&text);
+            if let Some(row) = self.threads.iter_mut().find(|row| row.id == self.thread_id) {
+                row.preview = self.preview.clone();
+            }
+        }
+        self.trim_lines();
+        self.sending = true;
+        self.phase = 0;
+        self.menu = Menu::Closed;
+        self.link.prompt(text);
+        cx.notify();
+    }
+
+    fn on_draft(&mut self, text: &str, cursor: usize, cx: &mut Context<Self>) {
+        let mention = active_mention(text, cursor);
+        let query = mention.as_ref().map(|item| item.query.clone());
+        self.mention = mention;
+        if query == self.path_query {
+            cx.notify();
+            return;
+        }
+        self.path_query = query.clone();
+        self.paths.clear();
+        if let Some(query) = query {
+            self.link.paths(query);
+        }
+        cx.notify();
+    }
+
+    fn add_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_mark("@", window, cx);
+    }
+
+    fn insert_slash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_mark("/", window, cx);
+    }
+
+    fn insert_mark(&mut self, mark: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = Menu::Closed;
+        let mark = mark.to_string();
+        self.composer
+            .update(cx, |composer, cx| composer.insert_mark(&mark, cx));
+        self.composer.read(cx).focus(window);
+    }
+
+    fn send_draft(&mut self, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.submit_current(cx));
+    }
+
+    fn pick_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(mention) = self.mention.clone() else {
+            return;
+        };
+        self.composer.update(cx, |composer, cx| {
+            let (text, cursor) = composer_insert(composer, &mention, &path);
+            composer.apply_text(text, cursor, cx);
+        });
+    }
+
+    fn open_thread(&mut self, id: Option<String>) {
+        if self.busy() {
+            return;
+        }
+        self.menu = Menu::Closed;
+        self.link.open(id);
+    }
+
+    fn delete_thread(&mut self, id: String) {
+        if self.busy() {
+            return;
+        }
+        self.menu = Menu::Closed;
+        self.link.delete(id);
+    }
+
+    fn toggle_menu(&mut self, menu: Menu) {
+        self.menu = if self.menu == menu {
+            Menu::Closed
+        } else {
+            menu
+        };
+        if self.menu == Menu::Models && self.models.is_empty() {
+            self.link.models();
+        }
+    }
+
+    fn choose_model(&mut self, model: String) {
+        if self.busy() {
+            return;
+        }
+        self.model = model.clone();
+        self.menu = Menu::Closed;
+        self.link.set_model(model);
+    }
+
+    fn choose_thinking(&mut self, level: String) {
+        if self.busy() {
+            return;
+        }
+        self.menu = Menu::Closed;
+        self.link.set_thinking(level);
+    }
+
+    fn show_service(&mut self, id: String) {
+        if self.service_id.as_deref() == Some(id.as_str()) {
+            self.service_id = None;
+            self.service_logs.clear();
+            self.trace_open = false;
+            return;
+        }
+        self.service_logs.clear();
+        self.trace_open = false;
+        self.service_id = Some(id.clone());
+        self.link.service_logs(id);
+    }
+
+    fn stop_service(&mut self, id: String) {
+        self.link.service_stop(id);
+    }
+
+    fn restart_service(&mut self, id: String) {
+        self.link.service_restart(id);
+    }
+
+    fn toggle_trace(&mut self) {
+        self.trace_open = !self.trace_open;
+    }
+
+    fn choose(&mut self, decision: Decision) {
+        let Some(request) = self.pending.clone() else {
+            return;
+        };
+        if self.deciding {
+            return;
+        }
+        self.deciding = true;
+        self.link.decide(request.id, decision);
+    }
+
+    fn apply(&mut self, notes: Vec<Note>) {
+        for note in notes {
+            match note {
+                Note::Status(text) => self.status = text.into(),
+                Note::Notice(notice) => self.notice(notice),
+                Note::Decided(decision) => self.decided(decision),
+                Note::PromptDone => {
+                    self.sending = false;
+                    self.link.refresh();
+                }
+                Note::PromptFailed(message) => {
+                    self.sending = false;
+                    self.push_note(message);
+                }
+                Note::DecideFailed(message) => {
+                    self.deciding = false;
+                    self.push_note(message);
+                }
+                Note::Loaded(loaded) => self.load(loaded),
+                Note::Threads(rows) => self.threads = rows,
+                Note::Opened(opened) => self.show_thread(opened),
+                Note::Models(list) => {
+                    self.model = list.current;
+                    self.thinking = list.thinking;
+                    self.models = list.models;
+                    self.levels = list.levels;
+                }
+                Note::Levels(levels) => self.levels = levels,
+                Note::Thinking(level) => self.thinking = level,
+                Note::Paths { query, paths } => {
+                    if self.path_query.as_deref() == Some(query.as_str()) {
+                        self.paths = paths;
+                    }
+                }
+                Note::CallFailed(message) => self.push_note(message),
+                Note::Deleted { id, opened } => self.deleted(id, opened),
+                Note::Services(rows) => self.services = rows,
+                Note::ServiceLogs { id, text } => {
+                    if self.service_id.as_deref() == Some(id.as_str()) {
+                        self.service_logs = text;
+                    }
+                }
+            }
+        }
+    }
+
+    fn notice(&mut self, notice: ServerNotice) {
+        match notice {
+            ServerNotice::Assistant { text } => {
+                if text.is_empty() {
+                    return;
+                }
+                if self.pending.is_some() {
+                    self.held.push_str(&text);
+                } else {
+                    self.push_reply(&text);
+                }
+            }
+            ServerNotice::Thinking { text } => {
+                if text.is_empty() {
+                    return;
+                }
+                append_thinking(&mut self.lines, self.sending, &text);
+                self.trim_lines();
+            }
+            ServerNotice::Tool { text } => {
+                if text.is_empty() {
+                    return;
+                }
+                self.push_tool(text);
+            }
+            ServerNotice::PermissionRequested { request } => {
+                self.pending = Some(request);
+                self.deciding = false;
+            }
+            ServerNotice::Memory { text, .. } | ServerNotice::Error { message: text } => {
+                self.push_note(text);
+            }
+            ServerNotice::TurnEnded => {
+                self.sending = false;
+                self.tools.settle();
+                self.link.refresh();
+            }
+            ServerNotice::Service {
+                id,
+                name,
+                state,
+                on_crash,
+            } => {
+                if let Some(row) = self.services.iter_mut().find(|row| row.id == id) {
+                    row.name = name;
+                    row.state = state;
+                    row.on_crash = on_crash;
+                } else {
+                    self.services.push(ServiceStatus {
+                        id: id.clone(),
+                        name,
+                        state,
+                        port: 0,
+                        on_crash,
+                    });
+                    self.link.services();
+                }
+                if self.service_id.as_deref() == Some(id.as_str()) {
+                    self.link.service_logs(id);
+                }
+            }
+        }
+    }
+
+    fn load(&mut self, loaded: Loaded) {
+        self.threads = loaded.threads;
+        match loaded.opened {
+            Ok(opened) => self.show_thread(opened),
+            Err(message) => self.status = message.into(),
+        }
+        match loaded.models {
+            Ok(list) => {
+                self.model = list.current;
+                self.thinking = list.thinking;
+                self.models = list.models;
+                self.levels = list.levels;
+            }
+            Err(message) => {
+                if self.model.is_empty() {
+                    self.status = message.into();
+                }
+            }
+        }
+    }
+
+    fn deleted(&mut self, id: String, opened: Option<OpenedThread>) {
+        self.threads.retain(|row| row.id != id);
+        if let Some(opened) = opened {
+            self.show_thread(opened);
+            return;
+        }
+        if self.thread_id == id {
+            self.thread_id.clear();
+            self.preview = "New thread".to_string();
+            self.lines.clear();
+            self.held.clear();
+        }
+    }
+
+    fn show_thread(&mut self, opened: OpenedThread) {
+        self.thread_id = opened.id;
+        self.preview = if opened.preview.is_empty() {
+            "New thread".to_string()
+        } else {
+            opened.preview
+        };
+        if !opened.model.is_empty() {
+            self.model = opened.model;
+        }
+        if !opened.thinking.is_empty() {
+            self.thinking = opened.thinking;
+        }
+        self.levels = opened.levels;
+        self.lines = opened
+            .lines
+            .into_iter()
+            .map(|line| match line.role {
+                LineRole::User => Entry::User(line.text),
+                LineRole::Assistant => Entry::Reply(line.text),
+                LineRole::Thinking => Entry::Thinking(line.text),
+                LineRole::Tool => Entry::Tool(line.text),
+            })
+            .collect();
+        self.tools.clear();
+        self.tool_open = None;
+        self.held.clear();
+        self.sending = false;
+        let updated_at = opened.updated_at;
+        if let Some(row) = self.threads.iter_mut().find(|row| row.id == self.thread_id) {
+            row.preview = self.preview.clone();
+            row.updated_at = updated_at;
+        } else if !self.thread_id.is_empty() {
+            self.threads.insert(
+                0,
+                ThreadRow {
+                    id: self.thread_id.clone(),
+                    preview: self.preview.clone(),
+                    updated_at,
+                },
+            );
+        }
+    }
+
+    fn decided(&mut self, _decision: Decision) {
+        self.deciding = false;
+        self.pending = None;
+        if self.held.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.held);
+        self.push_reply(&text);
+    }
+
+    fn push_note(&mut self, text: impl Into<SharedString>) {
+        self.lines.push(Entry::Note(text.into()));
+        self.trim_lines();
+    }
+
+    fn push_reply(&mut self, text: &str) {
+        append_reply(&mut self.lines, self.sending, text);
+        self.trim_lines();
+    }
+
+    fn push_tool(&mut self, text: String) {
+        let group = tool_group_start(&self.lines);
+        self.lines.push(Entry::Tool(text));
+        let latest = self.lines.len() - 1;
+        self.tools.note(group, latest);
+        self.trim_lines();
+    }
+
+    fn toggle_tools(&mut self, start: usize) {
+        self.tool_open = if self.tool_open == Some(start) {
+            None
+        } else {
+            Some(start)
+        };
+    }
+
+    fn tick_tools(&mut self) -> bool {
+        self.tools.tick()
+    }
+
+    fn trim_lines(&mut self) {
+        if self.lines.len() > 400 {
+            let extra = self.lines.len() - 400;
+            self.lines.drain(0..extra);
+            self.tools.clear();
+            self.tool_open = None;
+        }
+    }
+}
+
+fn append_reply(lines: &mut Vec<Entry>, sending: bool, text: &str) {
+    if sending && let Some(Entry::Reply(current)) = lines.last_mut() {
+        current.push_str(text);
+        return;
+    }
+    lines.push(Entry::Reply(text.to_string()));
+}
+
+fn append_thinking(lines: &mut Vec<Entry>, sending: bool, text: &str) {
+    if sending && let Some(Entry::Thinking(current)) = lines.last_mut() {
+        current.push_str(text);
+        return;
+    }
+    lines.push(Entry::Thinking(text.to_string()));
+}
+
+impl Render for Desk {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let waiting = self.thinking();
+        let blocks = transcript_blocks(&self.lines);
+        let show_wait = waiting
+            && !matches!(
+                self.lines.last(),
+                Some(Entry::Reply(_) | Entry::Thinking(_) | Entry::Tool(_))
+            );
+        let mut rows = blocks.len();
+        if show_wait {
+            rows += 1;
+        }
+        if waiting && rows > 0 {
+            self.scroll.scroll_to_item(rows - 1);
+        }
+        let needle = self.filter.to_lowercase();
+        let listed: Vec<ThreadRow> = self
+            .threads
+            .iter()
+            .filter(|row| needle.is_empty() || row.preview.to_lowercase().contains(&needle))
+            .cloned()
+            .collect();
+        let active = self.thread_id.clone();
+        let preview: SharedString = if self.preview.is_empty() {
+            "New thread".into()
+        } else {
+            self.preview.clone().into()
+        };
+        let model_label: SharedString = if self.model.is_empty() {
+            "model".into()
+        } else {
+            self.model.clone().into()
+        };
+        let thinking_level: SharedString = if self.thinking.is_empty() {
+            "none".into()
+        } else {
+            self.thinking.clone().into()
+        };
+        let status_text: SharedString = if self.pending.is_some() {
+            "Waiting for you.".into()
+        } else {
+            self.status.clone()
+        };
+        let mut main = style::pane()
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(thread_tab(preview));
+        let mut transcript = div()
+            .id("transcript")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .px_4()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_3();
+        for block in blocks {
+            transcript = match block {
+                Block::Line(index) => match self.lines.get(index) {
+                    Some(entry) => transcript.child(draw_entry(entry)),
+                    None => transcript,
+                },
+                Block::Tools { start, items } => {
+                    let shown = self.tools.label_at(start, items.len());
+                    let open = self.tool_open == Some(start);
+                    transcript.child(tool_menu(cx, start, &items, shown, open))
+                }
+            };
+        }
+        if show_wait {
+            transcript = transcript.child(
+                div()
+                    .text_sm()
+                    .text_color(style::muted())
+                    .child(thinking_label(self.phase)),
+            );
+        }
+        main = main.child(transcript);
+        if let Some(request) = &self.pending {
+            let label: SharedString = describe(request).into();
+            main = main.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .bg(style::raised())
+                    .items_center()
+                    .child(div().flex_1().child(label))
+                    .child(style::decision_button(
+                        "allow",
+                        "Allow",
+                        true,
+                        cx.listener(|desk, _, _, cx| {
+                            desk.choose(Decision::Allow);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(style::decision_button(
+                        "deny",
+                        "Deny",
+                        false,
+                        cx.listener(|desk, _, _, cx| {
+                            desk.choose(Decision::Deny);
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+        if self.mention.is_some() && !self.paths.is_empty() {
+            let paths = self.paths.clone();
+            main = main.child(div().px_4().py_1().flex().flex_col().children(
+                paths.into_iter().map(|path| {
+                    let label: SharedString = path.clone().into();
+                    let row_id: SharedString = format!("path-{path}").into();
+                    style::menu_row(
+                        row_id,
+                        label,
+                        cx.listener(move |desk, _, _, cx| {
+                            desk.pick_path(path.clone(), cx);
+                        }),
+                    )
+                }),
+            ));
+        }
+        let ready = !self.composer.read(cx).text().trim().is_empty();
+        let focused = self.composer.read(cx).is_focused(window);
+        main = main.child(input_panel(
+            cx,
+            self.composer.clone(),
+            PanelState {
+                model: model_label.clone(),
+                thinking: thinking_level.clone(),
+                menu: self.menu,
+                ready,
+                focused,
+            },
+        ));
+        if self.menu != Menu::Closed {
+            let names = match self.menu {
+                Menu::Models => self.models.clone(),
+                Menu::Thinking => shown_levels(&self.levels),
+                Menu::Closed => Vec::new(),
+            };
+            main = main.child(flyout(cx, self.menu == Menu::Thinking, names));
+        }
+        let body = div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_row()
+            .p(style::gutter())
+            .child(rail(
+                cx,
+                &listed,
+                &active,
+                self.search.clone(),
+                self.rail_width,
+                ServiceView {
+                    rows: &self.services,
+                    open: self.service_id.as_deref(),
+                    logs: &self.service_logs,
+                    trace: self.trace_open,
+                },
+            ))
+            .child(resize_handle())
+            .child(main);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(style::window())
+            .text_color(style::text())
+            .on_drag_move(cx.listener(|desk, event: &DragMoveEvent<RailDrag>, _, cx| {
+                desk.rail_width = rail_width_at(f32::from(event.event.position.x));
+                cx.notify();
+            }))
+            .child(body)
+            .child(status_bar(status_text, model_label, thinking_level))
+    }
+}
+
+struct ServiceView<'a> {
+    rows: &'a [ServiceStatus],
+    open: Option<&'a str>,
+    logs: &'a str,
+    trace: bool,
+}
+
+fn rail(
+    cx: &mut Context<Desk>,
+    rows: &[ThreadRow],
+    active: &str,
+    search: Entity<Composer>,
+    width: f32,
+    services: ServiceView<'_>,
+) -> impl IntoElement {
+    let mut list = div()
+        .id("threads")
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_2();
+    list = list.child(style::text_button(
+        "new-thread",
+        "New thread",
+        cx.listener(|desk, _, _, cx| {
+            desk.open_thread(None);
+            cx.notify();
+        }),
+    ));
+    for row in rows {
+        let id = row.id.clone();
+        let delete_id = row.id.clone();
+        let selected = row.id == active;
+        let title: SharedString = row.preview.clone().into();
+        let age: SharedString = short_age(&row.updated_at).into();
+        list = list.child(style::thread_row(
+            &row.id,
+            title,
+            age,
+            selected,
+            cx.listener(move |desk, _, _, cx| {
+                desk.open_thread(Some(id.clone()));
+                cx.notify();
+            }),
+            cx.listener(move |desk, _, _, cx| {
+                desk.delete_thread(delete_id.clone());
+                cx.notify();
+            }),
+        ));
+    }
+    style::pane()
+        .w(px(width))
+        .flex_shrink_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .py_3()
+        .child(div().px_2().child(search))
+        .child(list)
+        .child(service_pane(cx, services))
+}
+
+fn service_pane(cx: &mut Context<Desk>, services: ServiceView<'_>) -> impl IntoElement {
+    let ServiceView {
+        rows,
+        open,
+        logs,
+        trace,
+    } = services;
+    let mut pane = div()
+        .id("services")
+        .flex_shrink_0()
+        .max_h(px(340.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .px_2()
+        .pt_2()
+        .border_t_1()
+        .border_color(style::border())
+        .child(div().text_xs().text_color(style::muted()).child("Services"));
+    if rows.is_empty() {
+        return pane.child(
+            div()
+                .text_xs()
+                .text_color(style::muted())
+                .child("No services."),
+        );
+    }
+    for service in rows {
+        let id = service.id.clone();
+        let name: SharedString = service.name.clone().into();
+        let row_id: SharedString = format!("svc-{id}").into();
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(style::border())
+            .bg(style::raised())
+            .child(
+                div()
+                    .id(row_id)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w(px(0.))
+                    .px_1()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|row| row.bg(style::row_hover()))
+                    .child(div().flex_1().min_w(px(0.)).child(name))
+                    .child(status_icon(&service.state))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |desk, _, _, cx| {
+                            desk.show_service(id.clone());
+                            cx.notify();
+                        }),
+                    ),
+            );
+        if open == Some(service.id.as_str()) {
+            let stop_id = service.id.clone();
+            let restart_id = service.id.clone();
+            card = card.child(div().rounded_md().bg(style::chip()).py_1().child(fault_row(
+                cx,
+                &service.id,
+                logs,
+                trace,
+            )));
+            card = card.child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(style::border())
+                    .pt_1()
+                    .child(style::menu_row(
+                        SharedString::from(format!("stop-{}", service.id)),
+                        "Stop".into(),
+                        cx.listener(move |desk, _, _, cx| {
+                            desk.stop_service(stop_id.clone());
+                            cx.notify();
+                        }),
+                    ))
+                    .child(style::menu_row(
+                        SharedString::from(format!("restart-{}", service.id)),
+                        "Restart".into(),
+                        cx.listener(move |desk, _, _, cx| {
+                            desk.restart_service(restart_id.clone());
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+        pane = pane.child(card);
+    }
+    pane
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusKind {
+    Running,
+    Starting,
+    Stopped,
+    Unhealthy,
+    BackingOff,
+    Failed,
+    Unknown,
+}
+
+fn status_kind(state: &str) -> StatusKind {
+    match state {
+        "running" => StatusKind::Running,
+        "starting" => StatusKind::Starting,
+        "stopped" => StatusKind::Stopped,
+        "unhealthy" => StatusKind::Unhealthy,
+        "backing_off" => StatusKind::BackingOff,
+        "failed" => StatusKind::Failed,
+        _ => StatusKind::Unknown,
+    }
+}
+
+fn status_icon(state: &str) -> AnyElement {
+    let mark = match status_kind(state) {
+        StatusKind::Running => disc(style::allow(), true),
+        StatusKind::Starting => disc(style::focus_border(), false),
+        StatusKind::Stopped => square(style::muted()),
+        StatusKind::Unhealthy => disc(style::danger(), false),
+        StatusKind::BackingOff => wait_marks(),
+        StatusKind::Failed => div()
+            .text_sm()
+            .text_color(style::danger())
+            .child("×")
+            .into_any_element(),
+        StatusKind::Unknown => disc(style::muted(), false),
+    };
+    div()
+        .w(px(16.))
+        .h(px(16.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(mark)
+        .into_any_element()
+}
+
+fn disc(color: Rgba, filled: bool) -> AnyElement {
+    let mut mark = div().w(px(8.)).h(px(8.)).rounded_full();
+    if filled {
+        mark = mark.bg(color);
+    } else {
+        mark = mark.border_1().border_color(color);
+    }
+    mark.into_any_element()
+}
+
+fn square(color: Rgba) -> AnyElement {
+    div().w(px(8.)).h(px(8.)).bg(color).into_any_element()
+}
+
+fn wait_marks() -> AnyElement {
+    let dot = || div().w(px(3.)).h(px(3.)).rounded_full().bg(style::danger());
+    div()
+        .w(px(12.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(dot())
+        .child(dot())
+        .child(dot())
+        .into_any_element()
+}
+
+struct Fault {
+    summary: String,
+    body: String,
+    exception: bool,
+}
+
+fn fault_from(log: &str) -> Fault {
+    let lines: Vec<&str> = log.lines().filter(|line| !line.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return Fault {
+            summary: "No log lines.".to_string(),
+            body: String::new(),
+            exception: false,
+        };
+    }
+    let Some(index) = lines.iter().rposition(|line| is_exception_line(line)) else {
+        return Fault {
+            summary: lines
+                .last()
+                .map(|line| line.trim().to_string())
+                .unwrap_or_default(),
+            body: if lines.len() > 1 {
+                lines.join("\n")
+            } else {
+                String::new()
+            },
+            exception: false,
+        };
+    };
+    let start = trace_start(&lines, index);
+    Fault {
+        summary: lines[index].trim().to_string(),
+        body: lines[start..=index].join("\n"),
+        exception: true,
+    }
+}
+
+fn is_exception_line(line: &str) -> bool {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return false;
+    }
+    let Some((name, message)) = line.split_once(':') else {
+        return false;
+    };
+    if !message.is_empty() && !message.starts_with(' ') {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+}
+
+fn trace_start(lines: &[&str], exception: usize) -> usize {
+    let mut start = exception;
+    for index in (0..exception).rev() {
+        let line = lines[index].trim_start();
+        if line.starts_with("exit ") {
+            return index + 1;
+        }
+        start = index;
+        if line.starts_with("Traceback") {
+            return index;
+        }
+    }
+    start
+}
+
+fn fault_row(cx: &mut Context<Desk>, id: &str, logs: &str, open: bool) -> AnyElement {
+    let fault = fault_from(logs);
+    let stack: Vec<&str> = fault
+        .body
+        .lines()
+        .filter(|line| line.trim() != fault.summary)
+        .collect();
+    let mut column = div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .px_2()
+                .text_sm()
+                .text_color(if fault.exception {
+                    style::danger()
+                } else {
+                    style::text()
+                })
+                .child(fault.summary.clone()),
+        );
+    if !stack.is_empty() {
+        let mark = if open { "▾" } else { "▸" };
+        column = column.child(
+            div()
+                .id(SharedString::from(format!("fault-{id}")))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .text_color(style::muted())
+                .cursor_pointer()
+                .hover(|row| row.bg(style::row_hover()).text_color(style::text()))
+                .child(format!("{mark}  Trace"))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|desk, _, _, cx| {
+                        desk.toggle_trace();
+                        cx.notify();
+                    }),
+                ),
+        );
+    }
+    if open && !stack.is_empty() {
+        let mut list = div()
+            .id(SharedString::from(format!("trace-{id}")))
+            .max_h(px(140.))
+            .overflow_y_scroll()
+            .px_2()
+            .flex()
+            .flex_col()
+            .text_xs()
+            .text_color(style::muted());
+        for line in stack {
+            list = list.child(div().child(line.to_string()));
+        }
+        column = column.child(list);
+    }
+    column.into_any_element()
+}
+
+fn resize_handle() -> impl IntoElement {
+    style::resize_bar().on_drag(RailDrag, |_: &RailDrag, _, _, cx| cx.new(|_| DragGhost))
+}
+
+fn thread_tab(title: SharedString) -> impl IntoElement {
+    div()
+        .h(px(36.))
+        .flex_shrink_0()
+        .flex()
+        .items_end()
+        .px_3()
+        .bg(style::canvas())
+        .border_b_1()
+        .border_color(style::border())
+        .child(
+            div()
+                .mb(px(-1.))
+                .max_w(px(480.))
+                .px_3()
+                .pt_2()
+                .pb_2()
+                .border_b_2()
+                .border_color(style::focus_border())
+                .text_sm()
+                .text_color(style::text())
+                .child(div().truncate().child(title)),
+        )
+}
+
+fn status_bar(
+    status: SharedString,
+    model: SharedString,
+    thinking: SharedString,
+) -> impl IntoElement {
+    div()
+        .h(px(28.))
+        .w_full()
+        .flex_shrink_0()
+        .px_3()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .bg(style::window())
+        .border_t_1()
+        .border_color(style::border())
+        .text_xs()
+        .text_color(style::muted())
+        .child(div().min_w(px(0.)).flex_1().truncate().child(status))
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(model)
+                .child(thinking),
+        )
+}
+
+struct PanelState {
+    model: SharedString,
+    thinking: SharedString,
+    menu: Menu,
+    ready: bool,
+    focused: bool,
+}
+
+fn input_panel(
+    cx: &mut Context<Desk>,
+    composer: Entity<Composer>,
+    state: PanelState,
+) -> impl IntoElement {
+    let PanelState {
+        model,
+        thinking,
+        menu,
+        ready,
+        focused,
+    } = state;
+    let border = if focused {
+        style::focus_border()
+    } else {
+        style::border()
+    };
+    let mut panel = div()
+        .relative()
+        .mx_4()
+        .mb_3()
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .bg(style::raised())
+        .flex()
+        .flex_col()
+        .child(composer)
+        .child(
+            div()
+                .px_2()
+                .pb_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(style::icon_button(
+                            "add-context",
+                            "+",
+                            false,
+                            cx.listener(|desk, _, window, cx| {
+                                desk.add_context(window, cx);
+                            }),
+                        ))
+                        .child(style::icon_button(
+                            "insert-slash",
+                            "○",
+                            false,
+                            cx.listener(|desk, _, window, cx| {
+                                desk.insert_slash(window, cx);
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(style::tool_chip(
+                            "model-chip",
+                            model.clone(),
+                            menu == Menu::Models,
+                            cx.listener(|desk, _, _, cx| {
+                                desk.toggle_menu(Menu::Models);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(style::tool_chip(
+                            "thinking-chip",
+                            thinking.clone(),
+                            menu == Menu::Thinking,
+                            cx.listener(|desk, _, _, cx| {
+                                desk.toggle_menu(Menu::Thinking);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(style::icon_button(
+                            "send-prompt",
+                            "▶",
+                            ready,
+                            cx.listener(|desk, _, _, cx| {
+                                desk.send_draft(cx);
+                            }),
+                        )),
+                ),
+        );
+    if !focused {
+        panel = panel.hover(|refine| refine.border_color(style::border_hover()));
+    }
+    panel
+}
+
+fn flyout(cx: &mut Context<Desk>, thinking: bool, names: Vec<String>) -> impl IntoElement {
+    let mut menu = div()
+        .id("flyout")
+        .occlude()
+        .absolute()
+        .bottom(px(132.))
+        .right(px(24.))
+        .w(px(360.))
+        .max_h(px(240.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(style::border())
+        .bg(style::raised());
+    for name in names {
+        let picked = name.clone();
+        let label: SharedString = name.clone().into();
+        let row_id: SharedString =
+            format!("{}-{name}", if thinking { "level" } else { "model" }).into();
+        menu = menu.child(style::menu_row(
+            row_id,
+            label,
+            cx.listener(move |desk, _, _, cx| {
+                if thinking {
+                    desk.choose_thinking(picked.clone());
+                } else {
+                    desk.choose_model(picked.clone());
+                }
+                cx.notify();
+            }),
+        ));
+    }
+    menu
+}
+
+fn shown_levels(levels: &[String]) -> Vec<String> {
+    if !levels.is_empty() {
+        return levels.to_vec();
+    }
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+fn rail_width_at(x: f32) -> f32 {
+    let gutter = f32::from(style::gutter());
+    let handle_half = gutter / 2.;
+    (x - gutter - handle_half).clamp(RAIL_MIN, RAIL_MAX)
+}
+
+const TOOL_DELAY: u8 = 2;
+
+struct ToolFace {
+    shown: HashMap<usize, usize>,
+    wait: Option<(usize, usize, u8)>,
+}
+
+impl ToolFace {
+    fn new() -> Self {
+        Self {
+            shown: HashMap::new(),
+            wait: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.shown.clear();
+        self.wait = None;
+    }
+
+    fn note(&mut self, group: usize, latest: usize) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.shown.entry(group) {
+            slot.insert(latest);
+            return;
+        }
+        let ticks = self.wait.map(|(_, _, left)| left).unwrap_or(TOOL_DELAY);
+        self.wait = Some((group, latest, ticks));
+    }
+
+    fn settle(&mut self) {
+        if let Some((group, target, _)) = self.wait.take() {
+            self.shown.insert(group, target);
+        }
+    }
+
+    fn tick(&mut self) -> bool {
+        let Some((group, target, ticks)) = self.wait else {
+            return false;
+        };
+        if ticks <= 1 {
+            self.shown.insert(group, target);
+            self.wait = None;
+            return true;
+        }
+        self.wait = Some((group, target, ticks - 1));
+        false
+    }
+
+    fn label_at(&self, start: usize, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let latest = start + len - 1;
+        let index = self.shown.get(&start).copied().unwrap_or(latest);
+        index.saturating_sub(start).min(len - 1)
+    }
+}
+
+enum Block {
+    Line(usize),
+    Tools { start: usize, items: Vec<String> },
+}
+
+fn tool_group_start(lines: &[Entry]) -> usize {
+    let mut index = lines.len();
+    while index > 0 && matches!(lines[index - 1], Entry::Tool(_)) {
+        index -= 1;
+    }
+    index
+}
+
+fn transcript_blocks(lines: &[Entry]) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if let Entry::Tool(text) = &lines[index] {
+            let start = index;
+            let mut items = vec![text.clone()];
+            index += 1;
+            while index < lines.len() {
+                let Entry::Tool(next) = &lines[index] else {
+                    break;
+                };
+                items.push(next.clone());
+                index += 1;
+            }
+            blocks.push(Block::Tools { start, items });
+        } else {
+            blocks.push(Block::Line(index));
+            index += 1;
+        }
+    }
+    blocks
+}
+
+fn tool_menu(
+    cx: &mut Context<Desk>,
+    start: usize,
+    items: &[String],
+    shown: usize,
+    open: bool,
+) -> AnyElement {
+    let label = items.get(shown).map(String::as_str).unwrap_or("");
+    let mark = if open { "▾" } else { "▸" };
+    let caption: SharedString = format!("{mark}  {}", tool_caption(label, items.len())).into();
+    let mut column = div().flex().flex_col().gap_1().child(
+        div()
+            .id(SharedString::from(format!("tool-head-{start}")))
+            .max_w(px(640.))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(style::chip())
+            .text_sm()
+            .text_color(style::muted())
+            .cursor_pointer()
+            .hover(|row| row.bg(style::row_hover()).text_color(style::text()))
+            .child(div().truncate().child(caption))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |desk, _, _, cx| {
+                    desk.toggle_tools(start);
+                    cx.notify();
+                }),
+            ),
+    );
+    if open {
+        let mut list = div()
+            .id(SharedString::from(format!("tool-list-{start}")))
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pl_3();
+        for text in items {
+            list = list.child(
+                div()
+                    .text_sm()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(style::chip())
+                    .text_color(style::muted())
+                    .child(text.to_string()),
+            );
+        }
+        column = column.child(list);
+    }
+    column.into_any_element()
+}
+
+fn tool_caption(text: &str, count: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut caption: String = flat.chars().take(96).collect();
+    if count > 1 {
+        caption.push_str("  ·  ");
+        caption.push_str(&count.to_string());
+    }
+    caption
+}
+
+fn draw_entry(entry: &Entry) -> AnyElement {
+    match entry {
+        Entry::User(text) => div()
+            .max_w(px(560.))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(style::chip())
+            .child(text.clone())
+            .into_any_element(),
+        Entry::Note(text) => div()
+            .text_sm()
+            .text_color(style::muted())
+            .child(text.clone())
+            .into_any_element(),
+        Entry::Reply(source) => markdown::view(source).into_any_element(),
+        Entry::Thinking(text) => div()
+            .text_sm()
+            .text_color(style::muted())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(text.lines().map(|line| div().child(line.to_string())))
+            .into_any_element(),
+        Entry::Tool(text) => div()
+            .text_sm()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(style::chip())
+            .text_color(style::muted())
+            .child(text.clone())
+            .into_any_element(),
+    }
+}
+
+fn thinking_label(phase: u8) -> SharedString {
+    match phase {
+        0 => "Thinking.",
+        1 => "Thinking..",
+        _ => "Thinking...",
+    }
+    .into()
+}
+
+fn clip_preview(text: &str) -> String {
+    let mut preview = String::new();
+    for ch in text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(160)
+    {
+        preview.push(ch);
+    }
+    preview
+}
+
+fn composer_insert(composer: &Composer, mention: &Mention, path: &str) -> (String, usize) {
+    insert_mention(composer.text(), mention, path)
+}
+
+fn describe(request: &PermissionRequest) -> String {
+    if let Some(command) = &request.command {
+        return format!("execute {command}");
+    }
+    if request.title.is_empty() {
+        return request.kind.as_str().to_string();
+    }
+    request.title.clone()
+}
+
+struct Loaded {
+    threads: Vec<ThreadRow>,
+    opened: Result<OpenedThread, String>,
+    models: Result<ModelList, String>,
+}
+
+enum Note {
+    Status(String),
+    Notice(ServerNotice),
+    Decided(Decision),
+    PromptDone,
+    PromptFailed(String),
+    DecideFailed(String),
+    Loaded(Loaded),
+    Threads(Vec<ThreadRow>),
+    Opened(OpenedThread),
+    Models(ModelList),
+    Levels(Vec<String>),
+    Thinking(String),
+    Paths {
+        query: String,
+        paths: Vec<String>,
+    },
+    CallFailed(String),
+    Deleted {
+        id: String,
+        opened: Option<OpenedThread>,
+    },
+    Services(Vec<ServiceStatus>),
+    ServiceLogs {
+        id: String,
+        text: String,
+    },
+}
+
+#[derive(Clone)]
+struct Link {
+    commands: Sender<Command>,
+}
+
+enum Command {
+    Prompt(String),
+    Decide(mancer_protocol::RequestId, Decision),
+    Open(Option<String>),
+    Refresh,
+    Model(String),
+    Thinking(String),
+    Models,
+    Paths(String),
+    Delete(String),
+    Services,
+    ServiceLogs(String),
+    ServiceStop(String),
+    ServiceRestart(String),
+}
+
+struct Slot {
+    client: Mutex<Option<Arc<Client>>>,
+    session: Mutex<Option<SessionId>>,
+}
+
+impl Link {
+    fn start(path: PathBuf, notes: Sender<Note>) -> Self {
+        let (commands_tx, commands_rx) = mpsc::channel();
+        let slot = Arc::new(Slot {
+            client: Mutex::new(None),
+            session: Mutex::new(None),
+        });
+        let connect_slot = Arc::clone(&slot);
+        let connect_notes = notes.clone();
+        thread::spawn(move || connect_loop(connect_slot, connect_notes, path));
+        thread::spawn(move || command_loop(slot, commands_rx, notes));
+        Self {
+            commands: commands_tx,
+        }
+    }
+
+    fn prompt(&self, text: String) {
+        let _ = self.commands.send(Command::Prompt(text));
+    }
+
+    fn decide(&self, id: mancer_protocol::RequestId, decision: Decision) {
+        let _ = self.commands.send(Command::Decide(id, decision));
+    }
+
+    fn open(&self, id: Option<String>) {
+        let _ = self.commands.send(Command::Open(id));
+    }
+
+    fn refresh(&self) {
+        let _ = self.commands.send(Command::Refresh);
+    }
+
+    fn set_model(&self, model: String) {
+        let _ = self.commands.send(Command::Model(model));
+    }
+
+    fn set_thinking(&self, level: String) {
+        let _ = self.commands.send(Command::Thinking(level));
+    }
+
+    fn models(&self) {
+        let _ = self.commands.send(Command::Models);
+    }
+
+    fn paths(&self, query: String) {
+        let _ = self.commands.send(Command::Paths(query));
+    }
+
+    fn delete(&self, id: String) {
+        let _ = self.commands.send(Command::Delete(id));
+    }
+
+    fn services(&self) {
+        let _ = self.commands.send(Command::Services);
+    }
+
+    fn service_logs(&self, id: String) {
+        let _ = self.commands.send(Command::ServiceLogs(id));
+    }
+
+    fn service_stop(&self, id: String) {
+        let _ = self.commands.send(Command::ServiceStop(id));
+    }
+
+    fn service_restart(&self, id: String) {
+        let _ = self.commands.send(Command::ServiceRestart(id));
+    }
+}
+
+fn connect_loop(slot: Arc<Slot>, notes: Sender<Note>, path: PathBuf) {
+    let mut reported_missing = false;
+    loop {
+        let connected = lock(&slot.client).is_some();
+        if !connected {
+            match Client::connect(&path).and_then(|client| {
+                let session = client.session_start()?;
+                Ok((client, session))
+            }) {
+                Ok((client, session)) => {
+                    let client = Arc::new(client);
+                    *lock(&slot.session) = Some(session.clone());
+                    *lock(&slot.client) = Some(Arc::clone(&client));
+                    reported_missing = false;
+                    let _ = notes.send(Note::Status("Connected.".into()));
+                    match client.threads(&session) {
+                        Ok(threads) => {
+                            let open_id = threads.first().map(|row| row.id.clone());
+                            let opened = client
+                                .open_thread(&session, open_id.as_deref())
+                                .map_err(|error| error.to_string());
+                            let models = client.models(&session).map_err(|error| error.to_string());
+                            let _ = notes.send(Note::Loaded(Loaded {
+                                threads,
+                                opened,
+                                models,
+                            }));
+                            match client.services(&session) {
+                                Ok(services) => {
+                                    let _ = notes.send(Note::Services(services));
+                                }
+                                Err(error) => {
+                                    let _ = notes.send(Note::CallFailed(error.to_string()));
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            let _ = notes.send(Note::Status(error.to_string()));
+                        }
+                    }
+                }
+                Err(error) => {
+                    let missing = matches!(error, mancer_protocol::ProtocolError::Io { .. });
+                    let text = if missing {
+                        "The daemon socket is missing. Start mancerd.".to_string()
+                    } else {
+                        error.to_string()
+                    };
+                    if !reported_missing || !missing {
+                        let _ = notes.send(Note::Status(text));
+                    }
+                    reported_missing = missing;
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+        } else {
+            let client = lock(&slot.client).clone();
+            let Some(client) = client else {
+                continue;
+            };
+            match client.wait_event(Duration::from_millis(200)) {
+                Ok(Some(notice)) => {
+                    let _ = notes.send(Note::Notice(notice));
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    *lock(&slot.client) = None;
+                    *lock(&slot.session) = None;
+                    reported_missing = true;
+                    let _ = notes.send(Note::Status(
+                        "The daemon socket is missing. Start mancerd.".into(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn command_loop(slot: Arc<Slot>, commands: Receiver<Command>, notes: Sender<Note>) {
+    while let Ok(command) = commands.recv() {
+        let slot = Arc::clone(&slot);
+        let notes = notes.clone();
+        thread::spawn(move || run_command(&slot, command, &notes));
+    }
+}
+
+fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
+    let client = lock(&slot.client).clone();
+    let session = lock(&slot.session).clone();
+    let (Some(client), Some(session)) = (client, session) else {
+        let note = match command {
+            Command::Prompt(_) => Note::PromptFailed("The daemon has no session yet.".into()),
+            Command::Decide(_, _) => Note::DecideFailed("The daemon has no session yet.".into()),
+            _ => Note::CallFailed("The daemon has no session yet.".into()),
+        };
+        let _ = notes.send(note);
+        return;
+    };
+    let note = match command {
+        Command::Prompt(text) => match client.prompt(&session, &text) {
+            Ok(()) => Note::PromptDone,
+            Err(error) => Note::PromptFailed(error.to_string()),
+        },
+        Command::Decide(id, decision) => match client.decide(&session, &id, decision) {
+            Ok(()) => Note::Decided(decision),
+            Err(error) => Note::DecideFailed(error.to_string()),
+        },
+        Command::Open(id) => match client.open_thread(&session, id.as_deref()) {
+            Ok(opened) => Note::Opened(opened),
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::Refresh => match client.threads(&session) {
+            Ok(rows) => Note::Threads(rows),
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::Model(model) => match client.set_model(&session, &model) {
+            Ok(levels) => Note::Levels(levels),
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::Thinking(level) => match client.set_thinking(&session, &level) {
+            Ok(()) => Note::Thinking(level),
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::Models => match client.models(&session) {
+            Ok(list) => Note::Models(list),
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::Paths(query) => match client.paths(&session, &query) {
+            Ok(paths) => Note::Paths { query, paths },
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::Delete(id) => match client.delete_thread(&session, &id) {
+            Ok(opened) => Note::Deleted { id, opened },
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::Services => match client.services(&session) {
+            Ok(rows) => Note::Services(rows),
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::ServiceLogs(id) => match client.service_logs(&session, &id) {
+            Ok(text) => Note::ServiceLogs { id, text },
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::ServiceStop(id) => match client.service_stop(&session, &id) {
+            Ok(()) => match client.services(&session) {
+                Ok(rows) => Note::Services(rows),
+                Err(error) => Note::CallFailed(error.to_string()),
+            },
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::ServiceRestart(id) => match client.service_restart(&session, &id) {
+            Ok(()) => match client.services(&session) {
+                Ok(rows) => Note::Services(rows),
+                Err(error) => Note::CallFailed(error.to_string()),
+            },
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+    };
+    let _ = notes.send(note);
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use mancer_protocol::{PermissionRequest, RequestId, ToolKind};
+
+    use super::{
+        Block, Entry, StatusKind, ToolFace, append_reply, append_thinking, describe, fault_from,
+        rail_width_at, shown_levels, status_kind, tool_caption, transcript_blocks,
+    };
+    use crate::style;
+
+    #[test]
+    fn chunks_join_one_reply() -> Result<(), String> {
+        let mut lines = Vec::new();
+        append_reply(&mut lines, true, "Hello ");
+        append_reply(&mut lines, true, "**there**");
+        let Entry::Reply(text) = lines.first().ok_or("missing reply")? else {
+            return Err("the line was a note".to_string());
+        };
+        if lines.len() != 1 || text != "Hello **there**" {
+            return Err(format!("reply was {text}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn thinking_joins_and_a_tool_stays_separate() -> Result<(), String> {
+        let mut lines = Vec::new();
+        append_thinking(&mut lines, true, "Look ");
+        append_thinking(&mut lines, true, "at the file.");
+        lines.push(Entry::Tool("shell call echo hello".to_string()));
+        append_thinking(&mut lines, true, "Next.");
+        if lines.len() != 3 {
+            return Err(format!("line count was {}", lines.len()));
+        }
+        let Entry::Thinking(text) = &lines[0] else {
+            return Err("the first line was not reasoning".to_string());
+        };
+        if text != "Look at the file." {
+            return Err(text.clone());
+        }
+        let Entry::Tool(text) = &lines[1] else {
+            return Err("the tool line was missing".to_string());
+        };
+        if text != "shell call echo hello" {
+            return Err(text.clone());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_run_waits_then_shows_the_latest() -> Result<(), String> {
+        let lines = vec![
+            Entry::User("go".to_string()),
+            Entry::Tool("shell call one".to_string()),
+            Entry::Tool("grep call two".to_string()),
+            Entry::Reply("done".to_string()),
+            Entry::Tool("read call three".to_string()),
+        ];
+        let blocks = transcript_blocks(&lines);
+        if blocks.len() != 4 {
+            return Err(format!("block count was {}", blocks.len()));
+        }
+        let Block::Tools { start, items } = &blocks[1] else {
+            return Err("the first tools were not grouped".to_string());
+        };
+        if *start != 1 || items.len() != 2 || items[1] != "grep call two" {
+            return Err("the first group was wrong".to_string());
+        }
+        let Block::Tools { start, items } = &blocks[3] else {
+            return Err("the later tool was grouped with the first run".to_string());
+        };
+        if *start != 4 || items.len() != 1 {
+            return Err("the later group was wrong".to_string());
+        }
+        let mut face = ToolFace::new();
+        face.note(1, 1);
+        face.note(1, 2);
+        if face.label_at(1, 2) != 0 {
+            return Err("the label jumped before the delay".to_string());
+        }
+        if face.tick() {
+            return Err("the first tick settled".to_string());
+        }
+        if !face.tick() || face.label_at(1, 2) != 1 {
+            return Err("the label did not move to the latest tool".to_string());
+        }
+        if tool_caption("shell   call", 3) != "shell call  ·  3" {
+            return Err("the caption was wrong".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_service_log_keeps_the_exception_and_the_trace() -> Result<(), String> {
+        let log = "\
+ready
+Traceback (most recent call last):
+  File \"server.py\", line 4, in serve
+    self.socket.bind(self.server_address)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+OSError: [Errno 98] Address already in use
+exit 1
+Traceback (most recent call last):
+  File \"server.py\", line 4, in serve
+";
+        let fault = fault_from(log);
+        if !fault.exception || fault.summary != "OSError: [Errno 98] Address already in use" {
+            return Err(fault.summary);
+        }
+        if fault.body.matches("Traceback").count() != 1 || !fault.body.contains("self.socket.bind")
+        {
+            return Err(fault.body);
+        }
+        if fault.body.contains("exit 1") {
+            return Err(fault.body);
+        }
+        let plain = fault_from("listening\nexit 0\n");
+        if plain.exception || plain.summary != "exit 0" || !plain.body.contains("listening") {
+            return Err(plain.summary);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn each_service_state_has_its_own_icon() -> Result<(), String> {
+        let rows = [
+            ("running", StatusKind::Running),
+            ("starting", StatusKind::Starting),
+            ("stopped", StatusKind::Stopped),
+            ("unhealthy", StatusKind::Unhealthy),
+            ("backing_off", StatusKind::BackingOff),
+            ("failed", StatusKind::Failed),
+        ];
+        for (state, kind) in rows {
+            if status_kind(state) != kind {
+                return Err(state.to_string());
+            }
+        }
+        if status_kind("other") != StatusKind::Unknown {
+            return Err("an unknown state used a known icon".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_ask_shows_its_name() -> Result<(), String> {
+        let request = PermissionRequest {
+            id: RequestId::new("ask").map_err(|error| error.to_string())?,
+            kind: ToolKind::Execute,
+            title: "dispatch: This tool is not in the default read-only set.".to_string(),
+            command: None,
+            path: None,
+        };
+        let label = describe(&request);
+        if label != request.title {
+            return Err(label);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_drag_stays_inside_the_rail_limits() -> Result<(), String> {
+        let tracked = 240. + f32::from(style::gutter()) * 1.5;
+        if rail_width_at(10.) != 180.
+            || rail_width_at(900.) != 480.
+            || rail_width_at(tracked) != 240.
+        {
+            return Err("the rail width left its limits".to_string());
+        }
+        let fallback = shown_levels(&[]);
+        if fallback.first().map(String::as_str) != Some("none") || fallback.len() != 7 {
+            return Err("the reasoning list was empty".to_string());
+        }
+        Ok(())
+    }
+}

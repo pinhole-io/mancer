@@ -1,0 +1,50 @@
+//! `mancerd` listens on a private Unix socket and runs one agent.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+use mancer_daemon::{Daemon, Settings};
+use mancer_protocol::default_socket_path;
+
+#[derive(Parser)]
+#[command(name = "mancerd")]
+struct Cli {
+    /// Program and arguments for the agent. This overrides `config.lua`.
+    #[arg(long, num_args = 1..)]
+    agent: Vec<String>,
+    /// Directory that holds `config.lua` and `middleware/`.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Project directory used by `inside` and `outside` rules.
+    #[arg(long)]
+    project: Option<PathBuf>,
+    /// Unix socket path.
+    #[arg(long)]
+    socket: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let project = match cli.project {
+        Some(path) => path,
+        None => match std::env::current_dir() {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!("mancerd: {error}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+    let settings = Settings {
+        agent: cli.agent,
+        config_dir: cli.config,
+        project,
+        socket: cli.socket.unwrap_or_else(default_socket_path),
+    };
+    if let Err(error) = Daemon::run(settings) {
+        eprintln!("mancerd: {error}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}

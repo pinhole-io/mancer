@@ -1,0 +1,82 @@
+//! Shared types and the local socket client.
+//!
+//! The desktop client and the daemon both depend on this crate.
+//! Closed crates stay out of the client.
+
+mod client;
+mod codec;
+mod error;
+mod message;
+mod socket;
+
+pub use client::Client;
+pub use codec::{
+    ClientFrame, cap, chmod_socket, decode_client_frame, encode_error, encode_event, encode_result,
+    read_frame, write_frame,
+};
+pub use error::{
+    CODE_INTERNAL, CODE_INVALID, CODE_METHOD, CODE_NO_PERMISSION, CODE_NO_SESSION, CODE_PARAMS,
+    CODE_PARSE, CODE_SESSION_OPEN, CODE_TURN, ProtocolError,
+};
+pub use message::{
+    Decision, LineRole, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_MODEL, METHOD_MODELS,
+    METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS,
+    METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP,
+    METHOD_START, METHOD_THINKING, METHOD_THREADS, MemoryMarker, ModelList, OpenedThread, PathList,
+    PermissionRequest, RequestId, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId,
+    ThreadList, ThreadRow, ToolKind, TranscriptLine,
+};
+pub use socket::{MAX_FRAME_BYTES, default_socket_dir, default_socket_path, prepare_socket_dir};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_crate_does_not_name_closed_crates() -> Result<(), ProtocolError> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mancer-ui/Cargo.toml");
+        let text = std::fs::read_to_string(&path).map_err(|source| ProtocolError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let forbidden = [
+            "mancer-daemon",
+            "mancer-acp",
+            "mancer-lua",
+            "mancer-services",
+            "mancer-stub-agent",
+        ];
+        for line in text.lines() {
+            let code = line.split('#').next().unwrap_or("");
+            for name in forbidden {
+                if code.contains(name) {
+                    return Err(ProtocolError::Message(format!(
+                        "mancer-ui names closed crate {name}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn notices_round_trip() -> Result<(), ProtocolError> {
+        let notice = ServerNotice::PermissionRequested {
+            request: PermissionRequest {
+                id: RequestId::new("req-1")?,
+                kind: ToolKind::Execute,
+                title: "Run echo hello".to_string(),
+                command: Some("echo hello".to_string()),
+                path: None,
+            },
+        };
+        let bytes = encode_event(&notice)?;
+        let parsed: serde_json::Value = serde_json::from_slice(bytes.trim_ascii_end())
+            .map_err(|source| ProtocolError::Json(source.to_string()))?;
+        assert_eq!(parsed["method"], "session/event");
+        assert!(parsed.get("id").is_none());
+        assert_eq!(parsed["params"]["type"], "permission_requested");
+        assert_eq!(parsed["params"]["request"]["kind"], "execute");
+        Ok(())
+    }
+}

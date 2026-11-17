@@ -1,0 +1,19 @@
+[package]
+name = "mancer-lua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "LicenseRef-Mancer-Proprietary"
+description = "Sandboxed Lua config, permissions, and memory middleware"
+
+[dependencies]
+mancer-protocol.workspace = true
+mancer-services.workspace = true
+mlua.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

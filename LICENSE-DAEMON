@@ -1,0 +1,12 @@
+Copyright (c) 2026 Nicholas Young
+
+The crates `mancer-acp`, `mancer-stub-agent`, `mancer-lua`, and `mancer-daemon`
+are proprietary. They are the closed source side of Mancer.
+
+You may not copy, modify, publish, or distribute those crates without a written
+license from the copyright holder.
+
+`mancer-protocol` is MIT. See LICENSE-PROTOCOL.
+The desktop client `mancer-ui` is GPL-3.0-only. See LICENSE-CLIENT.
+
+The client crate links `mancer-protocol` only. It does not link the closed crates.

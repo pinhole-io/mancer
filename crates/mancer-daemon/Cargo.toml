@@ -1,0 +1,26 @@
+[package]
+name = "mancer-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "LicenseRef-Mancer-Proprietary"
+description = "Mancer daemon"
+
+[dependencies]
+clap.workspace = true
+harn = { path = "../../../harn/crates/harn", features = ["porque"] }
+mancer-acp.workspace = true
+mancer-lua.workspace = true
+mancer-protocol.workspace = true
+mancer-services.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[[bin]]
+name = "mancerd"
+path = "src/main.rs"
+
+[lints]
+workspace = true
