@@ -166,7 +166,7 @@ fn a_stub_agent_has_no_thread_list() -> Result<(), String> {
     let client = Client::connect(daemon.socket_path()).map_err(|error| error.to_string())?;
     let session = client.session_start().map_err(|error| error.to_string())?;
     match client.threads(&session) {
-        Err(ProtocolError::Message(message)) if message.contains("no threads") => Ok(()),
+        Ok(rows) if rows.is_empty() => Ok(()),
         Ok(rows) => Err(format!("the stub returned {rows:?}")),
         Err(error) => Err(error.to_string()),
     }
@@ -208,9 +208,27 @@ fn a_later_prompt_injects_recalled_memory() -> Result<(), String> {
     let daemon = spawn(
         &temp,
         "mancer.permissions({ preset = \"balanced\", timeout = \"2s\", unanswered = \"deny\", fallback = \"me\" })\n",
-        Some(include_str!(
-            "../../../examples/config/middleware/memory.lua"
-        )),
+        Some(
+            r#"
+return mancer.middleware({
+  name = "memory",
+  fail = "open",
+  on_prompt = function(ctx, prompt)
+    if ctx.agent.meta.nativeMemory then
+      return prompt
+    end
+    local recalled = mancer.memory.recall(ctx.session, prompt.text)
+    return prompt:prepend_context(recalled)
+  end,
+  on_turn_end = function(ctx, transcript)
+    if ctx.agent.meta.nativeMemory then
+      return
+    end
+    mancer.memory.ingest(ctx.session, transcript)
+  end,
+})
+"#,
+        ),
     )?;
     let client = Client::connect(daemon.socket_path()).map_err(|error| error.to_string())?;
     let session = client.session_start().map_err(|error| error.to_string())?;

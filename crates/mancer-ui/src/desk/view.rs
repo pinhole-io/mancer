@@ -1,0 +1,279 @@
+//! The desk surface.
+
+use gpui::{Context, DragMoveEvent, SharedString, Window, div, prelude::*, px};
+use mancer_protocol::{Decision, ThreadRow};
+
+use crate::{guide, style};
+
+use super::pane::{
+    PanelState, agent_start, center_row, input_panel, menu_hits, rail_width_at, shown_levels,
+    thread_column, thread_head,
+};
+use super::rail::{JobView, RailSide, ReviewView, ServiceView, rail, resize_handle};
+use super::schedule::{job_modal, runs_modal};
+use super::settings::{self, Pane};
+use super::transcript::{
+    Block, agent_board, agent_rows, describe, draw_entry, has_conversation, thinking_label,
+    tool_card, tool_menu, transcript_blocks,
+};
+use super::*;
+
+impl Render for Desk {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let waiting = self.thinking();
+        let blocks = transcript_blocks(&self.lines);
+        let show_wait = waiting
+            && !matches!(
+                self.lines.last(),
+                Some(Entry::Reply(_) | Entry::Thinking(_) | Entry::Tool(_))
+            );
+        let mut rows = blocks.len();
+        if show_wait {
+            rows += 1;
+        }
+        if waiting && rows > 0 {
+            self.scroll.scroll_to_item(rows - 1);
+        }
+        let needle = self.filter.to_lowercase();
+        let listed: Vec<ThreadRow> = self
+            .threads
+            .iter()
+            .filter(|row| needle.is_empty() || row.preview.to_lowercase().contains(&needle))
+            .cloned()
+            .collect();
+        let active = self.thread_id.clone();
+        let active_agent = self.agent.clone();
+        let model_label: SharedString = if self.model.is_empty() {
+            "model".into()
+        } else {
+            self.model.clone().into()
+        };
+        let thinking_level: SharedString = if self.thinking.is_empty() {
+            "none".into()
+        } else {
+            self.thinking.clone().into()
+        };
+        let title: SharedString = if self.preview.is_empty() {
+            "New thread".into()
+        } else {
+            self.preview.clone().into()
+        };
+        let mut main = style::pane()
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(thread_head(cx, title, self.pane));
+        if self.pane == Pane::Guide {
+            main = main.child(guide::view());
+        } else if self.pane == Pane::Settings {
+            main = main.child(settings::view(
+                cx,
+                &self.drafts,
+                self.settings_from_cli,
+                &self.settings_error,
+            ));
+        } else {
+            let picking = !has_conversation(&self.lines) && !self.chosen;
+            if picking {
+                let names = self.saved_agent_names();
+                main = main.child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .min_h(px(0.))
+                        .min_w(px(0.))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(agent_start(cx, &names, &self.agent, &self.start_error)),
+                );
+            } else {
+                let mut column = thread_column()
+                    .id("transcript")
+                    .h_full()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .pt_3()
+                    .pb_3()
+                    .flex()
+                    .flex_col()
+                    .gap_4();
+                for block in blocks {
+                    column = match block {
+                        Block::Line(index) => match self.lines.get(index) {
+                            Some(entry) => column.child(draw_entry(entry)),
+                            None => column,
+                        },
+                        Block::Tools { start, items } => {
+                            let fallback = if self.agent.is_empty() {
+                                "harn".to_string()
+                            } else {
+                                self.agent.clone()
+                            };
+                            let agents = agent_rows(&items, &fallback);
+                            if agents.len() > 1 {
+                                let open = self.agent_open.clone();
+                                column.child(agent_board(cx, start, &agents, open.as_ref()))
+                            } else {
+                                let shown = self.tools.label_at(start, items.len());
+                                let open = self.tool_open == Some(start);
+                                column.child(tool_menu(cx, start, &items, shown, open))
+                            }
+                        }
+                        Block::Card(index) => match self.lines.get(index) {
+                            Some(Entry::Tool(card)) => {
+                                let open = self.open_tool.as_deref() == Some(card.id.as_str());
+                                column.child(tool_card(cx, card, open))
+                            }
+                            _ => column,
+                        },
+                    };
+                }
+                if show_wait {
+                    column = column.child(
+                        div()
+                            .text_sm()
+                            .italic()
+                            .text_color(style::muted())
+                            .child(thinking_label(self.phase)),
+                    );
+                }
+                main = main.child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .min_w(px(0.))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(column),
+                );
+            }
+            if let Some(request) = &self.pending {
+                let label: SharedString = describe(request).into();
+                main = main.child(center_row(
+                    thread_column().pb_2().child(
+                        style::notice()
+                            .child(div().flex_1().min_w(px(0.)).child(label))
+                            .child(style::decision_button(
+                                "allow",
+                                "Allow",
+                                true,
+                                cx.listener(|desk, _, _, cx| {
+                                    desk.choose(Decision::Allow);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(style::decision_button(
+                                "deny",
+                                "Deny",
+                                false,
+                                cx.listener(|desk, _, _, cx| {
+                                    desk.choose(Decision::Deny);
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+                ));
+            }
+            if self.mention.is_some() && !self.paths.is_empty() {
+                let paths = self.paths.clone();
+                main =
+                    main.child(center_row(
+                        thread_column().pb_1().child(
+                            style::popover().flex().flex_col().p_1().children(
+                                paths.into_iter().map(|path| {
+                                    let label: SharedString = path.clone().into();
+                                    let row_id: SharedString = format!("path-{path}").into();
+                                    style::menu_row(
+                                        row_id,
+                                        label,
+                                        cx.listener(move |desk, _, _, cx| {
+                                            desk.pick_path(path.clone(), cx);
+                                        }),
+                                    )
+                                }),
+                            ),
+                        ),
+                    ));
+            }
+            let ready = !self.composer.read(cx).text().trim().is_empty();
+            let focused = self.composer.read(cx).is_focused(window);
+            let names = match self.menu {
+                Menu::Models => menu_hits(&self.models, &self.menu_query),
+                Menu::Thinking => menu_hits(&shown_levels(&self.levels), &self.menu_query),
+                Menu::Agents => menu_hits(&self.saved_agent_names(), &self.menu_query),
+                Menu::Closed => Vec::new(),
+            };
+            if !picking {
+                main = main.child(input_panel(
+                    cx,
+                    self.composer.clone(),
+                    self.menu_search.clone(),
+                    PanelState {
+                        model: model_label.clone(),
+                        thinking: thinking_level.clone(),
+                        menu: self.menu,
+                        names,
+                        ready,
+                        focused,
+                    },
+                ));
+            }
+        }
+        let body = div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_row()
+            .child(rail(
+                cx,
+                &listed,
+                &active,
+                &active_agent,
+                self.search.clone(),
+                self.rail_width,
+                RailSide {
+                    services: ServiceView {
+                        rows: &self.services,
+                        open: self.service_id.as_deref(),
+                        logs: &self.service_logs,
+                        trace: self.trace_open,
+                    },
+                    reviews: ReviewView {
+                        rows: &self.reviews,
+                        open: self.review_id.as_deref(),
+                        diff: &self.review_diff,
+                        error: &self.review_error,
+                    },
+                    jobs: JobView { rows: &self.jobs },
+                },
+            ))
+            .child(resize_handle())
+            .child(main);
+        let mut root = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(style::window())
+            .text_color(style::text())
+            .on_drag_move(cx.listener(|desk, event: &DragMoveEvent<RailDrag>, _, cx| {
+                desk.rail_width = rail_width_at(f32::from(event.event.position.x));
+                cx.notify();
+            }))
+            .child(body);
+        if let Some(form) = self.job_form.as_ref() {
+            root = root.child(job_modal(cx, form, &self.job_fields));
+        }
+        if self.runs_open {
+            root = root.child(runs_modal(cx, &self.runs));
+        }
+        root
+    }
+}

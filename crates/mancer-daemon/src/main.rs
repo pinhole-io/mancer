@@ -1,4 +1,4 @@
-//! `mancerd` listens on a private Unix socket and runs one agent.
+//! `mancerd` listens on a private Unix socket and runs one process per saved agent.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,7 +10,7 @@ use mancer_protocol::default_socket_path;
 #[derive(Parser)]
 #[command(name = "mancerd")]
 struct Cli {
-    /// Program and arguments for the agent. This overrides `config.lua`.
+    /// Program and arguments for one agent. This replaces `agents.lua` for this process.
     #[arg(long, num_args = 1..)]
     agent: Vec<String>,
     /// Directory that holds `config.lua` and `middleware/`.

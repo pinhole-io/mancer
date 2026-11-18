@@ -5,13 +5,14 @@ use serde_json::{Value, json};
 
 use crate::error::{CODE_INVALID, CODE_METHOD, CODE_PARAMS, CODE_PARSE, ProtocolError};
 use crate::message::{
-    Decision, JobSave, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_JOB_LIST,
+    AgentConfig, Decision, JobSave, MAX_AGENT_ARGS, MAX_AGENTS, METHOD_CONFIG_GET,
+    METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_JOB_LIST,
     METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE,
     METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
     METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST,
     METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
     METHOD_SERVICE_STOP, METHOD_START, METHOD_THINKING, METHOD_THREADS, RequestId, ServerNotice,
-    SessionId,
+    SessionId, valid_agent_name, valid_agent_word,
 };
 use crate::socket::{MAX_FRAME_BYTES, set_mode};
 
@@ -38,6 +39,7 @@ pub enum ClientFrame {
     Open {
         id: u64,
         session_id: SessionId,
+        agent: Option<String>,
         thread_id: Option<String>,
     },
     Models {
@@ -62,6 +64,7 @@ pub enum ClientFrame {
     Delete {
         id: u64,
         session_id: SessionId,
+        agent: Option<String>,
         thread_id: String,
     },
     ServiceList {
@@ -142,6 +145,17 @@ pub enum ClientFrame {
         id: u64,
         session_id: SessionId,
         job_id: String,
+    },
+    ConfigGet {
+        id: u64,
+        session_id: SessionId,
+        section: String,
+    },
+    ConfigSet {
+        id: u64,
+        session_id: SessionId,
+        section: String,
+        agents: Vec<AgentConfig>,
     },
     Reject {
         id: Option<u64>,
@@ -330,9 +344,10 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
             },
         },
         METHOD_OPEN => match open_params(&params) {
-            Ok((session_id, thread_id)) => ClientFrame::Open {
+            Ok((session_id, agent, thread_id)) => ClientFrame::Open {
                 id,
                 session_id,
+                agent,
                 thread_id,
             },
             Err(message) => ClientFrame::Reject {
@@ -374,9 +389,10 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
             },
         },
         METHOD_DELETE => match delete_params(&params) {
-            Ok((session_id, thread_id)) => ClientFrame::Delete {
+            Ok((session_id, agent, thread_id)) => ClientFrame::Delete {
                 id,
                 session_id,
+                agent,
                 thread_id,
             },
             Err(message) => ClientFrame::Reject {
@@ -579,6 +595,31 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 message,
             },
         },
+        METHOD_CONFIG_GET => match config_get_params(&params) {
+            Ok((session_id, section)) => ClientFrame::ConfigGet {
+                id,
+                session_id,
+                section,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_CONFIG_SET => match config_set_params(&params) {
+            Ok((session_id, section, agents)) => ClientFrame::ConfigSet {
+                id,
+                session_id,
+                section,
+                agents,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
         _ => ClientFrame::Reject {
             id: Some(id),
             code: CODE_METHOD,
@@ -601,8 +642,9 @@ fn session_params(params: &Value) -> Result<SessionId, String> {
     SessionId::new(required_str(params, "session_id")?).map_err(|error| error.to_string())
 }
 
-fn open_params(params: &Value) -> Result<(SessionId, Option<String>), String> {
+fn open_params(params: &Value) -> Result<(SessionId, Option<String>, Option<String>), String> {
     let session_id = session_params(params)?;
+    let agent = optional_agent(params)?;
     let thread_id = params
         .get("thread_id")
         .and_then(Value::as_str)
@@ -613,7 +655,7 @@ fn open_params(params: &Value) -> Result<(SessionId, Option<String>), String> {
     {
         return Err("invalid thread id".to_string());
     }
-    Ok((session_id, thread_id))
+    Ok((session_id, agent, thread_id))
 }
 
 fn model_params(params: &Value) -> Result<(SessionId, String), String> {
@@ -634,13 +676,104 @@ fn thinking_params(params: &Value) -> Result<(SessionId, String), String> {
     Ok((session_id, level))
 }
 
-fn delete_params(params: &Value) -> Result<(SessionId, String), String> {
+fn delete_params(params: &Value) -> Result<(SessionId, Option<String>, String), String> {
     let session_id = session_params(params)?;
+    let agent = optional_agent(params)?;
     let thread_id = required_str(params, "thread_id")?;
     if thread_id.is_empty() || thread_id.len() > 128 || thread_id.contains(['\n', '\r']) {
         return Err("invalid thread id".to_string());
     }
-    Ok((session_id, thread_id))
+    Ok((session_id, agent, thread_id))
+}
+
+fn optional_agent(params: &Value) -> Result<Option<String>, String> {
+    let Some(value) = params.get("agent") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let agent = value.as_str().ok_or_else(|| "invalid agent".to_string())?;
+    if agent.is_empty() {
+        return Ok(None);
+    }
+    if !valid_agent_name(agent) {
+        return Err("invalid agent".to_string());
+    }
+    Ok(Some(agent.to_string()))
+}
+
+fn config_get_params(params: &Value) -> Result<(SessionId, String), String> {
+    let session_id = session_params(params)?;
+    let section = required_str(params, "section")?;
+    known_section(&section)?;
+    Ok((session_id, section))
+}
+
+fn config_set_params(params: &Value) -> Result<(SessionId, String, Vec<AgentConfig>), String> {
+    let session_id = session_params(params)?;
+    let section = required_str(params, "section")?;
+    known_section(&section)?;
+    let list = params
+        .get("agents")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing agents".to_string())?;
+    if list.is_empty() {
+        return Err("the list needs at least one agent".to_string());
+    }
+    if list.len() > MAX_AGENTS {
+        return Err("too many agents".to_string());
+    }
+    let mut agents = Vec::new();
+    let mut seen = Vec::new();
+    for item in list {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing name".to_string())?;
+        if !valid_agent_name(name) {
+            return Err("invalid agent name".to_string());
+        }
+        if seen.iter().any(|current: &String| current == name) {
+            return Err("duplicate agent name".to_string());
+        }
+        seen.push(name.to_string());
+        let words = item
+            .get("argv")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "missing argv".to_string())?;
+        if words.is_empty() {
+            return Err("agent argv is empty".to_string());
+        }
+        if words.len() > MAX_AGENT_ARGS {
+            return Err("too many arguments".to_string());
+        }
+        let mut argv = Vec::new();
+        for word in words {
+            let word = word
+                .as_str()
+                .ok_or_else(|| "invalid argument".to_string())?;
+            if !valid_agent_word(word) {
+                return Err("invalid argument".to_string());
+            }
+            argv.push(word.to_string());
+        }
+        agents.push(AgentConfig {
+            name: name.to_string(),
+            argv,
+            state: String::new(),
+            error: String::new(),
+        });
+    }
+    Ok((session_id, section, agents))
+}
+
+fn known_section(section: &str) -> Result<(), String> {
+    if section == "agents" {
+        Ok(())
+    } else {
+        Err("unknown section".to_string())
+    }
 }
 
 fn path_params(params: &Value) -> Result<(SessionId, String), String> {
@@ -875,6 +1008,52 @@ mod tests {
             } => Ok(()),
             _ => Err(ProtocolError::Message(
                 "open did not create a thread".to_string(),
+            )),
+        }
+    }
+
+    #[test]
+    fn open_keeps_the_agent_and_set_rejects_a_bad_name() -> Result<(), ProtocolError> {
+        let frame = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":4,"method":"session/open","params":{"session_id":"s1","agent":"claude-code"}}"#,
+        );
+        match frame {
+            ClientFrame::Open {
+                agent: Some(agent),
+                thread_id: None,
+                ..
+            } if agent == "claude-code" => {}
+            _ => {
+                return Err(ProtocolError::Message("open dropped the agent".to_string()));
+            }
+        }
+        let frame = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":5,"method":"config/get","params":{"session_id":"s1","section":"agents"}}"#,
+        );
+        match frame {
+            ClientFrame::ConfigGet { section, .. } if section == "agents" => {}
+            _ => {
+                return Err(ProtocolError::Message(
+                    "config/get did not parse".to_string(),
+                ));
+            }
+        }
+        let frame = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":6,"method":"config/set","params":{"session_id":"s1","section":"agents","agents":[{"name":"Bad","argv":["harn","acp"]}]}}"#,
+        );
+        match frame {
+            ClientFrame::Reject {
+                id: Some(6),
+                code,
+                message,
+            } => {
+                if code != CODE_PARAMS || message != "invalid agent name" {
+                    return Err(ProtocolError::Message(message));
+                }
+                Ok(())
+            }
+            _ => Err(ProtocolError::Message(
+                "config/set accepted a bad name".to_string(),
             )),
         }
     }

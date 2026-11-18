@@ -172,11 +172,7 @@ pub fn thread_row(
     };
     let open_id: SharedString = format!("open-{id}").into();
     let delete_id: SharedString = format!("delete-{id}").into();
-    let edge = if is_selected {
-        focus_border()
-    } else {
-        rail()
-    };
+    let edge = if is_selected { focus_border() } else { rail() };
     div()
         .id(SharedString::from(format!("row-{id}")))
         .w_full()
@@ -203,14 +199,44 @@ pub fn thread_row(
                 .on_mouse_down(MouseButton::Left, on_open)
                 .child(div().text_sm().truncate().child(title)),
         )
-        .child(
-            div()
-                .flex_none()
-                .text_xs()
-                .text_color(muted())
-                .child(age),
-        )
+        .child(div().flex_none().text_xs().text_color(muted()).child(age))
         .child(quiet_delete(delete_id, on_delete))
+}
+
+/// Large agent choice. It fills the centered start column.
+pub fn start_choice(
+    id: SharedString,
+    label: SharedString,
+    current: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let rest = if current { selected() } else { raised() };
+    let hover = if current {
+        selected_hover()
+    } else {
+        row_hover()
+    };
+    let pressed = if current {
+        selected_pressed()
+    } else {
+        row_pressed()
+    };
+    clickable(
+        div()
+            .w_full()
+            .px_4()
+            .py_3()
+            .flex()
+            .justify_center()
+            .rounded(control_radius())
+            .bg(rest)
+            .text_base()
+            .child(label),
+        id,
+        hover,
+        pressed,
+        on_click,
+    )
 }
 
 /// One menu line.

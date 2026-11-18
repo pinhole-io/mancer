@@ -41,9 +41,13 @@ cargo run -p mancer-daemon -- --config examples/config
    When `XDG_RUNTIME_DIR` is empty, the socket is `~/.mancer/mancerd.sock`.
 3. The directory mode is `0700`.
 
-An empty agent argv runs Harn's turn loop inside `mancerd`. Porque stores the memory for that session. Harn's own config selects the model.
+An empty agent list runs Harn's turn loop inside `mancerd`. Porque stores the memory for that session. Harn's own config selects the model.
 
-`--agent` sets an ACP program and its arguments. A Lua `mancer.agent` argv does the same. The stub agent is that program for the socket tests:
+`agents.lua` lists named agents. Each row is one program and its arguments. The sample row is `harn` with `harn acp`. Settings can add Claude Code (`claude-agent-acp`) and Codex (`codex-acp`). A missing adapter is installed with npm. Log in with those CLIs before the first prompt. The page does not store API keys.
+
+`--agent` replaces that list for one process. Settings shows the list and refuses a save until you start `mancerd` without `--agent`.
+
+The stub agent is the program for the socket tests:
 
 ```bash
 cargo build -p mancer-stub-agent

@@ -15,10 +15,12 @@ mancer-lua.workspace = true
 mancer-protocol.workspace = true
 mancer-schedule.workspace = true
 mancer-services.workspace = true
+porque = { path = "../../../porque", default-features = false, features = ["qdrant", "server"] }
 serde_json.workspace = true
 superglue = { path = "../../../superglue", default-features = false, features = ["mcp"] }
 thiserror.workspace = true
 tokio.workspace = true
+uuid = { version = "1", features = ["v5"] }
 
 [[bin]]
 name = "mancerd"

@@ -28,7 +28,45 @@ pub const METHOD_JOB_PAUSE: &str = "job/pause";
 pub const METHOD_JOB_RESUME: &str = "job/resume";
 pub const METHOD_JOB_SAVE: &str = "job/save";
 pub const METHOD_JOB_REMOVE: &str = "job/remove";
+pub const METHOD_CONFIG_GET: &str = "config/get";
+pub const METHOD_CONFIG_SET: &str = "config/set";
 pub const METHOD_EVENT: &str = "session/event";
+
+/// Most agents one daemon runs at once.
+pub const MAX_AGENTS: usize = 16;
+/// Most arguments one agent program takes.
+pub const MAX_AGENT_ARGS: usize = 32;
+/// Most bytes in one agent argument.
+pub const MAX_AGENT_ARG_BYTES: usize = 256;
+
+/// A name is 1–32 characters from `a-z`, `0-9`, and `-`.
+pub fn valid_agent_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+/// An argument is 1–256 bytes and has no NUL or newline.
+pub fn valid_agent_word(word: &str) -> bool {
+    (1..=MAX_AGENT_ARG_BYTES).contains(&word.len()) && !word.contains(['\0', '\n', '\r'])
+}
+
+/// The file name of `program`, kept as a valid agent name.
+pub fn agent_name_from_program(program: &str) -> Option<String> {
+    let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let mut name = String::new();
+    for ch in file.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '-' {
+            name.push(lower);
+            if name.len() == 32 {
+                break;
+            }
+        }
+    }
+    valid_agent_name(&name).then_some(name)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -115,6 +153,8 @@ pub struct ThreadRow {
     pub id: String,
     pub preview: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub agent: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +187,26 @@ pub struct OpenedThread {
     #[serde(default)]
     pub levels: Vec<String>,
     pub lines: Vec<TranscriptLine>,
+    #[serde(default)]
+    pub agent: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConfig {
+    pub name: String,
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSection {
+    pub section: String,
+    #[serde(default)]
+    pub from_cli: bool,
+    pub agents: Vec<AgentConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

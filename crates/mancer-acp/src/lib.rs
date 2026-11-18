@@ -124,16 +124,25 @@ impl AgentHandle {
         let (ready_tx, ready_rx) = oneshot::channel();
         let ready = Arc::new(Mutex::new(Some(ready_tx)));
         let ready_task = Arc::clone(&ready);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let result = drive(argv, cwd, on_permission, jobs_rx, Arc::clone(&ready_task)).await;
             if let Err(error) = result {
                 send_ready(&ready_task, Err(error));
             }
         });
-        ready_rx
-            .await
-            .map_err(|_| AcpError::Message("the agent task stopped".to_string()))??;
-        Ok(Self { jobs: jobs_tx })
+        let started = tokio::time::timeout(std::time::Duration::from_secs(30), ready_rx).await;
+        match started {
+            Ok(Ok(Ok(()))) => Ok(Self { jobs: jobs_tx }),
+            Ok(Ok(Err(error))) => {
+                task.abort();
+                Err(error)
+            }
+            Ok(Err(_)) => Err(AcpError::Message("the agent task stopped".to_string())),
+            Err(_) => {
+                task.abort();
+                Err(AcpError::Message("the agent did not start".to_string()))
+            }
+        }
     }
 
     pub fn prompt<F>(&self, text: &str, mut on_update: F) -> Result<TurnOutput, AcpError>
@@ -311,6 +320,12 @@ where
             while let Some(work) = jobs.recv().await {
                 match work {
                     Work::Prompt(job) => {
+                        if open.id.is_none()
+                            && let Err(error) = create_thread(&connection, &cwd, &mut open).await
+                        {
+                            let _ = job.done.send(Err(error));
+                            continue;
+                        }
                         let Some(session_id) = open.id.clone() else {
                             let _ = job
                                 .done
@@ -392,7 +407,13 @@ async fn desk_op(
             Ok(desk::DeskOut::Levels(levels))
         }
         desk::DeskOp::Thinking(level) => {
-            let levels = set_option(connection, open, "thinking", &level).await?;
+            let id = desk::picker(&open.options).thinking_id;
+            if id.is_empty() {
+                return Err(AcpError::Message(
+                    "this agent has no thinking control".to_string(),
+                ));
+            }
+            let levels = set_option(connection, open, &id, &level).await?;
             Ok(desk::DeskOut::Levels(levels))
         }
         desk::DeskOp::Delete(id) => {
@@ -526,12 +547,10 @@ async fn delete_thread(
         .sessions
         .into_iter()
         .find(|session| session.session_id.0.as_ref() != id);
-    let opened = match next {
-        Some(session) => {
-            load_thread(connection, cwd, feed, open, session.session_id.0.as_ref()).await?
-        }
-        None => create_thread(connection, cwd, open).await?,
+    let Some(session) = next else {
+        return Ok(None);
     };
+    let opened = load_thread(connection, cwd, feed, open, session.session_id.0.as_ref()).await?;
     Ok(Some(opened))
 }
 

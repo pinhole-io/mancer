@@ -10,7 +10,9 @@ use mlua::{
     UserDataMethods, Value, VmState,
 };
 
-use mancer_protocol::{Decision, ToolKind};
+use mancer_protocol::{
+    Decision, ToolKind, agent_name_from_program, valid_agent_name, valid_agent_word,
+};
 use mancer_schedule::Spec as JobSpec;
 use mancer_services::Spec;
 
@@ -20,6 +22,13 @@ use crate::memory::MemoryStore;
 use crate::permissions::{self, Outcome, Permissions, Query, RawRule};
 use crate::services::{self, is_service_source};
 use crate::{PROMPT_BUDGET, TURN_BUDGET, UPDATE_BUDGET};
+
+/// One configured agent. An empty `argv` is not stored here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSpec {
+    pub name: String,
+    pub argv: Vec<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reload {
@@ -120,9 +129,9 @@ impl Runtime {
         }
     }
 
-    pub fn agent_argv(&self) -> Result<Vec<String>, LuaError> {
-        match self.call(JobKind::Argv)? {
-            JobReply::Argv(argv) => Ok(argv),
+    pub fn agents(&self) -> Result<Vec<AgentSpec>, LuaError> {
+        match self.call(JobKind::Agents)? {
+            JobReply::Agents(agents) => Ok(agents),
             _ => Err(LuaError::Message("unexpected lua reply".to_string())),
         }
     }
@@ -243,7 +252,6 @@ enum JobKind {
     Ping,
     Reload,
     Services,
-    Argv,
     Prompt {
         session: String,
         text: String,
@@ -268,6 +276,7 @@ enum JobKind {
         path: Option<PathBuf>,
         project: PathBuf,
     },
+    Agents,
     Wait,
     Jobs,
     Fire {
@@ -281,7 +290,7 @@ enum JobReply {
     Pong,
     Reload(Reload),
     Services(Vec<Spec>),
-    Argv(Vec<String>),
+    Agents(Vec<AgentSpec>),
     Prompt(PromptEffect),
     Update(UpdateEffect),
     Decide(Outcome),
@@ -309,7 +318,7 @@ struct Loaded {
     budget: Arc<Mutex<Option<Instant>>>,
     active_session: Arc<Mutex<String>>,
     permissions: Permissions,
-    argv: Vec<String>,
+    agents: Vec<AgentSpec>,
     services: Vec<Spec>,
     jobs: Vec<JobSpec>,
     files: Vec<(PathBuf, String)>,
@@ -353,7 +362,7 @@ impl Engine {
                 })?;
                 Ok(JobReply::Fire(report))
             }
-            JobKind::Argv => Ok(JobReply::Argv(self.loaded.argv.clone())),
+            JobKind::Agents => Ok(JobReply::Agents(self.loaded.agents.clone())),
             JobKind::Prompt {
                 session,
                 text,
@@ -426,7 +435,7 @@ impl Loaded {
         let budget = Arc::new(Mutex::new(None));
         let active_session = Arc::new(Mutex::new(String::new()));
         let permissions_slot: Arc<Mutex<Option<Permissions>>> = Arc::new(Mutex::new(None));
-        let argv_slot: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let agents_slot: Arc<Mutex<Vec<AgentSpec>>> = Arc::new(Mutex::new(Vec::new()));
         let services_slot: Arc<Mutex<Vec<Spec>>> = Arc::new(Mutex::new(Vec::new()));
         let jobs_slot: Arc<Mutex<Vec<JobSpec>>> = Arc::new(Mutex::new(Vec::new()));
         install_host(
@@ -435,18 +444,34 @@ impl Loaded {
             Arc::clone(&active_session),
             HostSlots {
                 permissions: Arc::clone(&permissions_slot),
-                argv: Arc::clone(&argv_slot),
+                agents: Arc::clone(&agents_slot),
                 services: Arc::clone(&services_slot),
                 jobs: Arc::clone(&jobs_slot),
             },
             Arc::clone(&budget),
         )?;
+        let catalog = config_dir.map(|dir| dir.join("agents.lua"));
         let config = files.iter().find(|(path, _)| path.ends_with("config.lua"));
         if let Some((path, text)) = config {
             lua.load(text)
                 .set_name(path.display().to_string())
                 .exec()
                 .map_err(lua_message)?;
+        }
+        if let Some(path) = catalog.as_ref().filter(|path| path.is_file()) {
+            let text = files
+                .iter()
+                .find(|(candidate, _)| candidate == path)
+                .map(|(_, text)| text.as_str());
+            if let Some(text) = text {
+                *agents_slot
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = Vec::new();
+                lua.load(text)
+                    .set_name(path.display().to_string())
+                    .exec()
+                    .map_err(lua_message)?;
+            }
         }
         for (path, text) in files
             .iter()
@@ -464,6 +489,7 @@ impl Loaded {
         for (path, text) in files.iter().filter(|(path, _)| {
             path.extension().is_some_and(|ext| ext == "lua")
                 && !path.ends_with("config.lua")
+                && catalog.as_ref() != Some(path)
                 && !is_service_source(path)
                 && !is_user_automation(path)
         }) {
@@ -486,7 +512,7 @@ impl Loaded {
                 None => Permissions::balanced()?,
             }
         };
-        let argv = argv_slot
+        let agents = agents_slot
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
@@ -495,7 +521,7 @@ impl Loaded {
             budget,
             active_session,
             permissions,
-            argv,
+            agents,
             services: service_specs,
             jobs: job_specs,
             files,
@@ -655,7 +681,7 @@ fn with_budget<T>(
 
 struct HostSlots {
     permissions: Arc<Mutex<Option<Permissions>>>,
-    argv: Arc<Mutex<Vec<String>>>,
+    agents: Arc<Mutex<Vec<AgentSpec>>>,
     services: Arc<Mutex<Vec<Spec>>>,
     jobs: Arc<Mutex<Vec<JobSpec>>>,
 }
@@ -669,7 +695,7 @@ fn install_host(
 ) -> Result<(), LuaError> {
     let HostSlots {
         permissions: permissions_slot,
-        argv: argv_slot,
+        agents: agents_slot,
         services: services_slot,
         jobs: jobs_slot,
     } = slots;
@@ -716,7 +742,7 @@ fn install_host(
         .set("permissions", permissions_fn)
         .map_err(lua_message)?;
     let agent_fn = lua
-        .create_function(move |_lua, spec: Table| store_argv(&spec, &argv_slot))
+        .create_function(move |_lua, spec: Table| store_agent(&spec, &agents_slot))
         .map_err(lua_message)?;
     mancer.set("agent", agent_fn).map_err(lua_message)?;
     let service_fn = lua
@@ -860,20 +886,33 @@ fn store_permissions(spec: &Table, slot: &Mutex<Option<Permissions>>) -> mlua::R
     Ok(())
 }
 
-fn store_argv(spec: &Table, slot: &Mutex<Vec<String>>) -> mlua::Result<()> {
+fn store_agent(spec: &Table, slot: &Mutex<Vec<AgentSpec>>) -> mlua::Result<()> {
     let list: Table = spec.get("argv")?;
     let mut argv = Vec::new();
     for value in list.sequence_values::<String>() {
         let word = value?;
-        if word.is_empty() || word.contains('\0') {
-            return Err(mlua::Error::external("agent argv has an empty entry"));
+        if !valid_agent_word(&word) {
+            return Err(mlua::Error::external("invalid agent argument"));
         }
         argv.push(word);
     }
     if argv.is_empty() {
         return Err(mlua::Error::external("agent argv is empty"));
     }
-    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = argv;
+    let given: Option<String> = spec.get("name")?;
+    let name = match given.filter(|name| !name.is_empty()) {
+        Some(name) => name,
+        None => agent_name_from_program(&argv[0])
+            .ok_or_else(|| mlua::Error::external("agent name is missing"))?,
+    };
+    if !valid_agent_name(&name) {
+        return Err(mlua::Error::external("invalid agent name"));
+    }
+    let mut agents = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+    if agents.iter().any(|agent| agent.name == name) {
+        return Err(mlua::Error::external("duplicate agent name"));
+    }
+    agents.push(AgentSpec { name, argv });
     Ok(())
 }
 
@@ -986,6 +1025,10 @@ fn read_files(config_dir: Option<&Path>) -> Result<Vec<(PathBuf, String)>, LuaEr
     let config = dir.join("config.lua");
     if config.is_file() {
         files.push(read_source(&config)?);
+    }
+    let catalog = dir.join("agents.lua");
+    if catalog.is_file() {
+        files.push(read_source(&catalog)?);
     }
     let middleware = dir.join("middleware");
     if middleware.is_dir() {
@@ -1123,7 +1166,7 @@ mod tests {
         let store = Arc::new(InMemoryStore::default());
         store.ingest("s", "invoice export is broken");
         let runtime = Runtime::open(Some(dir.clone()), store)?;
-        let effect = runtime.prepare_prompt("s", "invoice status", "stub", false)?;
+        let effect = runtime.prepare_prompt("s", "invoice status", "harn", false)?;
         assert!(effect.aborted.is_none(), "{:?}", effect.aborted);
         assert!(effect.injected);
         assert!(effect.text.contains("invoice export is broken"));
@@ -1279,5 +1322,60 @@ return mancer.middleware({
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn two_agent_calls_append_and_the_catalog_replaces_them() -> Result<(), LuaError> {
+        let dir = std::env::temp_dir().join(format!("mancer-lua-agents-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|source| LuaError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        let config = dir.join("config.lua");
+        fs::write(
+            &config,
+            "mancer.agent({ argv = { \"harn\", \"acp\" } })\nmancer.agent({ name = \"codex\", argv = { \"codex-acp\" } })\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: config,
+            source,
+        })?;
+        let runtime = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        let agents = runtime.agents()?;
+        if agents.len() != 2 || agents[0].name != "harn" || agents[1].name != "codex" {
+            return Err(LuaError::Message(format!("agents were {agents:?}")));
+        }
+        let catalog = dir.join("agents.lua");
+        fs::write(
+            &catalog,
+            "mancer.agent({ name = \"claude-code\", argv = { \"claude-agent-acp\" } })\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: catalog,
+            source,
+        })?;
+        let runtime = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        let agents = runtime.agents()?;
+        if agents.len() != 1 || agents[0].name != "claude-code" {
+            return Err(LuaError::Message(format!("catalog agents were {agents:?}")));
+        }
+        fs::write(
+            dir.join("agents.lua"),
+            "mancer.agent({ name = \"harn\", argv = { \"harn\", \"acp\" } })\nmancer.agent({ name = \"harn\", argv = { \"harn\" } })\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: dir.join("agents.lua"),
+            source,
+        })?;
+        let error = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()));
+        let _ = fs::remove_dir_all(&dir);
+        match error {
+            Err(LuaError::Message(message)) if message.contains("duplicate agent name") => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(LuaError::Message(
+                "a duplicate agent name was accepted".to_string(),
+            )),
+        }
     }
 }

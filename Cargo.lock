@@ -4258,10 +4258,12 @@ dependencies = [
  "mancer-protocol",
  "mancer-schedule",
  "mancer-services",
+ "porque",
  "serde_json",
  "superglue",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

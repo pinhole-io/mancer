@@ -10,33 +10,25 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use harn::runtime::{Session, ToolAnswer, ToolAsk, TurnTrace};
-use mancer_acp::{AgentHandle, PermissionAsk, UpdateKind};
+use mancer_acp::{PermissionAsk, UpdateKind};
 use mancer_lua::{InMemoryStore, MemoryStore, Outcome, Reload, Runtime, UpdateEffect};
 use mancer_protocol::{
-    CODE_INTERNAL, CODE_NO_PERMISSION, CODE_NO_SESSION, CODE_SESSION_OPEN, CODE_TURN, ClientFrame,
-    Decision, MemoryMarker, PermissionRequest, ProtocolError, RequestId, ServerNotice, SessionId,
-    ToolKind, cap, chmod_socket, decode_client_frame, encode_error, encode_event, encode_result,
-    mcp_socket_path, prepare_socket_dir, read_frame, write_frame,
+    CODE_INTERNAL, CODE_NO_PERMISSION, CODE_NO_SESSION, CODE_PARAMS, CODE_SESSION_OPEN, CODE_TURN,
+    ClientFrame, Decision, MemoryMarker, PermissionRequest, ProtocolError, RequestId, ServerNotice,
+    SessionId, ToolKind, cap, chmod_socket, decode_client_frame,
+    encode_error, encode_event, encode_result, mcp_socket_path, prepare_socket_dir, read_frame,
+    write_frame,
 };
+use porque::turn::{TurnContextPacket, TurnEngine};
 use tokio::runtime::Handle;
 
+use crate::agents::{self, AgentView, Brain, Roster};
 use crate::jobs::{JobDraft, JobHost, JobOp};
 use crate::review::{self, ReviewOp};
 use crate::services::{self, ServiceHost, ServiceOp};
-use crate::{AGENT_NAME, DaemonError, Settings, resolve_argv};
+use crate::{DaemonError, Settings};
 
 const READ_WAIT: Duration = Duration::from_millis(200);
-
-enum Brain {
-    Acp(AgentHandle),
-    Harn(Box<Session>),
-}
-
-async fn shutdown_brain(brain: &Brain) {
-    if let Brain::Harn(session) = brain {
-        session.shutdown().await;
-    }
-}
 
 pub(crate) async fn serve(
     settings: Settings,
@@ -60,33 +52,51 @@ async fn listen(
     ready: &mut Option<Sender<Result<(), DaemonError>>>,
 ) -> Result<(), DaemonError> {
     let memory = Arc::new(InMemoryStore::default());
+    let porque = crate::porque::open().await;
     let lua = Arc::new(Runtime::open(
         settings.config_dir.clone(),
         Arc::clone(&memory) as Arc<dyn MemoryStore>,
     )?);
-    let argv = resolve_argv(&settings.agent, lua.agent_argv()?);
+    let (specs, from_cli) = agents::resolve_specs(&settings.agent, lua.agents()?);
     let project = settings.project.clone();
     let hub = Arc::new(Hub::new(project.clone()));
-    let on_permission = {
+    let on_permission = Arc::new({
         let lua = Arc::clone(&lua);
         let hub = Arc::clone(&hub);
         let project = project.clone();
         move |ask: PermissionAsk| decide_permission(&lua, &hub, &project, ask)
-    };
-    let brain = if argv.is_empty() {
-        Brain::Harn(Box::new(
-            Session::open(&project)
-                .await
-                .map_err(|error| DaemonError::Message(error.to_string()))?,
+    });
+    let embedded = specs.is_empty() && !from_cli;
+    let roster = if embedded {
+        Arc::new(Mutex::new(
+            Roster::open(
+                specs,
+                from_cli,
+                settings.config_dir.clone(),
+                project,
+                on_permission,
+            )
+            .await
+            .map_err(DaemonError::Message)?,
         ))
     } else {
-        Brain::Acp(AgentHandle::launch(argv, project, on_permission).await?)
+        let roster = Arc::new(Mutex::new(Roster::pending(
+            specs,
+            from_cli,
+            settings.config_dir.clone(),
+            project,
+            on_permission,
+        )));
+        let launching = Arc::clone(&roster);
+        tokio::spawn(async move {
+            agents::launch_pending(&launching).await;
+        });
+        roster
     };
-    let brain = Arc::new(brain);
     let supervisor = match services::open(&lua) {
         Ok(supervisor) => supervisor,
         Err(error) => {
-            shutdown_brain(&brain).await;
+            agents::shutdown(&roster).await;
             return Err(error);
         }
     };
@@ -95,7 +105,7 @@ async fn listen(
         Ok(host) => Arc::new(host),
         Err(error) => {
             services.supervisor.shutdown().await;
-            shutdown_brain(&brain).await;
+            agents::shutdown(&roster).await;
             return Err(DaemonError::Message(error));
         }
     };
@@ -103,16 +113,17 @@ async fn listen(
         Ok(listener) => listener,
         Err(error) => {
             services.supervisor.shutdown().await;
-            shutdown_brain(&brain).await;
+            agents::shutdown(&roster).await;
             return Err(error);
         }
     };
     let turn_runtime = Handle::current();
     let sessions = Arc::new(McpSessions {
-        brain: Arc::clone(&brain),
+        roster: Arc::clone(&roster),
         hub: Arc::clone(&hub),
         lua: Arc::clone(&lua),
         memory: Arc::clone(&memory),
+        porque: porque.clone(),
         jobs: Arc::clone(&jobs),
         turn_runtime: turn_runtime.clone(),
         stop: Arc::clone(&stop),
@@ -132,7 +143,7 @@ async fn listen(
         Err(error) => {
             let _ = std::fs::remove_file(&settings.socket);
             services.supervisor.shutdown().await;
-            shutdown_brain(&brain).await;
+            agents::shutdown(&roster).await;
             return Err(error);
         }
     };
@@ -141,8 +152,9 @@ async fn listen(
     let parts = Loop {
         hub: &hub,
         lua: &lua,
-        brain: &brain,
+        roster: &roster,
         memory: &memory,
+        porque: &porque,
         services: &services,
         jobs: &jobs,
         turn_runtime: &turn_runtime,
@@ -154,7 +166,7 @@ async fn listen(
     let _ = std::fs::remove_file(&mcp_path);
     let _ = std::fs::remove_file(&settings.socket);
     services.supervisor.shutdown().await;
-    shutdown_brain(&brain).await;
+    agents::shutdown(&roster).await;
     Ok(())
 }
 
@@ -203,8 +215,9 @@ fn bind_socket(path: &Path) -> Result<UnixListener, DaemonError> {
 struct Loop<'a> {
     hub: &'a Arc<Hub>,
     lua: &'a Arc<Runtime>,
-    brain: &'a Arc<Brain>,
+    roster: &'a Arc<Mutex<Roster>>,
     memory: &'a Arc<InMemoryStore>,
+    porque: &'a Option<Arc<TurnEngine>>,
     services: &'a Arc<ServiceHost>,
     jobs: &'a Arc<JobHost>,
     turn_runtime: &'a Handle,
@@ -329,13 +342,30 @@ fn start_queued_job(parts: &Loop<'_>) {
         return;
     }
     let name = ask.name.clone();
+    agents::wait_boot(parts.roster);
+    let looked = lock(parts.roster).brain_for(None);
+    let (agent, brain) = match looked {
+        Ok(pair) => pair,
+        Err(message) => {
+            parts.hub.end_turn();
+            let _ = parts.jobs.answer(ask.run, &message);
+            parts.hub.send_event(ServerNotice::Job { id: name });
+            parts.hub.send_event(ServerNotice::Error {
+                message: cap(&message),
+            });
+            parts.hub.send_event(ServerNotice::TurnEnded);
+            return;
+        }
+    };
     parts.hub.launch_turn(TurnJob {
         id: 0,
         session,
         text: ask.prompt,
         lua: Arc::clone(parts.lua),
-        brain: Arc::clone(parts.brain),
+        brain,
+        agent_name: agent,
         memory: Arc::clone(parts.memory),
+        porque: parts.porque.clone(),
         turn_runtime: parts.turn_runtime.clone(),
         job_run: Some(ask.run),
         job_name: Some(name),
@@ -348,8 +378,9 @@ fn dispatch(bytes: &[u8], parts: &Loop<'_>) {
     let Loop {
         hub,
         lua,
-        brain,
+        roster,
         memory,
+        porque,
         services,
         jobs,
         turn_runtime,
@@ -361,13 +392,25 @@ fn dispatch(bytes: &[u8], parts: &Loop<'_>) {
             session_id,
             text,
         } => {
+            let open = hub.open_agent();
+            let requested = if open.is_empty() { None } else { Some(open) };
+            agents::wait_boot(roster);
+            let (agent, brain) = match lock(roster).brain_for(requested.as_deref()) {
+                Ok(pair) => pair,
+                Err(message) => {
+                    hub.send_error(Some(id), CODE_TURN, &message);
+                    return;
+                }
+            };
             hub.spawn_turn(TurnJob {
                 id,
                 session: session_id,
                 text,
                 lua: Arc::clone(lua),
-                brain: Arc::clone(brain),
+                brain,
+                agent_name: agent,
                 memory: Arc::clone(memory),
+                porque: porque.clone(),
                 turn_runtime: turn_runtime.clone(),
                 job_run: None,
                 job_name: None,
@@ -382,22 +425,30 @@ fn dispatch(bytes: &[u8], parts: &Loop<'_>) {
             decision,
         } => hub.answer(id, &session_id, &request_id, decision),
         ClientFrame::Threads { id, session_id } => {
-            desk(hub, id, &session_id, brain, turn_runtime, DeskCall::Threads);
+            desk(
+                hub,
+                id,
+                &session_id,
+                roster,
+                turn_runtime,
+                DeskCall::Threads,
+            );
         }
         ClientFrame::Open {
             id,
             session_id,
+            agent,
             thread_id,
         } => desk(
             hub,
             id,
             &session_id,
-            brain,
+            roster,
             turn_runtime,
-            DeskCall::Open(thread_id),
+            DeskCall::Open { agent, thread_id },
         ),
         ClientFrame::Models { id, session_id } => {
-            desk(hub, id, &session_id, brain, turn_runtime, DeskCall::Models);
+            desk(hub, id, &session_id, roster, turn_runtime, DeskCall::Models);
         }
         ClientFrame::Model {
             id,
@@ -407,7 +458,7 @@ fn dispatch(bytes: &[u8], parts: &Loop<'_>) {
             hub,
             id,
             &session_id,
-            brain,
+            roster,
             turn_runtime,
             DeskCall::Model(model),
         ),
@@ -419,7 +470,7 @@ fn dispatch(bytes: &[u8], parts: &Loop<'_>) {
             hub,
             id,
             &session_id,
-            brain,
+            roster,
             turn_runtime,
             DeskCall::Thinking(level),
         ),
@@ -431,22 +482,34 @@ fn dispatch(bytes: &[u8], parts: &Loop<'_>) {
             hub,
             id,
             &session_id,
-            brain,
+            roster,
             turn_runtime,
             DeskCall::Paths(query),
         ),
         ClientFrame::Delete {
             id,
             session_id,
+            agent,
             thread_id,
         } => desk(
             hub,
             id,
             &session_id,
-            brain,
+            roster,
             turn_runtime,
-            DeskCall::Delete(thread_id),
+            DeskCall::Delete { agent, thread_id },
         ),
+        ClientFrame::ConfigGet {
+            id,
+            session_id,
+            section,
+        } => config_get(hub, id, &session_id, roster, &section),
+        ClientFrame::ConfigSet {
+            id,
+            session_id,
+            section,
+            agents,
+        } => config_set(hub, id, &session_id, roster, turn_runtime, &section, agents),
         ClientFrame::ServiceList { id, session_id } => {
             service_call(hub, id, &session_id, services, lua, ServiceOp::List);
         }
@@ -655,19 +718,29 @@ fn service_call(
 
 enum DeskCall {
     Threads,
-    Open(Option<String>),
+    Open {
+        agent: Option<String>,
+        thread_id: Option<String>,
+    },
     Models,
     Model(String),
     Thinking(String),
     Paths(String),
-    Delete(String),
+    Delete {
+        agent: Option<String>,
+        thread_id: String,
+    },
 }
 
 impl DeskCall {
+    fn sets_open_agent(&self) -> bool {
+        matches!(self, DeskCall::Open { .. })
+    }
+
     fn blocks(&self) -> bool {
         matches!(
             self,
-            Self::Open(_) | Self::Model(_) | Self::Thinking(_) | Self::Delete(_)
+            Self::Open { .. } | Self::Model(_) | Self::Thinking(_) | Self::Delete { .. }
         )
     }
 }
@@ -676,7 +749,7 @@ fn desk(
     hub: &Arc<Hub>,
     id: u64,
     session: &SessionId,
-    brain: &Arc<Brain>,
+    roster: &Arc<Mutex<Roster>>,
     turn_runtime: &Handle,
     call: DeskCall,
 ) {
@@ -684,18 +757,14 @@ fn desk(
         hub.send_error(Some(id), code, message);
         return;
     }
-    if let Brain::Acp(agent) = brain.as_ref() {
-        acp_desk(hub, id, agent, call);
-        return;
-    }
     let hub = Arc::clone(hub);
     let worker = Arc::clone(&hub);
-    let brain = Arc::clone(brain);
+    let roster = Arc::clone(roster);
     let turn_runtime = turn_runtime.clone();
     let spawned = std::thread::Builder::new()
         .name("mancer-desk".to_string())
         .spawn(move || {
-            let result = turn_runtime.block_on(run_desk(&brain, call));
+            let result = run_desk_call(&worker, &roster, &turn_runtime, call);
             match result {
                 Ok(value) => worker.send_result(id, &value),
                 Err(message) => worker.send_error(Some(id), CODE_TURN, &message),
@@ -706,39 +775,146 @@ fn desk(
     }
 }
 
-async fn run_desk(brain: &Brain, call: DeskCall) -> Result<serde_json::Value, String> {
+fn run_desk_call(
+    hub: &Hub,
+    roster: &Mutex<Roster>,
+    turn_runtime: &Handle,
+    call: DeskCall,
+) -> Result<serde_json::Value, String> {
+    agents::wait_boot(roster);
+    if matches!(call, DeskCall::Threads) {
+        return merged_threads(roster, turn_runtime);
+    }
+    let requested = match &call {
+        DeskCall::Open { agent, .. } | DeskCall::Delete { agent, .. } => agent.clone(),
+        DeskCall::Models | DeskCall::Model(_) | DeskCall::Thinking(_) | DeskCall::Paths(_) => {
+            let open = hub.open_agent();
+            if open.is_empty() { None } else { Some(open) }
+        }
+        DeskCall::Threads => None,
+    };
+    let (name, brain) = lock(roster).brain_for(requested.as_deref())?;
+    let note = call.sets_open_agent();
+    let value = match brain.as_ref() {
+        Brain::Acp(agent) => acp_value(agent, &hub.project, &name, call)?,
+        Brain::Harn(_) => turn_runtime.block_on(harn_value(&brain, &name, call))?,
+    };
+    if note {
+        hub.note_open_agent(name);
+    }
+    Ok(value)
+}
+
+fn merged_threads(
+    roster: &Mutex<Roster>,
+    turn_runtime: &Handle,
+) -> Result<serde_json::Value, String> {
+    let running = lock(roster).running();
+    let mut rows = Vec::new();
+    for (name, brain) in running {
+        let listed = match brain.as_ref() {
+            Brain::Acp(agent) => match agent.threads() {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|row| (row.id, row.preview, row.updated_at))
+                    .collect::<Vec<_>>(),
+                Err(_) => continue,
+            },
+            Brain::Harn(session) => match turn_runtime.block_on(session.threads()) {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|row| (row.id, shown_preview(&row.preview), row.updated_at))
+                    .collect(),
+                Err(_) => continue,
+            },
+        };
+        for (id, preview, updated_at) in listed {
+            rows.push(serde_json::json!({
+                "id": id,
+                "preview": preview,
+                "updated_at": updated_at,
+                "agent": name,
+            }));
+        }
+    }
+    rows.sort_by(|left, right| {
+        right["updated_at"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(left["updated_at"].as_str().unwrap_or(""))
+    });
+    Ok(serde_json::json!({ "threads": rows }))
+}
+
+fn acp_value(
+    agent: &mancer_acp::AgentHandle,
+    project: &Path,
+    name: &str,
+    call: DeskCall,
+) -> Result<serde_json::Value, String> {
+    match call {
+        DeskCall::Threads => Err("the thread list is collected once".to_string()),
+        DeskCall::Open { thread_id, .. } => agent
+            .open(thread_id.as_deref())
+            .map(|opened| acp_opened_json(&opened, name))
+            .map_err(|error| error.to_string()),
+        DeskCall::Models => agent
+            .models()
+            .map(|list| {
+                serde_json::json!({
+                    "current": list.current,
+                    "thinking": list.thinking,
+                    "models": list.models,
+                    "levels": list.levels,
+                })
+            })
+            .map_err(|error| error.to_string()),
+        DeskCall::Model(model) => agent
+            .set_model(&model)
+            .map(|levels| serde_json::json!({ "levels": levels }))
+            .map_err(|error| error.to_string()),
+        DeskCall::Thinking(level) => agent
+            .set_thinking(&level)
+            .map(|()| serde_json::json!({}))
+            .map_err(|error| error.to_string()),
+        DeskCall::Paths(query) => Ok(serde_json::json!({
+            "paths": project_paths(project, &query)
+        })),
+        DeskCall::Delete { thread_id, .. } => agent
+            .delete(&thread_id)
+            .map(|opened| {
+                serde_json::json!({
+                    "opened": opened.as_ref().map(|opened| acp_opened_json(opened, name)),
+                })
+            })
+            .map_err(|error| error.to_string()),
+    }
+}
+
+async fn harn_value(
+    brain: &Brain,
+    name: &str,
+    call: DeskCall,
+) -> Result<serde_json::Value, String> {
     let Brain::Harn(session) = brain else {
         return Err("this agent has no threads".to_string());
     };
     match call {
-        DeskCall::Threads => {
-            let rows = session.threads().await.map_err(|error| error.to_string())?;
-            let threads = rows
-                .into_iter()
-                .map(|row| {
-                    serde_json::json!({
-                        "id": row.id,
-                        "preview": shown_preview(&row.preview),
-                        "updated_at": row.updated_at,
-                    })
-                })
-                .collect::<Vec<_>>();
-            Ok(serde_json::json!({ "threads": threads }))
-        }
-        DeskCall::Open(thread_id) => {
+        DeskCall::Threads => Err("the thread list is collected once".to_string()),
+        DeskCall::Open { thread_id, .. } => {
             let view = session
                 .open_thread(thread_id.as_deref())
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok(opened_json(view))
+            Ok(opened_json(view, name))
         }
-        DeskCall::Delete(thread_id) => {
+        DeskCall::Delete { thread_id, .. } => {
             let opened = session
                 .delete_thread(&thread_id)
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(serde_json::json!({
-                "opened": opened.map(opened_json),
+                "opened": opened.map(|view| opened_json(view, name)),
             }))
         }
         DeskCall::Models => {
@@ -774,63 +950,7 @@ async fn run_desk(brain: &Brain, call: DeskCall) -> Result<serde_json::Value, St
     }
 }
 
-fn acp_desk(hub: &Arc<Hub>, id: u64, agent: &mancer_acp::AgentHandle, call: DeskCall) {
-    let agent = agent.clone();
-    let project = hub.project.clone();
-    let worker = Arc::clone(hub);
-    let spawned = std::thread::Builder::new()
-        .name("mancer-desk".to_string())
-        .spawn(move || {
-            let result = match call {
-                DeskCall::Threads => agent.threads().map(|threads| {
-                    serde_json::json!({
-                        "threads": threads
-                            .into_iter()
-                            .map(|row| serde_json::json!({
-                                "id": row.id,
-                                "preview": row.preview,
-                                "updated_at": row.updated_at,
-                            }))
-                            .collect::<Vec<_>>()
-                    })
-                }),
-                DeskCall::Open(thread_id) => agent
-                    .open(thread_id.as_deref())
-                    .map(|opened| acp_opened_json(&opened)),
-                DeskCall::Models => agent.models().map(|list| {
-                    serde_json::json!({
-                        "current": list.current,
-                        "thinking": list.thinking,
-                        "models": list.models,
-                        "levels": list.levels,
-                    })
-                }),
-                DeskCall::Model(model) => agent
-                    .set_model(&model)
-                    .map(|levels| serde_json::json!({ "levels": levels })),
-                DeskCall::Thinking(level) => {
-                    agent.set_thinking(&level).map(|()| serde_json::json!({}))
-                }
-                DeskCall::Paths(query) => Ok(serde_json::json!({
-                    "paths": project_paths(&project, &query)
-                })),
-                DeskCall::Delete(thread_id) => agent.delete(&thread_id).map(|opened| {
-                    serde_json::json!({
-                        "opened": opened.as_ref().map(acp_opened_json),
-                    })
-                }),
-            };
-            match result {
-                Ok(value) => worker.send_result(id, &value),
-                Err(error) => worker.send_error(Some(id), CODE_TURN, &error.to_string()),
-            }
-        });
-    if spawned.is_err() {
-        hub.send_error(Some(id), CODE_TURN, "the desk call failed");
-    }
-}
-
-fn acp_opened_json(opened: &mancer_acp::AcpOpened) -> serde_json::Value {
+fn acp_opened_json(opened: &mancer_acp::AcpOpened, agent: &str) -> serde_json::Value {
     serde_json::json!({
         "id": opened.id,
         "preview": opened.preview,
@@ -838,6 +958,7 @@ fn acp_opened_json(opened: &mancer_acp::AcpOpened) -> serde_json::Value {
         "model": opened.model,
         "thinking": opened.thinking,
         "levels": opened.levels,
+        "agent": agent,
         "lines": opened.lines.iter().map(|line| serde_json::json!({
             "role": line.role,
             "text": line.text,
@@ -907,7 +1028,7 @@ fn filter_paths(needle: &str, paths: &[String]) -> Vec<String> {
     starts
 }
 
-fn opened_json(view: harn::runtime::ThreadView) -> serde_json::Value {
+fn opened_json(view: harn::runtime::ThreadView, agent: &str) -> serde_json::Value {
     let lines = view
         .lines
         .into_iter()
@@ -931,6 +1052,90 @@ fn opened_json(view: harn::runtime::ThreadView) -> serde_json::Value {
         "thinking": view.thinking,
         "levels": harn::runtime::thinking_levels(&view.model),
         "lines": lines,
+        "agent": agent,
+    })
+}
+
+fn config_get(hub: &Hub, id: u64, session: &SessionId, roster: &Mutex<Roster>, section: &str) {
+    if let Err((code, message)) = hub.ready(session, false) {
+        hub.send_error(Some(id), code, message);
+        return;
+    }
+    if section != "agents" {
+        hub.send_error(Some(id), CODE_PARAMS, "unknown section");
+        return;
+    }
+    agents::wait_boot(roster);
+    hub.send_result(id, &agent_section(&lock(roster)));
+}
+
+fn config_set(
+    hub: &Arc<Hub>,
+    id: u64,
+    session: &SessionId,
+    roster: &Arc<Mutex<Roster>>,
+    turn_runtime: &Handle,
+    section: &str,
+    agents: Vec<mancer_protocol::AgentConfig>,
+) {
+    if let Err((code, message)) = hub.ready(session, true) {
+        hub.send_error(Some(id), code, message);
+        return;
+    }
+    if section != "agents" {
+        hub.send_error(Some(id), CODE_PARAMS, "unknown section");
+        return;
+    }
+    let specs = agents
+        .into_iter()
+        .map(|agent| mancer_lua::AgentSpec {
+            name: agent.name,
+            argv: agent.argv,
+        })
+        .collect::<Vec<_>>();
+    let roster = Arc::clone(roster);
+    let worker = Arc::clone(hub);
+    let turn_runtime = turn_runtime.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mancer-config".to_string())
+        .spawn(move || {
+            let install_errors = agents::install_missing(&roster, &specs);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let saving = Arc::clone(&roster);
+            turn_runtime.spawn(async move {
+                let result = agents::save(&saving, specs, install_errors).await;
+                let _ = tx.send(result);
+            });
+            let result = rx
+                .recv()
+                .unwrap_or_else(|_| Err("the agent update stopped".to_string()));
+            match result {
+                Ok(views) => {
+                    let from_cli = lock(&roster).from_cli();
+                    worker.send_result(id, &agent_section_views(from_cli, &views));
+                }
+                Err(message) => worker.send_error(Some(id), CODE_TURN, &message),
+            }
+        });
+    if spawned.is_err() {
+        hub.send_error(Some(id), CODE_TURN, "the config call failed");
+    }
+}
+
+fn agent_section(roster: &Roster) -> serde_json::Value {
+    agent_section_views(roster.from_cli(), &roster.views())
+}
+
+fn agent_section_views(from_cli: bool, views: &[AgentView]) -> serde_json::Value {
+    serde_json::json!({
+        "section": "agents",
+        "from_cli": from_cli,
+        "agents": views.iter().map(|view| serde_json::json!({
+            "name": view.name,
+            "argv": view.argv,
+            "state": view.state,
+            "error": view.error,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -986,12 +1191,47 @@ struct TurnJob {
     text: String,
     lua: Arc<Runtime>,
     brain: Arc<Brain>,
+    agent_name: String,
     memory: Arc<InMemoryStore>,
+    porque: Option<Arc<TurnEngine>>,
     turn_runtime: Handle,
     job_run: Option<u64>,
     job_name: Option<String>,
     jobs: Arc<JobHost>,
     fresh: bool,
+}
+
+fn choose_context(
+    engine: &Option<Arc<TurnEngine>>,
+    runtime: &Handle,
+    memory: &InMemoryStore,
+    session: &str,
+    text: &str,
+    native: bool,
+) -> Option<TurnContextPacket> {
+    if native {
+        return None;
+    }
+    let engine = engine.as_ref()?;
+    let packet = runtime.block_on(crate::porque::choose(engine, session, text))?;
+    memory.prime(session, &clip(&packet.dynamic_prompt_md, 16_000));
+    Some(packet)
+}
+
+fn keep_context(
+    engine: &Option<Arc<TurnEngine>>,
+    runtime: &Handle,
+    session: &str,
+    input: &str,
+    response: &str,
+    context: Option<&TurnContextPacket>,
+) {
+    let (Some(engine), Some(context)) = (engine.as_ref(), context) else {
+        return;
+    };
+    let _ = runtime.block_on(crate::porque::store(
+        engine, session, input, response, context,
+    ));
 }
 
 fn run_turn(hub: Arc<Hub>, job: TurnJob) {
@@ -1001,7 +1241,9 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
         text,
         lua,
         brain,
+        agent_name,
         memory,
+        porque,
         turn_runtime,
         job_run,
         job_name,
@@ -1010,6 +1252,16 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
     } = job;
     let _guard = TurnGuard { hub: &hub };
     let live = job_run.is_none() && !fresh;
+    // Mancer owns memory for every agent it runs, including Harn.
+    let native = false;
+    let chosen = choose_context(
+        &porque,
+        &turn_runtime,
+        &memory,
+        session.as_str(),
+        &text,
+        native,
+    );
     if fresh {
         match open_job_thread(&brain, &turn_runtime) {
             Ok(thread) => hub.note_reply_thread(thread),
@@ -1035,13 +1287,12 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
             }
         }
     }
-    let native = matches!(brain.as_ref(), Brain::Harn(_));
     if let Ok(Reload::Failed(message)) = lua.reload_if_changed() {
         hub.send_event(ServerNotice::Error {
             message: cap(&message),
         });
     }
-    let effect = match lua.prepare_prompt(session.as_str(), &text, AGENT_NAME, native) {
+    let effect = match lua.prepare_prompt(session.as_str(), &text, &agent_name, native) {
         Ok(effect) => effect,
         Err(error) => {
             stop_turn(
@@ -1076,6 +1327,7 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
                 let hub = Arc::clone(&hub);
                 let lua = Arc::clone(&lua);
                 let session = session.clone();
+                let named = agent_name.clone();
                 move |update| {
                     match update.kind {
                         UpdateKind::Assistant if !update.text.is_empty() => {
@@ -1106,7 +1358,7 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
                         | UpdateKind::User
                         | UpdateKind::Other => {}
                     }
-                    observe(&lua, &hub, &session, &update, &failed);
+                    observe(&lua, &hub, &session, &named, &update, &failed);
                 }
             });
             if let Some(message) = lock(&failed).clone() {
@@ -1148,6 +1400,7 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
                     let hub = Arc::clone(&hub);
                     let lua = Arc::clone(&lua);
                     let session = session.clone();
+                    let named = agent_name.clone();
                     move |trace| match trace {
                         TurnTrace::Text(text) => {
                             if text.is_empty() {
@@ -1155,7 +1408,7 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
                             }
                             remember_assistant(&transcript, &hub, &text, live);
                             let update = mancer_acp::AgentUpdate::text(UpdateKind::Assistant, text);
-                            observe(&lua, &hub, &session, &update, &failed);
+                            observe(&lua, &hub, &session, &named, &update, &failed);
                         }
                         TurnTrace::Thinking(text) => {
                             if !live || text.is_empty() {
@@ -1178,7 +1431,7 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
                                 });
                             }
                             let update = mancer_acp::AgentUpdate::text(UpdateKind::ToolCall, text);
-                            observe(&lua, &hub, &session, &update, &failed);
+                            observe(&lua, &hub, &session, &named, &update, &failed);
                         }
                     }
                 },
@@ -1210,9 +1463,17 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
             }
         }
     };
+    keep_context(
+        &porque,
+        &turn_runtime,
+        session.as_str(),
+        &text,
+        &body,
+        chosen.as_ref(),
+    );
     let record = format!("{text}\n{body}");
     let before = memory.writes();
-    match lua.finish_turn(session.as_str(), AGENT_NAME, &record, native) {
+    match lua.finish_turn(session.as_str(), &agent_name, &record, native) {
         Ok(effect) => {
             emit_update(&hub, &effect);
             if memory.writes() != before {
@@ -1304,6 +1565,7 @@ fn observe(
     lua: &Runtime,
     hub: &Hub,
     session: &SessionId,
+    agent: &str,
     update: &mancer_acp::AgentUpdate,
     failed: &Mutex<Option<String>>,
 ) {
@@ -1314,12 +1576,7 @@ fn observe(
     {
         return;
     }
-    match lua.observe_update(
-        session.as_str(),
-        AGENT_NAME,
-        update.kind.as_str(),
-        &update.text,
-    ) {
+    match lua.observe_update(session.as_str(), agent, update.kind.as_str(), &update.text) {
         Ok(effect) => {
             emit_update(hub, &effect);
             if let Some(message) = effect.aborted {
@@ -1416,6 +1673,7 @@ struct State {
     pending: Option<LivePermission>,
     reply: Option<Sender<Result<TurnReply, String>>>,
     reply_thread: String,
+    open_agent: String,
 }
 
 struct Writer {
@@ -1442,6 +1700,7 @@ impl Hub {
                 pending: None,
                 reply: None,
                 reply_thread: String::new(),
+                open_agent: String::new(),
             }),
             turn: Mutex::new(None),
             next_id: AtomicU64::new(1),
@@ -1613,6 +1872,14 @@ impl Hub {
         lock(&self.state).reply_thread = thread;
     }
 
+    fn note_open_agent(&self, agent: String) {
+        lock(&self.state).open_agent = agent;
+    }
+
+    fn open_agent(&self) -> String {
+        lock(&self.state).open_agent.clone()
+    }
+
     fn take_reply_thread(&self) -> String {
         std::mem::take(&mut lock(&self.state).reply_thread)
     }
@@ -1718,10 +1985,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 struct McpSessions {
-    brain: Arc<Brain>,
+    roster: Arc<Mutex<Roster>>,
     hub: Arc<Hub>,
     lua: Arc<Runtime>,
     memory: Arc<InMemoryStore>,
+    porque: Option<Arc<TurnEngine>>,
     jobs: Arc<JobHost>,
     turn_runtime: Handle,
     stop: Arc<AtomicBool>,
@@ -1729,62 +1997,24 @@ struct McpSessions {
 
 impl crate::mcp::SessionDesk for McpSessions {
     fn list_threads(&self) -> Result<serde_json::Value, String> {
-        match self.brain.as_ref() {
-            Brain::Harn(_) => {
-                let rows = harn_call(
-                    Arc::clone(&self.brain),
-                    self.turn_runtime.clone(),
-                    |session, runtime| {
-                        runtime
-                            .block_on(session.threads())
-                            .map_err(|error| error.to_string())
-                    },
-                )?;
-                let threads = rows
-                    .into_iter()
-                    .map(|row| {
-                        serde_json::json!({
-                            "id": row.id,
-                            "preview": shown_preview(&row.preview),
-                            "updated_at": row.updated_at,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                Ok(serde_json::json!({ "threads": threads }))
-            }
-            Brain::Acp(agent) => {
-                let threads = agent.threads().map_err(|error| error.to_string())?;
-                Ok(serde_json::json!({
-                    "threads": threads
-                        .into_iter()
-                        .map(|row| serde_json::json!({
-                            "id": row.id,
-                            "preview": row.preview,
-                            "updated_at": row.updated_at,
-                        }))
-                        .collect::<Vec<_>>()
-                }))
-            }
-        }
+        merged_threads(&self.roster, &self.turn_runtime)
     }
 
     fn open_thread(&self, id: Option<String>) -> Result<serde_json::Value, String> {
-        match self.brain.as_ref() {
+        agents::wait_boot(&self.roster);
+        let (name, brain) = lock(&self.roster).brain_for(None)?;
+        match brain.as_ref() {
             Brain::Harn(_) => {
-                let view = harn_call(
-                    Arc::clone(&self.brain),
-                    self.turn_runtime.clone(),
-                    move |session, runtime| {
-                        runtime
-                            .block_on(session.open_thread(id.as_deref()))
-                            .map_err(|error| error.to_string())
-                    },
-                )?;
-                Ok(opened_json(view))
+                let view = harn_call(brain, self.turn_runtime.clone(), move |session, runtime| {
+                    runtime
+                        .block_on(session.open_thread(id.as_deref()))
+                        .map_err(|error| error.to_string())
+                })?;
+                Ok(opened_json(view, &name))
             }
             Brain::Acp(agent) => agent
                 .open(id.as_deref())
-                .map(|opened| acp_opened_json(&opened))
+                .map(|opened| acp_opened_json(&opened, &name))
                 .map_err(|error| error.to_string()),
         }
     }
@@ -1842,13 +2072,17 @@ fn run_mcp_prompt(
             }
         },
     };
+    agents::wait_boot(&desk.roster);
+    let (agent_name, brain) = lock(&desk.roster).brain_for(None)?;
     desk.hub.launch_turn(TurnJob {
         id: desk.hub.next_turn_id(),
         session,
         text: text.to_string(),
         lua: Arc::clone(&desk.lua),
-        brain: Arc::clone(&desk.brain),
+        brain,
+        agent_name,
         memory: Arc::clone(&desk.memory),
+        porque: desk.porque.clone(),
         turn_runtime: desk.turn_runtime.clone(),
         job_run: None,
         job_name: None,
@@ -1883,8 +2117,22 @@ fn run_mcp_prompt(
 
 #[cfg(test)]
 mod tests {
-    use super::permission_title;
+    use super::{DeskCall, permission_title};
     use harn::runtime::ToolAsk;
+
+    #[test]
+    fn a_delete_keeps_the_open_agent() {
+        let open = DeskCall::Open {
+            agent: Some("claude-code".to_string()),
+            thread_id: None,
+        };
+        let delete = DeskCall::Delete {
+            agent: Some("harn".to_string()),
+            thread_id: "h1".to_string(),
+        };
+        assert!(open.sets_open_agent());
+        assert!(!delete.sets_open_agent());
+    }
 
     #[test]
     fn a_permission_names_the_tool() -> Result<(), String> {

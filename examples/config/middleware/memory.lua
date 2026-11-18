@@ -1,6 +1,6 @@
 return mancer.middleware({
   name = "memory",
-  agents = { "stub" },
+  agents = { "harn", "claude-code", "codex" },
   fail = "open",
 
   on_prompt = function(ctx, prompt)

@@ -71,26 +71,27 @@ Params:
 Result:
 
 ```json
-{ "threads": [ { "id": "...", "preview": "New thread", "updated_at": "..." } ] }
+{ "threads": [ { "id": "...", "agent": "harn", "preview": "New thread", "updated_at": "..." } ] }
 ```
 
-`preview` is the first prompt. An empty conversation uses `New thread`. `updated_at` is UTC, `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+`preview` is the first prompt. An empty conversation uses `New thread`. `updated_at` is UTC, `YYYY-MM-DDTHH:MM:SS.mmmZ`. `agent` is the agent that owns the thread. The list merges every running agent. Two agents can use the same thread id.
 
 ### `session/open`
 
 Params:
 
 ```json
-{ "session_id": "...", "thread_id": "..." }
+{ "session_id": "...", "agent": "harn", "thread_id": "..." }
 ```
 
-Omit `thread_id` to create a thread.
+Omit `thread_id` to create a thread. Omit `agent` to use the only running agent. When several agents are running, the omitted agent is the first running agent.
 
 Result:
 
 ```json
 {
   "id": "...",
+  "agent": "harn",
   "preview": "New thread",
   "updated_at": "...",
   "model": "...",
@@ -109,8 +110,10 @@ A thread switch is rejected while a turn or a permission is open. The error is `
 Params:
 
 ```json
-{ "session_id": "...", "thread_id": "..." }
+{ "session_id": "...", "agent": "harn", "thread_id": "..." }
 ```
+
+Omit `agent` with the same rule as `session/open`.
 
 Result:
 
@@ -313,6 +316,46 @@ Params:
 Result: `{}`
 
 This removes the worktree and the branch. An unmerged branch is refused.
+
+### `config/get`
+
+Params:
+
+```json
+{ "session_id": "...", "section": "agents" }
+```
+
+Result:
+
+```json
+{
+  "section": "agents",
+  "from_cli": false,
+  "agents": [
+    { "name": "harn", "argv": ["harn", "acp"], "state": "running", "error": "" }
+  ]
+}
+```
+
+`section` is `agents`. An unknown section is an error. `from_cli` is true when `--agent` replaced the list. `state` is `running` or `failed`. `error` is empty when the process started.
+
+### `config/set`
+
+Params:
+
+```json
+{
+  "session_id": "...",
+  "section": "agents",
+  "agents": [ { "name": "harn", "argv": ["harn", "acp"] } ]
+}
+```
+
+Result: the same object as `config/get`, after the daemon applies the list.
+
+The daemon writes `agents.lua`. It starts a new name, stops a removed name, and restarts a name whose arguments changed. `from_cli` true refuses the write. A turn or a permission blocks the call.
+
+A name is 1–32 characters from `a-z`, `0-9`, and `-`. The list holds 1–16 agents. `argv` holds 1–32 strings. Each string is at most 256 bytes and has no NUL or newline. The daemon starts that program with that argument vector. It does not use a shell.
 
 ## Events
 

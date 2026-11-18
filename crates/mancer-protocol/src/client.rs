@@ -13,14 +13,15 @@ use serde_json::{Value, json};
 use crate::codec::{ServerLine, decode_server_line, encode_request, read_frame, write_frame};
 use crate::error::ProtocolError;
 use crate::message::{
-    Decision, JobList, JobSave, METHOD_DECIDE, METHOD_DELETE, METHOD_JOB_LIST, METHOD_JOB_PAUSE,
-    METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL,
-    METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
-    METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST,
-    METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
-    METHOD_SERVICE_STOP, METHOD_START, METHOD_THINKING, METHOD_THREADS, ModelList, OpenedThread,
-    PathList, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList, ServiceLogs,
-    ServiceStatus, SessionId, ThreadList, ThreadRow,
+    AgentConfig, AgentSection, Decision, JobList, JobSave, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
+    METHOD_DECIDE, METHOD_DELETE, METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE,
+    METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
+    METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
+    METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
+    METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
+    METHOD_THINKING, METHOD_THREADS, ModelList, OpenedThread, PathList, RequestId, ReviewDiff,
+    ReviewList, ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId,
+    ThreadList, ThreadRow,
 };
 
 enum Pending {
@@ -122,9 +123,13 @@ impl Client {
     pub fn open_thread(
         &self,
         session: &SessionId,
+        agent: Option<&str>,
         thread_id: Option<&str>,
     ) -> Result<OpenedThread, ProtocolError> {
         let mut params = json!({ "session_id": session.as_str() });
+        if let Some(agent) = agent.filter(|agent| !agent.is_empty()) {
+            params["agent"] = json!(agent);
+        }
         if let Some(thread_id) = thread_id {
             params["thread_id"] = json!(thread_id);
         }
@@ -160,17 +165,47 @@ impl Client {
     pub fn delete_thread(
         &self,
         session: &SessionId,
+        agent: Option<&str>,
         thread_id: &str,
     ) -> Result<Option<OpenedThread>, ProtocolError> {
-        let value = self.call(
-            METHOD_DELETE,
-            json!({ "session_id": session.as_str(), "thread_id": thread_id }),
-        )?;
+        let mut params = json!({ "session_id": session.as_str(), "thread_id": thread_id });
+        if let Some(agent) = agent.filter(|agent| !agent.is_empty()) {
+            params["agent"] = json!(agent);
+        }
+        let value = self.call(METHOD_DELETE, params)?;
         let opened = value.get("opened").cloned().unwrap_or(Value::Null);
         if opened.is_null() {
             return Ok(None);
         }
         serde_json::from_value(opened).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn config_get(&self, session: &SessionId) -> Result<AgentSection, ProtocolError> {
+        let value = self.call(
+            METHOD_CONFIG_GET,
+            json!({ "session_id": session.as_str(), "section": "agents" }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn config_set(
+        &self,
+        session: &SessionId,
+        agents: &[AgentConfig],
+    ) -> Result<AgentSection, ProtocolError> {
+        let rows = agents
+            .iter()
+            .map(|agent| json!({ "name": agent.name, "argv": agent.argv }))
+            .collect::<Vec<_>>();
+        let value = self.call(
+            METHOD_CONFIG_SET,
+            json!({
+                "session_id": session.as_str(),
+                "section": "agents",
+                "agents": rows,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
     }
 
     pub fn paths(&self, session: &SessionId, query: &str) -> Result<Vec<String>, ProtocolError> {
@@ -610,7 +645,9 @@ mod tests {
                 | ClientFrame::JobPause { id, .. }
                 | ClientFrame::JobResume { id, .. }
                 | ClientFrame::JobSave { id, .. }
-                | ClientFrame::JobRemove { id, .. } => {
+                | ClientFrame::JobRemove { id, .. }
+                | ClientFrame::ConfigGet { id, .. }
+                | ClientFrame::ConfigSet { id, .. } => {
                     write_frame(
                         &mut write,
                         &encode_error(Some(id), CODE_METHOD, "unknown method")?,

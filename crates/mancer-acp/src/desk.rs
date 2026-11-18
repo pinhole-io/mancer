@@ -68,6 +68,7 @@ pub(crate) struct DeskJob {
 pub(crate) struct Picker {
     pub model: String,
     pub thinking: String,
+    pub thinking_id: String,
     pub models: Vec<String>,
     pub levels: Vec<String>,
 }
@@ -76,27 +77,52 @@ pub(crate) fn picker(options: &[SessionConfigOption]) -> Picker {
     let mut picked = Picker {
         model: String::new(),
         thinking: String::new(),
+        thinking_id: String::new(),
         models: Vec::new(),
         levels: Vec::new(),
     };
+    if let Some(option) = select_named(options, "model") {
+        picked.model = option.current.clone();
+        picked.models = option.values;
+    }
+    if let Some(option) = thinking_select(options) {
+        picked.thinking = option.current;
+        picked.thinking_id = option.id;
+        picked.levels = option.values;
+    }
+    picked
+}
+
+struct SelectView {
+    id: String,
+    current: String,
+    values: Vec<String>,
+}
+
+fn thinking_select(options: &[SessionConfigOption]) -> Option<SelectView> {
+    for id in ["thinking", "thought_level", "reasoning_effort"] {
+        if let Some(option) = select_named(options, id) {
+            return Some(option);
+        }
+    }
+    None
+}
+
+fn select_named(options: &[SessionConfigOption], id: &str) -> Option<SelectView> {
     for option in options {
+        if option.id.0.as_ref() != id {
+            continue;
+        }
         let SessionConfigKind::Select(select) = &option.kind else {
             continue;
         };
-        let values = select_ids(&select.options);
-        match option.id.0.as_ref() {
-            "model" => {
-                picked.model = select.current_value.0.to_string();
-                picked.models = values;
-            }
-            "thinking" => {
-                picked.thinking = select.current_value.0.to_string();
-                picked.levels = values;
-            }
-            _ => {}
-        }
+        return Some(SelectView {
+            id: id.to_string(),
+            current: select.current_value.0.to_string(),
+            values: select_ids(&select.options),
+        });
     }
-    picked
+    None
 }
 
 fn select_ids(options: &SessionConfigSelectOptions) -> Vec<String> {
@@ -221,7 +247,33 @@ mod tests {
         assert_eq!(picked.model, "openai:gpt-6-luna");
         assert_eq!(picked.models.len(), 2);
         assert_eq!(picked.thinking, "low");
+        assert_eq!(picked.thinking_id, "thinking");
         assert_eq!(picked.levels, vec!["none".to_string(), "low".to_string()]);
+    }
+
+    #[test]
+    fn thought_level_and_reasoning_effort_fill_the_thinking_chip() {
+        let claude = picker(&[SessionConfigOption::select(
+            "thought_level",
+            "Effort",
+            "medium",
+            vec![
+                SessionConfigSelectOption::new("low", "low"),
+                SessionConfigSelectOption::new("medium", "medium"),
+            ],
+        )]);
+        assert_eq!(claude.thinking, "medium");
+        assert_eq!(claude.thinking_id, "thought_level");
+        assert_eq!(claude.levels, vec!["low".to_string(), "medium".to_string()]);
+        let codex = picker(&[SessionConfigOption::select(
+            "reasoning_effort",
+            "Reasoning",
+            "high",
+            vec![SessionConfigSelectOption::new("high", "high")],
+        )]);
+        assert_eq!(codex.thinking, "high");
+        assert_eq!(codex.thinking_id, "reasoning_effort");
+        assert_eq!(codex.levels, vec!["high".to_string()]);
     }
 
     #[test]

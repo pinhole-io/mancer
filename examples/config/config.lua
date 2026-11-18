@@ -4,6 +4,3 @@ mancer.permissions({
   unanswered = "deny",
   fallback = "me",
 })
-mancer.agent({
-    argv = { "harn", "acp" },
-})

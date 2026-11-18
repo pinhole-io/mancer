@@ -1,0 +1,631 @@
+//! Desk actions for the prompt, the menus, and the side lists.
+
+use gpui::{Context, Entity, ScrollHandle, Window};
+use mancer_protocol::{AgentConfig, Decision, JobList, JobSave, JobStatus};
+
+use crate::composer::Composer;
+use crate::mention::active_mention;
+use crate::session::Link;
+
+use super::pane::{menu_hits, shown_levels};
+use super::schedule::{clock_from, kind_from, when_text};
+use super::settings::fill_field;
+use super::transcript::{clip_preview, composer_insert, has_conversation};
+use super::*;
+
+impl Desk {
+    pub(super) fn new(
+        composer: Entity<Composer>,
+        search: Entity<Composer>,
+        menu_search: Entity<Composer>,
+        job_fields: JobFields,
+        link: Link,
+    ) -> Self {
+        Self {
+            composer,
+            search,
+            menu_search,
+            menu_query: String::new(),
+            job_fields,
+            job_form: None,
+            link,
+            scroll: ScrollHandle::new(),
+            preview: "New thread".to_string(),
+            thread_id: String::new(),
+            agent: String::new(),
+            chosen: false,
+            keep_choice: false,
+            picking: false,
+            retargeting: false,
+            queued_prompt: None,
+            retire: None,
+            quiet_delete: None,
+            start_error: String::new(),
+            threads: Vec::new(),
+            roster: Vec::new(),
+            drafts: Vec::new(),
+            draft_seq: 0,
+            settings_error: String::new(),
+            settings_from_cli: false,
+            expect_roster: false,
+            filter: String::new(),
+            model: String::new(),
+            thinking: String::new(),
+            models: Vec::new(),
+            levels: Vec::new(),
+            menu: Menu::Closed,
+            rail_width: 240.,
+            paths: Vec::new(),
+            services: Vec::new(),
+            service_id: None,
+            service_logs: String::new(),
+            reviews: Vec::new(),
+            jobs: Vec::new(),
+            runs: Vec::new(),
+            runs_open: false,
+            review_id: None,
+            review_diff: String::new(),
+            review_error: String::new(),
+            trace_open: false,
+            path_query: None,
+            mention: None,
+            lines: Vec::new(),
+            tools: ToolFace::new(),
+            tool_open: None,
+            open_tool: None,
+            agent_open: None,
+            pending: None,
+            held: String::new(),
+            deciding: false,
+            sending: false,
+            phase: 0,
+            pane: if std::env::var_os("MANCER_STYLEGUIDE").is_some() {
+                Pane::Guide
+            } else {
+                Pane::Chat
+            },
+        }
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.sending || self.pending.is_some()
+    }
+
+    pub(super) fn thinking(&self) -> bool {
+        self.sending && self.pending.is_none()
+    }
+
+    pub(super) fn pulse(&mut self) {
+        self.phase = self.phase.wrapping_add(1) % 3;
+    }
+
+    pub(super) fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.sending || self.pending.is_some() {
+            return;
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let text = text.to_string();
+        self.composer.update(cx, |composer, cx| composer.clear(cx));
+        self.mention = None;
+        self.paths.clear();
+        self.lines.push(Entry::User(text.clone()));
+        if self.preview == "New thread" {
+            self.preview = clip_preview(&text);
+            if let Some(row) = self
+                .threads
+                .iter_mut()
+                .find(|row| row.id == self.thread_id && row.agent == self.agent)
+            {
+                row.preview = self.preview.clone();
+            }
+        }
+        self.trim_lines();
+        self.sending = true;
+        self.phase = 0;
+        self.menu = Menu::Closed;
+        if self.retargeting {
+            self.queued_prompt = Some(text);
+            cx.notify();
+            return;
+        }
+        self.link.prompt(text);
+        cx.notify();
+    }
+
+    pub(super) fn on_draft(&mut self, text: &str, cursor: usize, cx: &mut Context<Self>) {
+        let mention = active_mention(text, cursor);
+        let query = mention.as_ref().map(|item| item.query.clone());
+        self.mention = mention;
+        if query == self.path_query {
+            cx.notify();
+            return;
+        }
+        self.path_query = query.clone();
+        self.paths.clear();
+        if let Some(query) = query {
+            self.link.paths(query);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn add_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_mark("@", window, cx);
+    }
+
+    pub(super) fn insert_slash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_mark("/", window, cx);
+    }
+
+    pub(super) fn insert_mark(&mut self, mark: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = Menu::Closed;
+        let mark = mark.to_string();
+        self.composer
+            .update(cx, |composer, cx| composer.insert_mark(&mark, cx));
+        self.composer.read(cx).focus(window);
+    }
+
+    pub(super) fn send_draft(&mut self, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.submit_current(cx));
+    }
+
+    pub(super) fn pick_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(mention) = self.mention.clone() else {
+            return;
+        };
+        self.composer.update(cx, |composer, cx| {
+            let (text, cursor) = composer_insert(composer, &mention, &path);
+            composer.apply_text(text, cursor, cx);
+        });
+    }
+
+    pub(super) fn show_run(
+        &mut self,
+        thread: String,
+        name: String,
+        prompt: String,
+        response: String,
+        done: bool,
+    ) {
+        self.runs_open = false;
+        if !thread.is_empty() {
+            self.open_thread(None, Some(thread));
+            return;
+        }
+        self.lines.clear();
+        self.tools.clear();
+        self.tool_open = None;
+        self.held.clear();
+        self.preview = name;
+        self.thread_id.clear();
+        if !prompt.is_empty() {
+            self.lines.push(Entry::User(prompt));
+        }
+        if !done {
+            self.lines.push(Entry::Note("Running.".into()));
+        } else if response.is_empty() {
+            self.lines.push(Entry::Note("No response.".into()));
+        } else {
+            self.lines.push(Entry::Reply(response));
+        }
+    }
+
+    pub(super) fn open_thread(&mut self, agent: Option<String>, id: Option<String>) {
+        if self.busy() {
+            return;
+        }
+        self.menu = Menu::Closed;
+        self.pane = Pane::Chat;
+        self.link.open(agent, id);
+    }
+
+    pub(super) fn delete_thread(&mut self, agent: String, id: String) {
+        if self.busy() {
+            return;
+        }
+        self.menu = Menu::Closed;
+        self.link.delete(agent, id);
+    }
+
+    pub(super) fn start_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.pane = Pane::Chat;
+        let names = self.saved_agent_names();
+        if names.len() <= 1 {
+            self.open_thread(names.first().cloned(), None);
+            return;
+        }
+        self.toggle_menu(Menu::Agents, window, cx);
+    }
+
+    pub(super) fn choose_agent(&mut self, name: String) {
+        self.menu = Menu::Closed;
+        self.pane = Pane::Chat;
+        if self.picking || self.busy() {
+            return;
+        }
+        match agent_choice(
+            &self.agent,
+            &self.thread_id,
+            has_conversation(&self.lines),
+            &name,
+        ) {
+            AgentChoice::Stay => self.chosen = true,
+            AgentChoice::Retarget { retire } => {
+                self.chosen = true;
+                self.start_error.clear();
+                if let Some((agent, id)) = retire.as_ref() {
+                    if let Some(row) = self
+                        .threads
+                        .iter_mut()
+                        .find(|row| row.agent == *agent && row.id == *id)
+                    {
+                        row.agent = name.clone();
+                    }
+                }
+                self.agent = name.clone();
+                self.picking = true;
+                self.retargeting = true;
+                self.retire = retire;
+                self.open_thread(Some(name), None);
+            }
+            AgentChoice::Fresh => {
+                self.picking = true;
+                self.retargeting = false;
+                self.keep_choice = true;
+                self.open_thread(Some(name), None);
+            }
+        }
+    }
+
+    pub(super) fn saved_agent_names(&self) -> Vec<String> {
+        saved_agent_names(&self.roster)
+    }
+
+    pub(super) fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = if self.menu == menu {
+            Menu::Closed
+        } else {
+            menu
+        };
+        self.clear_menu_query(cx);
+        if self.menu == Menu::Closed {
+            self.composer.read(cx).focus(window);
+            return;
+        }
+        if self.menu == Menu::Models && self.models.is_empty() {
+            self.link.models();
+        }
+        self.menu_search.read(cx).focus(window);
+    }
+
+    pub(super) fn clear_menu_query(&mut self, cx: &mut Context<Self>) {
+        self.menu_query.clear();
+        self.menu_search.update(cx, |field, cx| field.clear(cx));
+    }
+
+    pub(super) fn pick_menu_match(&mut self, cx: &mut Context<Self>) {
+        let names = match self.menu {
+            Menu::Models => self.models.clone(),
+            Menu::Thinking => shown_levels(&self.levels),
+            Menu::Agents => self.saved_agent_names(),
+            Menu::Closed => return,
+        };
+        let Some(first) = menu_hits(&names, &self.menu_query).into_iter().next() else {
+            return;
+        };
+        match self.menu {
+            Menu::Models => self.choose_model(first),
+            Menu::Thinking => self.choose_thinking(first),
+            Menu::Agents => self.choose_agent(first),
+            Menu::Closed => return,
+        }
+        self.clear_menu_query(cx);
+    }
+
+    pub(super) fn choose_model(&mut self, model: String) {
+        if self.busy() {
+            return;
+        }
+        self.model = model.clone();
+        self.menu = Menu::Closed;
+        self.link.set_model(model);
+    }
+
+    pub(super) fn choose_thinking(&mut self, level: String) {
+        if self.busy() {
+            return;
+        }
+        self.menu = Menu::Closed;
+        self.link.set_thinking(level);
+    }
+
+    pub(super) fn show_service(&mut self, id: String) {
+        if self.service_id.as_deref() == Some(id.as_str()) {
+            self.service_id = None;
+            self.service_logs.clear();
+            self.trace_open = false;
+            return;
+        }
+        self.service_logs.clear();
+        self.trace_open = false;
+        self.service_id = Some(id.clone());
+        self.link.service_logs(id);
+    }
+
+    pub(super) fn stop_service(&mut self, id: String) {
+        self.link.service_stop(id);
+    }
+
+    pub(super) fn restart_service(&mut self, id: String) {
+        self.link.service_restart(id);
+    }
+
+    pub(super) fn show_review(&mut self, id: String) {
+        if self.review_id.as_deref() == Some(id.as_str()) {
+            self.review_id = None;
+            self.review_diff.clear();
+            self.review_error.clear();
+            return;
+        }
+        self.review_id = Some(id.clone());
+        self.review_diff.clear();
+        self.review_error.clear();
+        self.link.review_diff(id);
+    }
+
+    pub(super) fn accept_review(&mut self, id: String) {
+        self.link.review_accept(id);
+    }
+
+    pub(super) fn toss_review(&mut self, id: String) {
+        self.link.review_toss(id);
+    }
+
+    pub(super) fn show_jobs(&mut self, list: JobList) {
+        self.jobs = list.jobs;
+        self.runs = list.runs;
+    }
+
+    pub(super) fn open_runs(&mut self) {
+        self.job_form = None;
+        self.runs_open = true;
+    }
+
+    pub(super) fn close_runs(&mut self) {
+        self.runs_open = false;
+    }
+
+    pub(super) fn run_job(&mut self, id: String) {
+        self.link.run_job(id);
+    }
+
+    pub(super) fn pause_job(&mut self, id: String) {
+        self.link.pause_job(id);
+    }
+
+    pub(super) fn resume_job(&mut self, id: String) {
+        self.link.resume_job(id);
+    }
+
+    pub(super) fn open_job_form(
+        &mut self,
+        job: Option<&JobStatus>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.runs_open = false;
+        let previous = job.map(|job| job.id.clone()).unwrap_or_default();
+        let clock = clock_from(job.map(|job| job.when.as_str()).unwrap_or("daily 08:00"));
+        let catch_up = job
+            .map(|job| job.catch_up.clone())
+            .filter(|value| matches!(value.as_str(), "skip" | "once" | "all"))
+            .unwrap_or_else(|| "once".to_string());
+        let overlap = job
+            .map(|job| job.overlap.clone())
+            .filter(|value| matches!(value.as_str(), "skip" | "queue" | "parallel"))
+            .unwrap_or_else(|| "skip".to_string());
+        let rate = job
+            .map(|job| job.rate.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "1m".to_string());
+        fill_field(&self.job_fields.name, previous.clone(), cx);
+        fill_field(
+            &self.job_fields.project,
+            job.map(|job| job.project.clone()).unwrap_or_default(),
+            cx,
+        );
+        fill_field(
+            &self.job_fields.prompt,
+            job.map(|job| job.prompt.clone()).unwrap_or_default(),
+            cx,
+        );
+        self.job_form = Some(JobForm {
+            previous,
+            kind: clock.kind,
+            hour: clock.hour,
+            minute: clock.minute,
+            every: clock.every,
+            rate,
+            catch_up,
+            overlap,
+            menu: JobMenu::Closed,
+        });
+        self.job_fields.name.read(cx).focus(window);
+    }
+
+    pub(super) fn close_job_form(&mut self) {
+        self.job_form = None;
+    }
+
+    pub(super) fn toggle_job_menu(&mut self, menu: JobMenu) {
+        let opened = {
+            let Some(form) = self.job_form.as_mut() else {
+                return;
+            };
+            form.menu = if form.menu == menu {
+                JobMenu::Closed
+            } else {
+                menu
+            };
+            if form.menu == JobMenu::Time {
+                Some((usize::from(form.hour), usize::from(form.minute)))
+            } else {
+                None
+            }
+        };
+        if let Some((hour, minute)) = opened {
+            self.job_fields.hour_scroll.scroll_to_item(hour);
+            self.job_fields.minute_scroll.scroll_to_item(minute);
+        }
+    }
+
+    pub(super) fn pick_menu(&mut self, menu: JobMenu, value: String) {
+        let Some(form) = self.job_form.as_mut() else {
+            return;
+        };
+        match menu {
+            JobMenu::Kind => form.kind = kind_from(&value),
+            JobMenu::Every => form.every = value,
+            JobMenu::Rate => form.rate = value,
+            JobMenu::CatchUp => form.catch_up = value,
+            JobMenu::Overlap => form.overlap = value,
+            JobMenu::Closed | JobMenu::Time => {}
+        }
+        form.menu = JobMenu::Closed;
+    }
+
+    pub(super) fn set_clock(&mut self, hour: bool, value: u8) {
+        let Some(form) = self.job_form.as_mut() else {
+            return;
+        };
+        if hour {
+            form.hour = value.min(23);
+        } else {
+            form.minute = value.min(59);
+        }
+    }
+
+    pub(super) fn save_job(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.job_form.clone() else {
+            return;
+        };
+        let draft = JobSave {
+            name: self.job_fields.name.read(cx).text().trim().to_string(),
+            when: when_text(&form),
+            catch_up: form.catch_up,
+            overlap: form.overlap,
+            rate: form.rate,
+            prompt: self.job_fields.prompt.read(cx).text().trim().to_string(),
+            project: self.job_fields.project.read(cx).text().trim().to_string(),
+            previous: form.previous,
+        };
+        self.link.save_job(draft);
+    }
+
+    pub(super) fn remove_job(&mut self, id: String) {
+        self.link.remove_job(id);
+    }
+
+    pub(super) fn toggle_trace(&mut self) {
+        self.trace_open = !self.trace_open;
+    }
+}
+
+pub(super) fn saved_agent_names(roster: &[AgentConfig]) -> Vec<String> {
+    roster.iter().map(|row| row.name.clone()).collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AgentChoice {
+    Stay,
+    Retarget { retire: Option<(String, String)> },
+    Fresh,
+}
+
+pub(super) fn agent_choice(
+    agent: &str,
+    thread_id: &str,
+    has_messages: bool,
+    name: &str,
+) -> AgentChoice {
+    if has_messages {
+        return AgentChoice::Fresh;
+    }
+    if agent == name && !thread_id.is_empty() {
+        return AgentChoice::Stay;
+    }
+    let retire = if !thread_id.is_empty() && agent != name {
+        Some((agent.to_string(), thread_id.to_string()))
+    } else {
+        None
+    };
+    AgentChoice::Retarget { retire }
+}
+
+impl Desk {
+    pub(super) fn choose(&mut self, decision: Decision) {
+        let Some(request) = self.pending.clone() else {
+            return;
+        };
+        if self.deciding {
+            return;
+        }
+        self.deciding = true;
+        self.link.decide(request.id, decision);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(name: &str, state: &str) -> AgentConfig {
+        AgentConfig {
+            name: name.to_string(),
+            argv: vec![name.to_string()],
+            state: state.to_string(),
+            error: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_new_thread_lists_every_saved_agent() {
+        let names = saved_agent_names(&[row("harn", "running"), row("claude-code", "failed")]);
+        assert_eq!(names, vec!["harn".to_string(), "claude-code".to_string()]);
+    }
+
+    #[test]
+    fn a_click_on_the_open_agent_does_not_start_a_thread() {
+        let choice = agent_choice("claude-code", "c1", false, "claude-code");
+        assert_eq!(choice, AgentChoice::Stay);
+    }
+
+    #[test]
+    fn a_click_on_another_agent_keeps_the_open_chat() {
+        let choice = agent_choice("claude-code", "c1", false, "harn");
+        assert_eq!(
+            choice,
+            AgentChoice::Retarget {
+                retire: Some(("claude-code".to_string(), "c1".to_string())),
+            }
+        );
+    }
+
+    #[test]
+    fn a_click_with_no_thread_stays_on_the_open_chat() {
+        let choice = agent_choice("", "", false, "harn");
+        assert_eq!(choice, AgentChoice::Retarget { retire: None });
+    }
+
+    #[test]
+    fn a_click_during_a_conversation_starts_a_new_thread() {
+        let choice = agent_choice("harn", "h1", true, "claude-code");
+        assert_eq!(choice, AgentChoice::Fresh);
+    }
+}

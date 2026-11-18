@@ -1,7 +1,9 @@
 //! Closed daemon. The window talks to this process over the local socket.
 
+mod agents;
 mod jobs;
 mod mcp;
+mod porque;
 mod review;
 mod server;
 mod services;
@@ -21,8 +23,6 @@ use mancer_protocol::ProtocolError;
 use thiserror::Error;
 
 use server::serve;
-
-const AGENT_NAME: &str = "stub";
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -120,14 +120,4 @@ fn runtime() -> Result<tokio::runtime::Runtime, DaemonError> {
             path: PathBuf::from("tokio"),
             source,
         })
-}
-
-fn resolve_argv(cli: &[String], lua_argv: Vec<String>) -> Vec<String> {
-    if !cli.is_empty() {
-        return cli.to_vec();
-    }
-    if !lua_argv.is_empty() {
-        return lua_argv;
-    }
-    Vec::new()
 }
