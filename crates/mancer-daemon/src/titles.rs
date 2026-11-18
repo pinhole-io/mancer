@@ -42,6 +42,34 @@ impl Titles {
         }
     }
 
+    /// Titles live in `~/.mancer`, not beside the config files.
+    /// A file left in the config directory moves on the first open.
+    pub(crate) fn open_home(config_dir: Option<&Path>) -> Self {
+        Self::open_at(&home_dir(), config_dir)
+    }
+
+    fn open_at(dir: &Path, config_dir: Option<&Path>) -> Self {
+        let path = dir.join("titles.json");
+        let stored = read_titles(&path).unwrap_or_default();
+        if !stored.is_empty() {
+            return Self {
+                path: Some(path),
+                names: Mutex::new(stored),
+            };
+        }
+        let legacy = config_dir.map(|dir| dir.join("titles.json"));
+        let names = legacy.as_deref().and_then(read_titles).unwrap_or_default();
+        if !names.is_empty() && write_titles(&path, &names).is_ok() {
+            if let Some(old) = legacy {
+                let _ = fs::remove_file(old);
+            }
+        }
+        Self {
+            path: Some(path),
+            names: Mutex::new(names),
+        }
+    }
+
     pub(crate) fn get(&self, agent: &str, id: &str) -> Option<String> {
         let names = self
             .names
@@ -206,6 +234,14 @@ fn key(agent: &str, id: &str) -> String {
     format!("{agent}/{id}")
 }
 
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".mancer")
+}
+
 fn read_titles(path: &Path) -> Option<BTreeMap<String, String>> {
     let text = fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
@@ -225,8 +261,11 @@ fn read_titles(path: &Path) -> Option<BTreeMap<String, String>> {
 }
 
 fn write_titles(path: &Path, names: &BTreeMap<String, String>) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        set_private(parent)?;
     }
     let mut object = serde_json::Map::new();
     for (key, title) in names {
@@ -237,6 +276,11 @@ fn write_titles(path: &Path, names: &BTreeMap<String, String>) -> Result<(), Str
     let temp = path.with_extension("json.tmp");
     fs::write(&temp, bytes).map_err(|error| error.to_string())?;
     fs::rename(&temp, path).map_err(|error| error.to_string())
+}
+
+fn set_private(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -275,5 +319,22 @@ mod tests {
         let again = Titles::open(Some(&dir));
         assert_eq!(again.get("harn", "t1").as_deref(), Some("Nick says hello"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_config_copy_moves_into_the_state_directory() {
+        let root = std::env::temp_dir().join(format!("mancer-title-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = root.join("config");
+        let state = root.join("state");
+        std::fs::create_dir_all(&config).expect("config");
+        std::fs::write(config.join("titles.json"), r#"{"harn/t1":"Hello"}"#).expect("old");
+        let titles = Titles::open_at(&state, Some(&config));
+        assert_eq!(titles.get("harn", "t1").as_deref(), Some("Hello"));
+        assert!(state.join("titles.json").is_file());
+        assert!(!config.join("titles.json").exists());
+        let again = Titles::open_at(&state, None);
+        assert_eq!(again.get("harn", "t1").as_deref(), Some("Hello"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

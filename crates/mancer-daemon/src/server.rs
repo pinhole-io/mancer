@@ -58,7 +58,9 @@ async fn listen(
     )?);
     let (specs, from_cli) = agents::resolve_specs(&settings.agent, lua.agents()?);
     let project = settings.project.clone();
-    let titles = Arc::new(crate::titles::Titles::open(settings.config_dir.as_deref()));
+    let titles = Arc::new(crate::titles::Titles::open_home(
+        settings.config_dir.as_deref(),
+    ));
     let hub = Arc::new(Hub::new(project.clone(), titles));
     let on_permission = Arc::new({
         let lua = Arc::clone(&lua);

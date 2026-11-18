@@ -18,6 +18,7 @@ Chief-of-staff slice at `projects/mancer/`.
 
 - `mancerd` owns the Unix socket, one session, the Lua state, and one process per saved agent.
 - The socket path is `$XDG_RUNTIME_DIR/mancer/mancerd.sock`, or `~/.mancer/mancerd.sock`.
+- Thread titles are `~/.mancer/titles.json`. A copy in the config directory moves there on startup.
 - The directory mode is `0700`. There is no TCP listener.
 - An empty agent list embeds Harn. `agents.lua` is the agent list when that file exists.
 - The agent argv is a program plus arguments. The daemon does not use a shell.
