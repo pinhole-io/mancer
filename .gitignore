@@ -2,3 +2,4 @@
 .mancer/
 .harn/
 __pycache__/
+.env

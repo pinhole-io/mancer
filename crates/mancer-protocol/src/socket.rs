@@ -21,6 +21,14 @@ pub fn default_socket_path() -> PathBuf {
     default_socket_dir().join("mancerd.sock")
 }
 
+/// MCP socket beside the session socket. The same directory keeps the same owner.
+pub fn mcp_socket_path(session_socket: &Path) -> PathBuf {
+    let parent = session_socket
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty());
+    parent.unwrap_or_else(|| Path::new(".")).join("mcp.sock")
+}
+
 pub fn prepare_socket_dir(dir: &Path) -> Result<(), ProtocolError> {
     fs::create_dir_all(dir).map_err(|source| ProtocolError::Io {
         path: dir.to_path_buf(),

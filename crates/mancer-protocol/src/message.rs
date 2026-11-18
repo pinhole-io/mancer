@@ -22,6 +22,12 @@ pub const METHOD_REVIEW_LIST: &str = "review/list";
 pub const METHOD_REVIEW_DIFF: &str = "review/diff";
 pub const METHOD_REVIEW_ACCEPT: &str = "review/accept";
 pub const METHOD_REVIEW_TOSS: &str = "review/toss";
+pub const METHOD_JOB_LIST: &str = "job/list";
+pub const METHOD_JOB_RUN: &str = "job/run";
+pub const METHOD_JOB_PAUSE: &str = "job/pause";
+pub const METHOD_JOB_RESUME: &str = "job/resume";
+pub const METHOD_JOB_SAVE: &str = "job/save";
+pub const METHOD_JOB_REMOVE: &str = "job/remove";
 pub const METHOD_EVENT: &str = "session/event";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -195,6 +201,62 @@ pub struct ReviewDiff {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobStatus {
+    pub id: String,
+    pub name: String,
+    pub when: String,
+    pub next: String,
+    pub last_result: String,
+    pub paused: bool,
+    pub owner: String,
+    pub created_by: String,
+    pub session: String,
+    pub kind: String,
+    pub catch_up: String,
+    pub overlap: String,
+    pub rate: String,
+    pub prompt: String,
+    pub project: String,
+    pub managed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobSave {
+    pub name: String,
+    pub when: String,
+    pub catch_up: String,
+    pub overlap: String,
+    pub rate: String,
+    pub prompt: String,
+    pub project: String,
+    pub previous: String,
+}
+
+fn run_done() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRun {
+    pub name: String,
+    pub at: String,
+    pub message: String,
+    #[serde(default)]
+    pub response: String,
+    #[serde(default)]
+    pub thread: String,
+    #[serde(default = "run_done")]
+    pub done: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobList {
+    pub jobs: Vec<JobStatus>,
+    #[serde(default)]
+    pub runs: Vec<JobRun>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerNotice {
     Assistant {
@@ -225,5 +287,8 @@ pub enum ServerNotice {
         name: String,
         state: String,
         on_crash: String,
+    },
+    Job {
+        id: String,
     },
 }

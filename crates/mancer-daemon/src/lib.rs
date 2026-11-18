@@ -1,5 +1,7 @@
 //! Closed daemon. The window talks to this process over the local socket.
 
+mod jobs;
+mod mcp;
 mod review;
 mod server;
 mod services;

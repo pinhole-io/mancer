@@ -9,6 +9,7 @@ description = "Sandboxed Lua config, permissions, and memory middleware"
 
 [dependencies]
 mancer-protocol.workspace = true
+mancer-schedule.workspace = true
 mancer-services.workspace = true
 mlua.workspace = true
 regex.workspace = true

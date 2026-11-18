@@ -13,13 +13,14 @@ use serde_json::{Value, json};
 use crate::codec::{ServerLine, decode_server_line, encode_request, read_frame, write_frame};
 use crate::error::ProtocolError;
 use crate::message::{
-    Decision, METHOD_DECIDE, METHOD_DELETE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS,
-    METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
-    METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
-    METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
-    METHOD_THINKING, METHOD_THREADS, ModelList, OpenedThread, PathList, RequestId, ReviewDiff,
-    ReviewList, ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId,
-    ThreadList, ThreadRow,
+    Decision, JobList, JobSave, METHOD_DECIDE, METHOD_DELETE, METHOD_JOB_LIST, METHOD_JOB_PAUSE,
+    METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL,
+    METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
+    METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST,
+    METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
+    METHOD_SERVICE_STOP, METHOD_START, METHOD_THINKING, METHOD_THREADS, ModelList, OpenedThread,
+    PathList, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList, ServiceLogs,
+    ServiceStatus, SessionId, ThreadList, ThreadRow,
 };
 
 enum Pending {
@@ -276,6 +277,61 @@ impl Client {
     pub fn review_toss(&self, session: &SessionId, id: &str) -> Result<(), ProtocolError> {
         self.call(
             METHOD_REVIEW_TOSS,
+            json!({ "session_id": session.as_str(), "id": id }),
+        )?;
+        Ok(())
+    }
+
+    pub fn jobs(&self, session: &SessionId) -> Result<JobList, ProtocolError> {
+        let value = self.call(METHOD_JOB_LIST, json!({ "session_id": session.as_str() }))?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn job_run(&self, session: &SessionId, id: &str) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_JOB_RUN,
+            json!({ "session_id": session.as_str(), "id": id }),
+        )?;
+        Ok(())
+    }
+
+    pub fn job_pause(&self, session: &SessionId, id: &str) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_JOB_PAUSE,
+            json!({ "session_id": session.as_str(), "id": id }),
+        )?;
+        Ok(())
+    }
+
+    pub fn job_resume(&self, session: &SessionId, id: &str) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_JOB_RESUME,
+            json!({ "session_id": session.as_str(), "id": id }),
+        )?;
+        Ok(())
+    }
+
+    pub fn job_save(&self, session: &SessionId, draft: &JobSave) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_JOB_SAVE,
+            json!({
+                "session_id": session.as_str(),
+                "name": draft.name,
+                "when": draft.when,
+                "catch_up": draft.catch_up,
+                "overlap": draft.overlap,
+                "rate": draft.rate,
+                "prompt": draft.prompt,
+                "project": draft.project,
+                "previous": draft.previous,
+            }),
+        )?;
+        Ok(())
+    }
+
+    pub fn job_remove(&self, session: &SessionId, id: &str) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_JOB_REMOVE,
             json!({ "session_id": session.as_str(), "id": id }),
         )?;
         Ok(())
@@ -548,7 +604,13 @@ mod tests {
                 | ClientFrame::ReviewList { id, .. }
                 | ClientFrame::ReviewDiff { id, .. }
                 | ClientFrame::ReviewAccept { id, .. }
-                | ClientFrame::ReviewToss { id, .. } => {
+                | ClientFrame::ReviewToss { id, .. }
+                | ClientFrame::JobList { id, .. }
+                | ClientFrame::JobRun { id, .. }
+                | ClientFrame::JobPause { id, .. }
+                | ClientFrame::JobResume { id, .. }
+                | ClientFrame::JobSave { id, .. }
+                | ClientFrame::JobRemove { id, .. } => {
                     write_frame(
                         &mut write,
                         &encode_error(Some(id), CODE_METHOD, "unknown method")?,

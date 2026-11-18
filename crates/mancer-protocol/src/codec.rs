@@ -5,11 +5,13 @@ use serde_json::{Value, json};
 
 use crate::error::{CODE_INVALID, CODE_METHOD, CODE_PARAMS, CODE_PARSE, ProtocolError};
 use crate::message::{
-    Decision, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
-    METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
-    METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
-    METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
-    METHOD_THINKING, METHOD_THREADS, RequestId, ServerNotice, SessionId,
+    Decision, JobSave, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_JOB_LIST,
+    METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE,
+    METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
+    METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST,
+    METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
+    METHOD_SERVICE_STOP, METHOD_START, METHOD_THINKING, METHOD_THREADS, RequestId, ServerNotice,
+    SessionId,
 };
 use crate::socket::{MAX_FRAME_BYTES, set_mode};
 
@@ -111,6 +113,35 @@ pub enum ClientFrame {
         id: u64,
         session_id: SessionId,
         review_id: String,
+    },
+    JobList {
+        id: u64,
+        session_id: SessionId,
+    },
+    JobRun {
+        id: u64,
+        session_id: SessionId,
+        job_id: String,
+    },
+    JobPause {
+        id: u64,
+        session_id: SessionId,
+        job_id: String,
+    },
+    JobResume {
+        id: u64,
+        session_id: SessionId,
+        job_id: String,
+    },
+    JobSave {
+        id: u64,
+        session_id: SessionId,
+        draft: JobSave,
+    },
+    JobRemove {
+        id: u64,
+        session_id: SessionId,
+        job_id: String,
     },
     Reject {
         id: Option<u64>,
@@ -456,6 +487,74 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 message,
             },
         },
+        METHOD_JOB_LIST => match session_params(&params) {
+            Ok(session_id) => ClientFrame::JobList { id, session_id },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_JOB_RUN => match job_id_params(&params) {
+            Ok((session_id, job_id)) => ClientFrame::JobRun {
+                id,
+                session_id,
+                job_id,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_JOB_PAUSE => match job_id_params(&params) {
+            Ok((session_id, job_id)) => ClientFrame::JobPause {
+                id,
+                session_id,
+                job_id,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_JOB_RESUME => match job_id_params(&params) {
+            Ok((session_id, job_id)) => ClientFrame::JobResume {
+                id,
+                session_id,
+                job_id,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_JOB_SAVE => match job_save_params(&params) {
+            Ok((session_id, draft)) => ClientFrame::JobSave {
+                id,
+                session_id,
+                draft,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
+        METHOD_JOB_REMOVE => match job_id_params(&params) {
+            Ok((session_id, job_id)) => ClientFrame::JobRemove {
+                id,
+                session_id,
+                job_id,
+            },
+            Err(message) => ClientFrame::Reject {
+                id: Some(id),
+                code: CODE_PARAMS,
+                message,
+            },
+        },
         METHOD_REVIEW_TOSS => match review_id_params(&params) {
             Ok((session_id, review_id)) => ClientFrame::ReviewToss {
                 id,
@@ -572,6 +671,56 @@ fn valid_review_id(id: &str) -> bool {
         && id
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn job_save_params(params: &Value) -> Result<(SessionId, JobSave), String> {
+    let session_id = session_params(params)?;
+    let name = required_str(params, "name")?;
+    let when = required_str(params, "when")?;
+    let catch_up = required_str(params, "catch_up")?;
+    let overlap = required_str(params, "overlap")?;
+    let rate = required_str(params, "rate")?;
+    let prompt = required_str(params, "prompt")?;
+    let project = required_str(params, "project")?;
+    let previous = params
+        .get("previous")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !valid_review_id(&name) || (!previous.is_empty() && !valid_review_id(&previous)) {
+        return Err("invalid job id".to_string());
+    }
+    if when.len() > 64 || rate.len() > 16 || prompt.len() > 4_096 || project.len() > 256 {
+        return Err("a job field is too long".to_string());
+    }
+    if !matches!(catch_up.as_str(), "skip" | "once" | "all") {
+        return Err("catch_up is skip, once, or all".to_string());
+    }
+    if !matches!(overlap.as_str(), "skip" | "queue" | "parallel") {
+        return Err("overlap is skip, queue, or parallel".to_string());
+    }
+    Ok((
+        session_id,
+        JobSave {
+            name,
+            when,
+            catch_up,
+            overlap,
+            rate,
+            prompt,
+            project,
+            previous,
+        },
+    ))
+}
+
+fn job_id_params(params: &Value) -> Result<(SessionId, String), String> {
+    let session_id = session_params(params)?;
+    let job_id = required_str(params, "id")?;
+    if !valid_review_id(&job_id) {
+        return Err("invalid job id".to_string());
+    }
+    Ok((session_id, job_id))
 }
 
 fn service_id_params(params: &Value) -> Result<(SessionId, String), String> {

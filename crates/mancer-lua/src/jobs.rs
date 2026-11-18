@@ -1,0 +1,416 @@
+//! `mancer.every` and `mancer.on` record a job. Rust decides when it runs.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use mlua::{Function, Lua, Table, UserData, UserDataMethods, Value};
+
+use mancer_schedule::{
+    CatchUp, Origin, Overlap, Owner, Policy, Spec, event_spec, parse_catch_up, parse_overlap,
+    parse_rate, parse_when, read_header, schedule_spec,
+};
+
+pub struct FireReport {
+    pub result: String,
+    pub message: String,
+    pub prompt: String,
+    pub emits: Vec<String>,
+}
+
+struct FireState {
+    session: Mutex<Option<SessionAsk>>,
+    emits: Mutex<Vec<String>>,
+    notes: Mutex<Vec<String>>,
+}
+
+struct SessionAsk {
+    agent: String,
+    project: String,
+    prompt: String,
+    worktree: bool,
+}
+
+impl UserData for FireState {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("session", |_lua, this, spec: Table| {
+            if this
+                .session
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_some()
+            {
+                return Err(mlua::Error::external("a job records one session"));
+            }
+            let agent = bounded(
+                spec.get::<Option<String>>("agent")?.unwrap_or_default(),
+                128,
+            )?;
+            let project = bounded(
+                spec.get::<Option<String>>("project")?.unwrap_or_default(),
+                256,
+            )?;
+            let prompt = bounded(
+                spec.get::<Option<String>>("prompt")?.unwrap_or_default(),
+                4_096,
+            )?;
+            let worktree = spec.get::<Option<bool>>("worktree")?.unwrap_or(false);
+            if agent.contains(['\n', '\r']) || project.contains(['\n', '\r']) {
+                return Err(mlua::Error::external("invalid session field"));
+            }
+            *this
+                .session
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(SessionAsk {
+                agent,
+                project,
+                prompt,
+                worktree,
+            });
+            Ok(())
+        });
+    }
+}
+
+pub fn store_every(
+    lua: &Lua,
+    expr: &str,
+    opts: &Table,
+    func: Function,
+    slot: &Mutex<Vec<Spec>>,
+) -> mlua::Result<()> {
+    let schedule = parse_when(expr).map_err(external)?;
+    let Opts {
+        name,
+        catch_up,
+        overlap,
+        rate,
+        owner,
+        created_by,
+        session,
+        reason,
+    } = read_opts(lua, opts)?;
+    let spec = schedule_spec(
+        name.clone(),
+        schedule,
+        Policy {
+            catch_up,
+            overlap,
+            rate_secs: rate,
+        },
+        Origin {
+            owner,
+            created_by,
+            session,
+            reason,
+        },
+    )
+    .map_err(external)?;
+    push(lua, slot, spec, func)
+}
+
+pub fn store_on(
+    lua: &Lua,
+    event: &str,
+    second: Value,
+    third: Option<Function>,
+    slot: &Mutex<Vec<Spec>>,
+) -> mlua::Result<()> {
+    let (opts, func) = match (second, third) {
+        (Value::Function(func), None) => (None, func),
+        (Value::Table(opts), Some(func)) => (Some(opts), func),
+        _ => return Err(mlua::Error::external("on takes an event and a function")),
+    };
+    let mut opts = match &opts {
+        Some(opts) => read_opts(lua, opts)?,
+        None => Opts {
+            name: String::new(),
+            catch_up: CatchUp::Skip,
+            overlap: Overlap::Skip,
+            rate: 60,
+            owner: owner_of(lua)?,
+            created_by: created_by_of(lua)?,
+            session: text_of(lua, "mancer_job_session")?,
+            reason: text_of(lua, "mancer_job_reason")?,
+        },
+    };
+    let Opts {
+        name,
+        overlap,
+        rate,
+        owner,
+        created_by,
+        session,
+        reason,
+        ..
+    } = &mut opts;
+    if name.is_empty() {
+        *name = event.replace('.', "-");
+    }
+    let spec = event_spec(
+        name.clone(),
+        event.to_string(),
+        Policy {
+            catch_up: CatchUp::Skip,
+            overlap: *overlap,
+            rate_secs: *rate,
+        },
+        Origin {
+            owner: *owner,
+            created_by: created_by.clone(),
+            session: session.clone(),
+            reason: reason.clone(),
+        },
+    )
+    .map_err(external)?;
+    push(lua, slot, spec, func)
+}
+
+pub fn finish(slot: &Mutex<Vec<Spec>>) -> mlua::Result<Vec<Spec>> {
+    let specs = slot
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    Ok(specs)
+}
+
+pub fn fire(lua: &Lua, name: &str, event: &str, service: &str) -> mlua::Result<FireReport> {
+    let funcs: Table = lua.named_registry_value("mancer_job_fns")?;
+    let func: Function = funcs
+        .get(name)
+        .map_err(|_| mlua::Error::external("job function is missing"))?;
+    let state = lua.create_userdata(FireState {
+        session: Mutex::new(None),
+        emits: Mutex::new(Vec::new()),
+        notes: Mutex::new(Vec::new()),
+    })?;
+    lua.set_named_registry_value("mancer_fire", state.clone())?;
+    let payload = lua.create_table()?;
+    if !service.is_empty() {
+        let service_table = lua.create_table()?;
+        service_table.set("name", service)?;
+        payload.set("service", service_table)?;
+    }
+    if !event.is_empty() {
+        payload.set("name", event)?;
+    }
+    let called = func.call::<()>((state.clone(), payload));
+    lua.set_named_registry_value("mancer_fire", Value::Nil)?;
+    called?;
+    let state = state.borrow::<FireState>()?;
+    let session = state
+        .session
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take();
+    let notes = state
+        .notes
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    let emits = state
+        .emits
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    let prompt = session
+        .as_ref()
+        .map(|session| session.prompt.clone())
+        .unwrap_or_default();
+    Ok(FireReport {
+        result: result_text(session.as_ref(), &notes),
+        message: message_text(session.as_ref(), &notes),
+        prompt,
+        emits,
+    })
+}
+
+pub fn note_whatsapp(lua: &Lua, text: &str) -> mlua::Result<()> {
+    let state: mlua::AnyUserData = lua
+        .named_registry_value("mancer_fire")
+        .map_err(|_| mlua::Error::external("notify is only valid inside a job"))?;
+    let state = state.borrow::<FireState>()?;
+    let mut notes = state
+        .notes
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if notes.len() >= 4 {
+        return Err(mlua::Error::external("too many notices"));
+    }
+    notes.push(bounded(text.to_string(), 180)?);
+    Ok(())
+}
+
+pub fn note_emit(lua: &Lua, event: &str) -> mlua::Result<()> {
+    if !mancer_schedule::valid_event_name(event) {
+        return Err(mlua::Error::external("invalid event name"));
+    }
+    let state: mlua::AnyUserData = lua
+        .named_registry_value("mancer_fire")
+        .map_err(|_| mlua::Error::external("emit is only valid inside a job"))?;
+    let state = state.borrow::<FireState>()?;
+    let mut emits = state
+        .emits
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if emits.len() >= 8 {
+        return Err(mlua::Error::external("too many events"));
+    }
+    emits.push(event.to_string());
+    Ok(())
+}
+
+pub fn is_user_automation(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "lua")
+        && path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .is_some_and(|name| name == "automations")
+}
+
+pub fn is_agent_automation(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    parent.file_name().is_some_and(|name| name == "agent")
+        && parent
+            .parent()
+            .and_then(|path| path.file_name())
+            .is_some_and(|name| name == "automations")
+}
+
+pub fn apply_origin(lua: &Lua, path: &Path, text: &str) -> mlua::Result<()> {
+    let header = read_header(text);
+    let owner = if is_agent_automation(path) {
+        "agent"
+    } else {
+        "user"
+    };
+    let created_by = if header.created_by.is_empty() && owner == "agent" {
+        "agent".to_string()
+    } else {
+        header.created_by
+    };
+    lua.set_named_registry_value("mancer_job_owner", owner)?;
+    lua.set_named_registry_value("mancer_job_by", created_by)?;
+    lua.set_named_registry_value("mancer_job_session", header.session)?;
+    lua.set_named_registry_value("mancer_job_reason", header.reason)?;
+    Ok(())
+}
+
+fn push(lua: &Lua, slot: &Mutex<Vec<Spec>>, spec: Spec, func: Function) -> mlua::Result<()> {
+    let mut slot = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+    if slot.len() >= 64 {
+        return Err(mlua::Error::external("too many jobs"));
+    }
+    if slot.iter().any(|current| current.name == spec.name) {
+        return Err(mlua::Error::external(format!(
+            "duplicate job {}",
+            spec.name
+        )));
+    }
+    let funcs: Table = lua.named_registry_value("mancer_job_fns")?;
+    funcs.set(spec.name.clone(), func)?;
+    slot.push(spec);
+    Ok(())
+}
+
+struct Opts {
+    name: String,
+    catch_up: CatchUp,
+    overlap: Overlap,
+    rate: u64,
+    owner: Owner,
+    created_by: String,
+    session: String,
+    reason: String,
+}
+
+fn read_opts(lua: &Lua, opts: &Table) -> mlua::Result<Opts> {
+    let name = opts.get::<Option<String>>("name")?.unwrap_or_default();
+    let catch_up = parse_catch_up(&opts.get::<Option<String>>("catch_up")?.unwrap_or_default())
+        .map_err(external)?;
+    let overlap = parse_overlap(&opts.get::<Option<String>>("overlap")?.unwrap_or_default())
+        .map_err(external)?;
+    let rate = match opts.get::<Value>("rate")? {
+        Value::Nil => 60,
+        Value::Integer(value) => {
+            let value = u64::try_from(value).map_err(|_| mlua::Error::external("invalid rate"))?;
+            parse_rate(&value.to_string()).map_err(external)?
+        }
+        Value::String(text) => parse_rate(&text.to_str()?).map_err(external)?,
+        _ => return Err(mlua::Error::external("invalid rate")),
+    };
+    Ok(Opts {
+        name,
+        catch_up,
+        overlap,
+        rate,
+        owner: owner_of(lua)?,
+        created_by: created_by_of(lua)?,
+        session: text_of(lua, "mancer_job_session")?,
+        reason: text_of(lua, "mancer_job_reason")?,
+    })
+}
+
+fn owner_of(lua: &Lua) -> mlua::Result<Owner> {
+    let text = text_of(lua, "mancer_job_owner")?;
+    match text.as_str() {
+        "agent" => Ok(Owner::Agent),
+        _ => Ok(Owner::User),
+    }
+}
+
+fn created_by_of(lua: &Lua) -> mlua::Result<String> {
+    text_of(lua, "mancer_job_by")
+}
+
+fn text_of(lua: &Lua, key: &str) -> mlua::Result<String> {
+    let value: Option<String> = lua.named_registry_value(key)?;
+    Ok(value.unwrap_or_default())
+}
+
+fn message_text(session: Option<&SessionAsk>, notes: &[String]) -> String {
+    let mut lines = Vec::new();
+    if let Some(session) = session
+        && !session.prompt.is_empty()
+    {
+        lines.push(session.prompt.chars().take(500).collect::<String>());
+    }
+    for note in notes {
+        lines.push(note.chars().take(180).collect());
+    }
+    if lines.is_empty() {
+        "ok".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn result_text(session: Option<&SessionAsk>, notes: &[String]) -> String {
+    let mut text = match session {
+        Some(session) => format!(
+            "session agent={} project={} worktree={} prompt={}",
+            session.agent,
+            session.project,
+            session.worktree,
+            session.prompt.chars().take(80).collect::<String>()
+        ),
+        None => "ok".to_string(),
+    };
+    for note in notes {
+        text.push_str(" notify=");
+        text.push_str(note);
+    }
+    text.chars().take(180).collect()
+}
+
+fn bounded(text: String, max: usize) -> mlua::Result<String> {
+    if text.chars().count() > max {
+        return Err(mlua::Error::external("job field is too long"));
+    }
+    Ok(text)
+}
+
+fn external(error: impl ToString) -> mlua::Error {
+    mlua::Error::external(error.to_string())
+}

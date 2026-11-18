@@ -11,9 +11,11 @@ use mlua::{
 };
 
 use mancer_protocol::{Decision, ToolKind};
+use mancer_schedule::Spec as JobSpec;
 use mancer_services::Spec;
 
 use crate::error::LuaError;
+use crate::jobs::{self, FireReport, is_user_automation};
 use crate::memory::MemoryStore;
 use crate::permissions::{self, Outcome, Permissions, Query, RawRule};
 use crate::services::{self, is_service_source};
@@ -24,6 +26,14 @@ pub enum Reload {
     Same,
     Applied,
     Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobFire {
+    pub result: String,
+    pub message: String,
+    pub prompt: String,
+    pub emits: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +93,29 @@ impl Runtime {
     pub fn services(&self) -> Result<Vec<Spec>, LuaError> {
         match self.call(JobKind::Services)? {
             JobReply::Services(specs) => Ok(specs),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub fn jobs(&self) -> Result<Vec<JobSpec>, LuaError> {
+        match self.call(JobKind::Jobs)? {
+            JobReply::Jobs(specs) => Ok(specs),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub fn fire_job(&self, name: &str, event: &str, service: &str) -> Result<JobFire, LuaError> {
+        match self.call(JobKind::Fire {
+            name: name.to_string(),
+            event: event.to_string(),
+            service: service.to_string(),
+        })? {
+            JobReply::Fire(report) => Ok(JobFire {
+                result: report.result,
+                message: report.message,
+                prompt: report.prompt,
+                emits: report.emits,
+            }),
             _ => Err(LuaError::Message("unexpected lua reply".to_string())),
         }
     }
@@ -236,6 +269,12 @@ enum JobKind {
         project: PathBuf,
     },
     Wait,
+    Jobs,
+    Fire {
+        name: String,
+        event: String,
+        service: String,
+    },
 }
 
 enum JobReply {
@@ -250,6 +289,8 @@ enum JobReply {
         timeout: Duration,
         unanswered: Decision,
     },
+    Jobs(Vec<JobSpec>),
+    Fire(FireReport),
 }
 
 struct Job {
@@ -270,6 +311,7 @@ struct Loaded {
     permissions: Permissions,
     argv: Vec<String>,
     services: Vec<Spec>,
+    jobs: Vec<JobSpec>,
     files: Vec<(PathBuf, String)>,
 }
 
@@ -300,6 +342,17 @@ impl Engine {
             JobKind::Ping => Ok(JobReply::Pong),
             JobKind::Reload => Ok(JobReply::Reload(self.reload())),
             JobKind::Services => Ok(JobReply::Services(self.loaded.services.clone())),
+            JobKind::Jobs => Ok(JobReply::Jobs(self.loaded.jobs.clone())),
+            JobKind::Fire {
+                name,
+                event,
+                service,
+            } => {
+                let report = with_budget(&self.loaded.budget, crate::TURN_BUDGET, || {
+                    jobs::fire(&self.loaded.lua, &name, &event, &service).map_err(lua_message)
+                })?;
+                Ok(JobReply::Fire(report))
+            }
             JobKind::Argv => Ok(JobReply::Argv(self.loaded.argv.clone())),
             JobKind::Prompt {
                 session,
@@ -375,13 +428,17 @@ impl Loaded {
         let permissions_slot: Arc<Mutex<Option<Permissions>>> = Arc::new(Mutex::new(None));
         let argv_slot: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let services_slot: Arc<Mutex<Vec<Spec>>> = Arc::new(Mutex::new(Vec::new()));
+        let jobs_slot: Arc<Mutex<Vec<JobSpec>>> = Arc::new(Mutex::new(Vec::new()));
         install_host(
             &lua,
             Arc::clone(&memory),
             Arc::clone(&active_session),
-            Arc::clone(&permissions_slot),
-            Arc::clone(&argv_slot),
-            Arc::clone(&services_slot),
+            HostSlots {
+                permissions: Arc::clone(&permissions_slot),
+                argv: Arc::clone(&argv_slot),
+                services: Arc::clone(&services_slot),
+                jobs: Arc::clone(&jobs_slot),
+            },
             Arc::clone(&budget),
         )?;
         let config = files.iter().find(|(path, _)| path.ends_with("config.lua"));
@@ -391,18 +448,24 @@ impl Loaded {
                 .exec()
                 .map_err(lua_message)?;
         }
-        for (path, text) in files.iter().filter(|(path, _)| is_service_source(path)) {
+        for (path, text) in files
+            .iter()
+            .filter(|(path, _)| is_service_source(path) || is_user_automation(path))
+        {
+            jobs::apply_origin(&lua, path, text).map_err(lua_message)?;
             lua.load(text)
                 .set_name(path.display().to_string())
                 .exec()
                 .map_err(lua_message)?;
         }
         let service_specs = services::finish(&services_slot).map_err(lua_message)?;
+        let job_specs = jobs::finish(&jobs_slot).map_err(lua_message)?;
         let list = lua.create_table().map_err(lua_message)?;
         for (path, text) in files.iter().filter(|(path, _)| {
             path.extension().is_some_and(|ext| ext == "lua")
                 && !path.ends_with("config.lua")
                 && !is_service_source(path)
+                && !is_user_automation(path)
         }) {
             let table: Table = lua
                 .load(text)
@@ -434,6 +497,7 @@ impl Loaded {
             permissions,
             argv,
             services: service_specs,
+            jobs: job_specs,
             files,
         })
     }
@@ -589,15 +653,26 @@ fn with_budget<T>(
     result
 }
 
+struct HostSlots {
+    permissions: Arc<Mutex<Option<Permissions>>>,
+    argv: Arc<Mutex<Vec<String>>>,
+    services: Arc<Mutex<Vec<Spec>>>,
+    jobs: Arc<Mutex<Vec<JobSpec>>>,
+}
+
 fn install_host(
     lua: &Lua,
     memory: Arc<dyn MemoryStore>,
     active_session: Arc<Mutex<String>>,
-    permissions_slot: Arc<Mutex<Option<Permissions>>>,
-    argv_slot: Arc<Mutex<Vec<String>>>,
-    services_slot: Arc<Mutex<Vec<Spec>>>,
+    slots: HostSlots,
     budget: Arc<Mutex<Option<Instant>>>,
 ) -> Result<(), LuaError> {
+    let HostSlots {
+        permissions: permissions_slot,
+        argv: argv_slot,
+        services: services_slot,
+        jobs: jobs_slot,
+    } = slots;
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(1_000),
         move |_lua, _debug| {
@@ -612,6 +687,9 @@ fn install_host(
     );
     let kv = lua.create_table().map_err(lua_message)?;
     lua.set_named_registry_value("mancer_kv", kv)
+        .map_err(lua_message)?;
+    let job_fns = lua.create_table().map_err(lua_message)?;
+    lua.set_named_registry_value("mancer_job_fns", job_fns)
         .map_err(lua_message)?;
     let mancer = lua.create_table().map_err(lua_message)?;
 
@@ -645,6 +723,38 @@ fn install_host(
         .create_function(move |_lua, spec: Table| services::store_service(&spec, &services_slot))
         .map_err(lua_message)?;
     mancer.set("service", service_fn).map_err(lua_message)?;
+    let every_slot = Arc::clone(&jobs_slot);
+    let every_fn = lua
+        .create_function(move |lua, (expr, opts, func): (String, Table, Function)| {
+            jobs::store_every(lua, &expr, &opts, func, &every_slot)
+        })
+        .map_err(lua_message)?;
+    mancer.set("every", every_fn).map_err(lua_message)?;
+    let on_slot = Arc::clone(&jobs_slot);
+    let on_fn = lua
+        .create_function(
+            move |lua, (event, second, third): (String, Value, Option<Function>)| {
+                jobs::store_on(lua, &event, second, third, &on_slot)
+            },
+        )
+        .map_err(lua_message)?;
+    mancer.set("on", on_fn).map_err(lua_message)?;
+    let notify = lua.create_table().map_err(lua_message)?;
+    notify
+        .set(
+            "whatsapp",
+            lua.create_function(|lua, text: String| jobs::note_whatsapp(lua, &text))
+                .map_err(lua_message)?,
+        )
+        .map_err(lua_message)?;
+    mancer.set("notify", notify).map_err(lua_message)?;
+    mancer
+        .set(
+            "emit",
+            lua.create_function(|lua, event: String| jobs::note_emit(lua, &event))
+                .map_err(lua_message)?,
+        )
+        .map_err(lua_message)?;
     let middleware_fn = lua
         .create_function(|_, spec: Table| Ok(spec))
         .map_err(lua_message)?;
@@ -898,6 +1008,27 @@ fn read_files(config_dir: Option<&Path>) -> Result<Vec<(PathBuf, String)>, LuaEr
             files.push(read_source(&path)?);
         }
     }
+    let automations = dir.join("automations");
+    if automations.is_dir() {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(&automations).map_err(|source| LuaError::Io {
+            path: automations.clone(),
+            source,
+        })? {
+            let entry = entry.map_err(|source| LuaError::Io {
+                path: automations.clone(),
+                source,
+            })?;
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "lua") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        for path in paths {
+            files.push(read_source(&path)?);
+        }
+    }
     for relative in ["services", "automations/agent"] {
         let dir = dir.join(relative);
         if !dir.is_dir() {
@@ -1100,6 +1231,51 @@ return mancer.middleware({
             return Err(LuaError::Message(
                 "the broken file replaced the service".to_string(),
             ));
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_user_schedule_and_an_agent_trigger_load() -> Result<(), LuaError> {
+        let dir = std::env::temp_dir().join(format!("mancer-lua-job-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let automations = dir.join("automations");
+        let agent = automations.join("agent");
+        fs::create_dir_all(&agent).map_err(|source| LuaError::Io {
+            path: agent.clone(),
+            source,
+        })?;
+        let user = automations.join("triage.lua");
+        fs::write(
+            &user,
+            "mancer.every(\"daily 08:00\", { name = \"triage\", catch_up = \"once\" }, function(ctx)\n  ctx:session({ agent = \"mine\", project = \"acme\", prompt = \"Triage\" })\nend)\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: user,
+            source,
+        })?;
+        let owned = agent.join("crash.lua");
+        fs::write(
+            &owned,
+            "-- @mancer created_by harn\n-- @mancer session thread-1\n-- @mancer reason watch crashes\nmancer.on(\"service.crashed\", { name = \"on-crash\" }, function(ctx, ev)\n  ctx:session({ agent = \"claude-code\", project = ev.service.name, prompt = \"Read the logs\" })\nend)\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: owned,
+            source,
+        })?;
+        let runtime = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        let jobs = runtime.jobs()?;
+        if jobs.len() != 2 {
+            return Err(LuaError::Message(format!("loaded {} jobs", jobs.len())));
+        }
+        let fired = runtime.fire_job("triage", "", "")?;
+        if !fired.result.contains("agent=mine") || !fired.emits.is_empty() {
+            return Err(LuaError::Message(fired.result));
+        }
+        let crashed = runtime.fire_job("on-crash", "service.crashed", "api")?;
+        if !crashed.result.contains("project=api") {
+            return Err(LuaError::Message(crashed.result));
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())

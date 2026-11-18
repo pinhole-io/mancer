@@ -264,6 +264,27 @@ pub fn menu_row(
     )
 }
 
+/// One label in a sidebar list. It stays plain text until the pointer is over it.
+pub fn text_line(
+    id: SharedString,
+    label: SharedString,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(2.))
+        .py(px(1.))
+        .rounded_md()
+        .text_xs()
+        .text_color(text())
+        .cursor_pointer()
+        .hover(|style| style.bg(row_hover()))
+        .active(|style| style.bg(row_pressed()))
+        .child(label)
+        .on_mouse_down(MouseButton::Left, on_click)
+}
+
 pub fn decision_button(
     id: &'static str,
     label: &'static str,

@@ -5,6 +5,7 @@ members = [
     "crates/mancer-stub-agent",
     "crates/mancer-lua",
     "crates/mancer-services",
+    "crates/mancer-schedule",
     "crates/mancer-daemon",
     "crates/mancer-ui",
 ]
@@ -25,6 +26,7 @@ mancer-daemon = { path = "crates/mancer-daemon" }
 mancer-lua = { path = "crates/mancer-lua" }
 mancer-protocol = { path = "crates/mancer-protocol" }
 mancer-services = { path = "crates/mancer-services" }
+mancer-schedule = { path = "crates/mancer-schedule" }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

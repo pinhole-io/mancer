@@ -13,14 +13,20 @@ harn = { path = "../../../harn/crates/harn", features = ["porque"] }
 mancer-acp.workspace = true
 mancer-lua.workspace = true
 mancer-protocol.workspace = true
+mancer-schedule.workspace = true
 mancer-services.workspace = true
 serde_json.workspace = true
+superglue = { path = "../../../superglue", default-features = false, features = ["mcp"] }
 thiserror.workspace = true
 tokio.workspace = true
 
 [[bin]]
 name = "mancerd"
 path = "src/main.rs"
+
+[[bin]]
+name = "mancer-mcp"
+path = "src/bin/mancer-mcp.rs"
 
 [lints]
 workspace = true

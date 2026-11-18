@@ -53,6 +53,10 @@ impl Composer {
         Self::field("Search threads...", true, cx)
     }
 
+    pub fn line(placeholder: &str, cx: &mut Context<Self>) -> Self {
+        Self::field(placeholder, true, cx)
+    }
+
     fn field(placeholder: &str, compact: bool, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),

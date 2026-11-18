@@ -4256,8 +4256,10 @@ dependencies = [
  "mancer-acp",
  "mancer-lua",
  "mancer-protocol",
+ "mancer-schedule",
  "mancer-services",
  "serde_json",
+ "superglue",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -4267,6 +4269,7 @@ name = "mancer-lua"
 version = "0.1.0"
 dependencies = [
  "mancer-protocol",
+ "mancer-schedule",
  "mancer-services",
  "mlua",
  "regex",
@@ -4280,6 +4283,14 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mancer-schedule"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "thiserror 2.0.21",
 ]
 
