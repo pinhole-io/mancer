@@ -172,13 +172,22 @@ pub fn thread_row(
     };
     let open_id: SharedString = format!("open-{id}").into();
     let delete_id: SharedString = format!("delete-{id}").into();
+    let edge = if is_selected {
+        focus_border()
+    } else {
+        rail()
+    };
     div()
         .id(SharedString::from(format!("row-{id}")))
-        .mx(px(6.))
-        .my(px(1.))
-        .rounded(control_radius())
+        .w_full()
+        .h(bar())
         .flex()
         .items_center()
+        .gap_2()
+        .pl_3()
+        .pr_2()
+        .border_l(px(2.))
+        .border_color(edge)
         .bg(rest)
         .hover(move |row| row.bg(hover))
         .active(move |row| row.bg(pressed))
@@ -187,20 +196,21 @@ pub fn thread_row(
                 .id(open_id)
                 .flex_1()
                 .min_w(px(0.))
-                .px_2()
-                .py(px(6.))
+                .h_full()
                 .flex()
-                .flex_col()
+                .items_center()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, on_open)
-                .child(div().text_sm().truncate().child(title))
-                .child(div().text_xs().text_color(muted()).child(age)),
+                .child(div().text_sm().truncate().child(title)),
         )
         .child(
             div()
-                .pr(px(4.))
-                .child(mark_button(delete_id, "×", true, on_delete)),
+                .flex_none()
+                .text_xs()
+                .text_color(muted())
+                .child(age),
         )
+        .child(quiet_delete(delete_id, on_delete))
 }
 
 /// One menu line.
@@ -375,6 +385,28 @@ fn tone_colors(tone: Tone) -> (Rgba, Rgba, Rgba, Rgba) {
         Tone::Allow => (allow(), allow_hover(), allow_pressed(), on_accent()),
         Tone::Deny => (deny(), deny_hover(), deny_pressed(), on_accent()),
     }
+}
+
+fn quiet_delete(
+    id: SharedString,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_none()
+        .w(px(22.))
+        .h(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(control_radius())
+        .text_xs()
+        .text_color(muted())
+        .cursor_pointer()
+        .hover(|mark| mark.bg(danger_hover()).text_color(danger()))
+        .active(|mark| mark.bg(danger_pressed()).text_color(danger()))
+        .child("×")
+        .on_mouse_down(MouseButton::Left, on_click)
 }
 
 fn clickable(
