@@ -155,6 +155,8 @@ pub struct ThreadRow {
     pub updated_at: String,
     #[serde(default)]
     pub agent: String,
+    #[serde(default)]
+    pub folder: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +193,8 @@ pub struct OpenedThread {
     pub lines: Vec<TranscriptLine>,
     #[serde(default)]
     pub agent: String,
+    #[serde(default)]
+    pub folder: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

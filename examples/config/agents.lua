@@ -6,3 +6,7 @@ mancer.agent({
   name = "claude-code",
   argv = { "claude-agent-acp" },
 })
+mancer.agent({
+  name = "cursor",
+  argv = { "agent", "acp" },
+})

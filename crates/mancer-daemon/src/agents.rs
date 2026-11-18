@@ -755,6 +755,7 @@ mod tests {
             Some("@agentclientprotocol/codex-acp")
         );
         assert_eq!(adapter_package("harn"), None);
+        assert_eq!(adapter_package("agent"), None);
         assert_eq!(adapter_package("npm install evil"), None);
     }
 

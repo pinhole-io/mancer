@@ -1,4 +1,5 @@
 use std::io::{BufRead, Write};
+use std::path::Path;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -41,6 +42,7 @@ pub enum ClientFrame {
         session_id: SessionId,
         agent: Option<String>,
         thread_id: Option<String>,
+        folder: Option<String>,
     },
     Models {
         id: u64,
@@ -344,11 +346,12 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
             },
         },
         METHOD_OPEN => match open_params(&params) {
-            Ok((session_id, agent, thread_id)) => ClientFrame::Open {
+            Ok((session_id, agent, thread_id, folder)) => ClientFrame::Open {
                 id,
                 session_id,
                 agent,
                 thread_id,
+                folder,
             },
             Err(message) => ClientFrame::Reject {
                 id: Some(id),
@@ -642,7 +645,9 @@ fn session_params(params: &Value) -> Result<SessionId, String> {
     SessionId::new(required_str(params, "session_id")?).map_err(|error| error.to_string())
 }
 
-fn open_params(params: &Value) -> Result<(SessionId, Option<String>, Option<String>), String> {
+fn open_params(
+    params: &Value,
+) -> Result<(SessionId, Option<String>, Option<String>, Option<String>), String> {
     let session_id = session_params(params)?;
     let agent = optional_agent(params)?;
     let thread_id = params
@@ -655,7 +660,25 @@ fn open_params(params: &Value) -> Result<(SessionId, Option<String>, Option<Stri
     {
         return Err("invalid thread id".to_string());
     }
-    Ok((session_id, agent, thread_id))
+    let folder = optional_folder(params)?;
+    Ok((session_id, agent, thread_id, folder))
+}
+
+fn optional_folder(params: &Value) -> Result<Option<String>, String> {
+    let Some(folder) = params.get("folder").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let folder = folder.trim();
+    if folder.is_empty() {
+        return Ok(None);
+    }
+    if folder.len() > 4096
+        || folder.contains(['\0', '\n', '\r'])
+        || !Path::new(folder).is_absolute()
+    {
+        return Err("invalid folder".to_string());
+    }
+    Ok(Some(folder.to_string()))
 }
 
 fn model_params(params: &Value) -> Result<(SessionId, String), String> {
@@ -1008,6 +1031,33 @@ mod tests {
             } => Ok(()),
             _ => Err(ProtocolError::Message(
                 "open did not create a thread".to_string(),
+            )),
+        }
+    }
+
+    #[test]
+    fn an_open_keeps_an_absolute_folder() -> Result<(), ProtocolError> {
+        let frame = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":9,"method":"session/open","params":{"session_id":"s1","folder":"/tmp/proj"}}"#,
+        );
+        match frame {
+            ClientFrame::Open {
+                folder: Some(folder),
+                ..
+            } if folder == "/tmp/proj" => {}
+            _ => {
+                return Err(ProtocolError::Message(
+                    "open dropped the folder".to_string(),
+                ));
+            }
+        }
+        let frame = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":10,"method":"session/open","params":{"session_id":"s1","folder":"proj"}}"#,
+        );
+        match frame {
+            ClientFrame::Reject { .. } => Ok(()),
+            _ => Err(ProtocolError::Message(
+                "a relative folder was accepted".to_string(),
             )),
         }
     }

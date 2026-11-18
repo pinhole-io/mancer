@@ -191,6 +191,7 @@ impl Desk {
                         self.link.open(
                             Some(self.agent.clone()),
                             Some(self.thread_id.clone()),
+                            self.folder.clone(),
                             self.open_ticket,
                         );
                     }
@@ -392,6 +393,9 @@ impl Desk {
         }
         self.levels = opened.levels;
         self.models = opened.models;
+        if !opened.folder.is_empty() {
+            self.folder = opened.folder.clone();
+        }
         let updated_at = opened.updated_at;
         if let Some(row) = self
             .threads
@@ -407,6 +411,9 @@ impl Desk {
             .find(|row| row.id == self.thread_id && row.agent == self.agent)
         {
             row.updated_at = updated_at;
+            if !self.folder.is_empty() {
+                row.folder = self.folder.clone();
+            }
         } else if !self.thread_id.is_empty() {
             self.threads.insert(
                 0,
@@ -415,6 +422,7 @@ impl Desk {
                     agent: self.agent.clone(),
                     preview: self.preview.clone(),
                     updated_at,
+                    folder: self.folder.clone(),
                 },
             );
         }
@@ -452,6 +460,9 @@ impl Desk {
         }
         self.levels = opened.levels.clone();
         self.models = opened.models.clone();
+        if !opened.folder.is_empty() {
+            self.folder = opened.folder.clone();
+        }
         let keep_lines = self.queued.as_ref().is_some_and(|queued| {
             !self.lines.is_empty()
                 && ((queued.thread.is_empty() && queued.ticket == self.open_ticket)
@@ -481,6 +492,9 @@ impl Desk {
         {
             row.preview = self.preview.clone();
             row.updated_at = updated_at;
+            if !self.folder.is_empty() {
+                row.folder = self.folder.clone();
+            }
         } else if !self.thread_id.is_empty() {
             self.threads.insert(
                 0,
@@ -489,6 +503,7 @@ impl Desk {
                     agent: self.agent.clone(),
                     preview: self.preview.clone(),
                     updated_at,
+                    folder: self.folder.clone(),
                 },
             );
         }
@@ -503,6 +518,7 @@ impl Desk {
                     preview: self.preview.clone(),
                     model: self.model.clone(),
                     thinking: self.thinking.clone(),
+                    folder: self.folder.clone(),
                     lines: self.lines.clone(),
                 },
             );
@@ -649,6 +665,14 @@ fn keep_titles(current: &[ThreadRow], incoming: Vec<ThreadRow>) -> Vec<ThreadRow
                     }
                 }
             }
+            if row.folder.is_empty() {
+                if let Some(old) = current
+                    .iter()
+                    .find(|old| old.id == row.id && old.agent == row.agent)
+                {
+                    row.folder = old.folder.clone();
+                }
+            }
             row
         })
         .collect();
@@ -687,12 +711,14 @@ mod tests {
             agent: "harn".into(),
             preview: "Nick says hello".into(),
             updated_at: String::new(),
+            folder: String::new(),
         }];
         let incoming = vec![ThreadRow {
             id: "t".into(),
             agent: "harn".into(),
             preview: "<!-- mancer-memory --> ## Mode".into(),
             updated_at: "now".into(),
+            folder: String::new(),
         }];
         let rows = keep_titles(&current, incoming);
         assert_eq!(rows[0].preview, "Nick says hello");
@@ -709,12 +735,14 @@ mod tests {
             agent: "claude-code".into(),
             preview: "hello".into(),
             updated_at: String::new(),
+            folder: String::new(),
         }];
         let incoming = vec![ThreadRow {
             id: "old".into(),
             agent: "harn".into(),
             preview: "hi".into(),
             updated_at: "2026-11-18T18:00:00Z".into(),
+            folder: String::new(),
         }];
         let rows = keep_titles(&current, incoming);
         assert_eq!(rows[0].id, "new");
@@ -726,12 +754,14 @@ mod tests {
                 agent: "harn".into(),
                 preview: "hi".into(),
                 updated_at: "2026-11-18T18:00:00Z".into(),
+                folder: String::new(),
             },
             ThreadRow {
                 id: "new".into(),
                 agent: "claude-code".into(),
                 preview: "New thread".into(),
                 updated_at: "2026-11-18T18:01:00Z".into(),
+                folder: String::new(),
             },
         ];
         let rows = keep_titles(&rows, listed);

@@ -219,6 +219,7 @@ impl Render for Desk {
                     PanelState {
                         model: model_label.clone(),
                         thinking: thinking_level.clone(),
+                        folder: super::pane::folder_label(&self.folder).into(),
                         menu: self.menu,
                         names,
                         ready,

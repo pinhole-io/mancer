@@ -56,6 +56,7 @@ pub(super) struct SeenThread {
     preview: String,
     model: String,
     thinking: String,
+    folder: String,
     lines: Vec<Entry>,
 }
 
@@ -151,6 +152,7 @@ pub(super) struct Desk {
     filter: String,
     model: String,
     thinking: String,
+    folder: String,
     models: Vec<String>,
     levels: Vec<String>,
     menu: Menu,

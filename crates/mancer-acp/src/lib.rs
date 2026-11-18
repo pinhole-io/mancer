@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    ClientCapabilities, ContentBlock, DeleteSessionRequest, FileSystemCapabilities, Implementation,
-    InitializeRequest, ListSessionsRequest, LoadSessionRequest, NewSessionRequest,
-    PermissionOption, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, TextContent,
-    ToolCallContent, ToolKind as AcpToolKind,
+    AuthMethod, AuthenticateRequest, ClientCapabilities, ContentBlock, DeleteSessionRequest,
+    FileSystemCapabilities, Implementation, InitializeRequest, ListSessionsRequest,
+    LoadSessionRequest, NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, TextContent, ToolCallContent, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, Client, Protocol, on_receive_notification, on_receive_request,
@@ -185,9 +185,12 @@ impl AgentHandle {
         }
     }
 
-    pub fn open(&self, id: Option<&str>) -> Result<AcpOpened, AcpError> {
+    pub fn open(&self, id: Option<&str>, folder: &std::path::Path) -> Result<AcpOpened, AcpError> {
         let id = id.map(str::to_string).filter(|id| !id.is_empty());
-        match self.desk(desk::DeskOp::Open(id))? {
+        match self.desk(desk::DeskOp::Open {
+            id,
+            folder: folder.to_path_buf(),
+        })? {
             desk::DeskOut::Opened(opened) => Ok(opened),
             _ => Err(AcpError::Message("the thread did not open".to_string())),
         }
@@ -319,7 +322,13 @@ where
                         .fs(FileSystemCapabilities::new()),
                 )
                 .client_info(Implementation::new("mancerd", "0.1.0"));
-            connection.send_request(init).block_task().await?;
+            let started = connection.send_request(init).block_task().await?;
+            if offers_cursor_login(&started.auth_methods) {
+                connection
+                    .send_request(AuthenticateRequest::new("cursor_login"))
+                    .block_task()
+                    .await?;
+            }
             send_ready(&ready_for_session, Ok(()));
             let mut open = OpenSession {
                 id: None,
@@ -378,26 +387,22 @@ async fn desk_op(
 ) -> Result<desk::DeskOut, AcpError> {
     match op {
         desk::DeskOp::Threads => {
-            let listed = connection
-                .send_request(ListSessionsRequest::new().cwd(cwd.to_path_buf()))
-                .block_task()
-                .await
-                .map_err(acp_message)?;
-            let threads = listed
-                .sessions
+            let sessions = list_sessions(connection, cwd).await?;
+            let threads = sessions
                 .into_iter()
                 .map(|session| AcpThread {
                     id: session.session_id.0.to_string(),
                     preview: session.title.unwrap_or_else(|| "New thread".to_string()),
                     updated_at: session.updated_at.unwrap_or_default(),
+                    folder: session.cwd.to_string_lossy().into_owned(),
                 })
                 .collect();
             Ok(desk::DeskOut::Threads(threads))
         }
-        desk::DeskOp::Open(id) => {
+        desk::DeskOp::Open { id, folder } => {
             let opened = match id {
-                None => create_thread(connection, cwd, open).await?,
-                Some(id) => load_thread(connection, cwd, feed, open, &id).await?,
+                None => create_thread(connection, &folder, open).await?,
+                Some(id) => load_thread(connection, &folder, feed, open, &id).await?,
             };
             Ok(desk::DeskOut::Opened(opened))
         }
@@ -463,7 +468,14 @@ async fn create_thread(
     let id = created.session_id.0.to_string();
     open.id = Some(created.session_id);
     open.options = options.clone();
-    Ok(desk::opened_from(&id, "", "", &options, Vec::new()))
+    Ok(desk::opened_from(
+        &id,
+        "",
+        "",
+        &options,
+        &cwd.to_string_lossy(),
+        Vec::new(),
+    ))
 }
 
 async fn load_thread(
@@ -473,15 +485,13 @@ async fn load_thread(
     open: &mut OpenSession,
     id: &str,
 ) -> Result<AcpOpened, AcpError> {
-    let listed = connection
-        .send_request(ListSessionsRequest::new().cwd(cwd.to_path_buf()))
-        .block_task()
-        .await
-        .map_err(acp_message)?;
-    let row = listed
-        .sessions
+    let sessions = list_sessions(connection, cwd).await?;
+    let row = sessions
         .iter()
         .find(|session| session.session_id.0.as_ref() == id);
+    let session_cwd = row
+        .map(|session| session.cwd.clone())
+        .unwrap_or_else(|| cwd.to_path_buf());
     let preview = row
         .and_then(|session| session.title.clone())
         .unwrap_or_default();
@@ -496,7 +506,7 @@ async fn load_thread(
     let loaded = connection
         .send_request(LoadSessionRequest::new(
             SessionId::new(id),
-            cwd.to_path_buf(),
+            session_cwd.clone(),
         ))
         .block_task()
         .await
@@ -515,8 +525,28 @@ async fn load_thread(
         &preview,
         &updated_at,
         &options,
+        &session_cwd.to_string_lossy(),
         desk::lines_from(&captured),
     ))
+}
+
+async fn list_sessions(
+    connection: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
+    fallback: &Path,
+) -> Result<Vec<agent_client_protocol::v1::schema::SessionInfo>, AcpError> {
+    match connection
+        .send_request(ListSessionsRequest::new())
+        .block_task()
+        .await
+    {
+        Ok(listed) => Ok(listed.sessions),
+        Err(_) => connection
+            .send_request(ListSessionsRequest::new().cwd(fallback.to_path_buf()))
+            .block_task()
+            .await
+            .map(|listed| listed.sessions)
+            .map_err(acp_message),
+    }
 }
 
 async fn set_option(
@@ -564,13 +594,8 @@ async fn delete_thread(
     }
     open.id = None;
     open.options.clear();
-    let listed = connection
-        .send_request(ListSessionsRequest::new().cwd(cwd.to_path_buf()))
-        .block_task()
-        .await
-        .map_err(acp_message)?;
-    let next = listed
-        .sessions
+    let sessions = list_sessions(connection, cwd).await?;
+    let next = sessions
         .into_iter()
         .find(|session| session.session_id.0.as_ref() != id);
     let Some(session) = next else {
@@ -761,4 +786,26 @@ fn note_to_update(note: &SessionNotification) -> Option<AgentUpdate> {
 
 fn acp_message(error: impl ToString) -> AcpError {
     AcpError::Message(error.to_string())
+}
+
+/// Cursor CLI advertises this method from `agent acp`.
+fn offers_cursor_login(methods: &[AuthMethod]) -> bool {
+    methods.iter().any(|method| {
+        matches!(method, AuthMethod::Agent(agent) if agent.id.0.as_ref() == "cursor_login")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::offers_cursor_login;
+    use agent_client_protocol::v1::schema::{AuthMethod, AuthMethodAgent};
+
+    #[test]
+    fn cursor_login_is_the_only_auth_call() {
+        let cursor = AuthMethod::Agent(AuthMethodAgent::new("cursor_login", "Cursor Login"));
+        let other = AuthMethod::Agent(AuthMethodAgent::new("default-auth", "Default"));
+        assert!(offers_cursor_login(&[cursor]));
+        assert!(!offers_cursor_login(&[other]));
+        assert!(!offers_cursor_login(&[]));
+    }
 }

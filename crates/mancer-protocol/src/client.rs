@@ -125,6 +125,7 @@ impl Client {
         session: &SessionId,
         agent: Option<&str>,
         thread_id: Option<&str>,
+        folder: Option<&str>,
     ) -> Result<OpenedThread, ProtocolError> {
         let mut params = json!({ "session_id": session.as_str() });
         if let Some(agent) = agent.filter(|agent| !agent.is_empty()) {
@@ -132,6 +133,9 @@ impl Client {
         }
         if let Some(thread_id) = thread_id {
             params["thread_id"] = json!(thread_id);
+        }
+        if let Some(folder) = folder.filter(|folder| !folder.is_empty()) {
+            params["folder"] = json!(folder);
         }
         let value = self.call(METHOD_OPEN, params)?;
         serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))

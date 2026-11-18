@@ -37,6 +37,7 @@ const PRESETS: &[(&str, &str, &str, &str, &[&str])] = &[
         &[],
     ),
     ("add-codex", "Codex", "codex", "codex-acp", &[]),
+    ("add-cursor", "Cursor", "cursor", "agent", &["acp"]),
 ];
 
 /// The settings page. The left list is the section. The right list is the rows.
@@ -109,6 +110,9 @@ fn agents(
         ))
         .child(style::meta(
             "Codex runs codex-acp. Log in with Codex before the first prompt.",
+        ))
+        .child(style::meta(
+            "Cursor runs agent acp. Log in with agent login before the first prompt.",
         ));
     if from_cli {
         body = body.child(style::alarm(

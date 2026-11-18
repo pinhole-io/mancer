@@ -52,6 +52,7 @@ impl Desk {
             filter: String::new(),
             model: String::new(),
             thinking: String::new(),
+            folder: String::new(),
             models: Vec::new(),
             levels: Vec::new(),
             menu: Menu::Closed,
@@ -192,6 +193,7 @@ impl Desk {
             self.link.open(
                 Some(self.agent.clone()),
                 Some(self.thread_id.clone()),
+                self.folder.clone(),
                 self.open_ticket,
             );
             return;
@@ -318,7 +320,8 @@ impl Desk {
         self.follow = self.run.is_some();
         self.opening = true;
         self.open_ticket = self.open_ticket.wrapping_add(1).max(1);
-        self.link.open(Some(agent), id, self.open_ticket);
+        self.link
+            .open(Some(agent), id, self.folder.clone(), self.open_ticket);
     }
 
     fn park_run(&mut self) {
@@ -378,6 +381,7 @@ impl Desk {
                 preview: self.preview.clone(),
                 model: self.model.clone(),
                 thinking: self.thinking.clone(),
+                folder: self.folder.clone(),
                 lines: self.lines.clone(),
             },
         );
@@ -410,6 +414,7 @@ impl Desk {
             self.preview = seen.preview.clone();
             self.model = seen.model.clone();
             self.thinking = seen.thinking.clone();
+            self.folder = seen.folder.clone();
             self.lines = seen.lines.clone();
             return;
         }
@@ -419,10 +424,48 @@ impl Desk {
             .find(|row| row.agent == self.agent && row.id == self.thread_id)
         {
             self.preview = row.preview.clone();
+            if !row.folder.is_empty() {
+                self.folder = row.folder.clone();
+            }
         } else {
             self.preview = "New thread".to_string();
         }
         self.lines.clear();
+    }
+
+    pub(super) fn pick_folder(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        if has_conversation(&self.lines) {
+            self.push_note("This thread keeps its folder.");
+            return;
+        }
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a folder".into()),
+        });
+        cx.spawn(async move |desk, cx| {
+            let chosen = match receiver.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            let Some(path) = chosen else {
+                return;
+            };
+            let text = path.to_string_lossy().into_owned();
+            let _ = desk.update(cx, |desk, cx| {
+                desk.folder = text;
+                if !desk.thread_id.is_empty() {
+                    let agent = desk.agent.clone();
+                    desk.open_thread(Some(agent), None);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn delete_thread(&mut self, agent: String, id: String) {

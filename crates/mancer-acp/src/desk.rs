@@ -41,6 +41,7 @@ pub struct AcpThread {
     pub id: String,
     pub preview: String,
     pub updated_at: String,
+    pub folder: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +59,7 @@ pub struct AcpOpened {
     pub thinking: String,
     pub levels: Vec<String>,
     pub models: Vec<String>,
+    pub folder: String,
     pub lines: Vec<AcpLine>,
 }
 
@@ -71,7 +73,10 @@ pub struct AcpModels {
 
 pub(crate) enum DeskOp {
     Threads,
-    Open(Option<String>),
+    Open {
+        id: Option<String>,
+        folder: std::path::PathBuf,
+    },
     Ensure,
     Models,
     Model(String),
@@ -201,6 +206,7 @@ pub(crate) fn opened_from(
     preview: &str,
     updated_at: &str,
     options: &[SessionConfigOption],
+    folder: &str,
     lines: Vec<AcpLine>,
 ) -> AcpOpened {
     let picked = picker(options);
@@ -226,6 +232,7 @@ pub(crate) fn opened_from(
         thinking: picked.thinking,
         levels: picked.levels,
         models: picked.models,
+        folder: folder.to_string(),
         lines,
     }
 }
@@ -408,7 +415,7 @@ mod tests {
             ),
             AgentUpdate::text(UpdateKind::Assistant, "Nick".to_string()),
         ]);
-        let opened = opened_from("t", "", "", &[], lines);
+        let opened = opened_from("t", "", "", &[], "", lines);
         assert_eq!(opened.lines[0].role, "user");
         assert_eq!(opened.lines[0].text, "Whats my name?\nstill here");
         assert_eq!(opened.lines[1].text, "Nick");
@@ -455,6 +462,7 @@ mod tests {
             &prompted("Nick", "Whats my name?"),
             "",
             &[],
+            "",
             Vec::new(),
         );
         assert_eq!(opened.preview, "Whats my name?");

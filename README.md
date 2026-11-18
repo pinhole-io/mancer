@@ -43,7 +43,7 @@ cargo run -p mancer-daemon -- --config examples/config
 
 An empty agent list runs Harn's turn loop inside `mancerd`. Porque stores the memory for that session. Harn's own config selects the model.
 
-`agents.lua` lists named agents. Each row is one program and its arguments. The sample row is `harn` with `harn acp`. Settings can add Claude Code (`claude-agent-acp`) and Codex (`codex-acp`). A missing adapter is installed with npm. Log in with those CLIs before the first prompt. The page does not store API keys.
+`agents.lua` lists named agents. Each row is one program and its arguments. The sample rows are `harn` with `harn acp`, Claude Code with `claude-agent-acp`, and Cursor with `agent acp`. Settings can add those agents and Codex (`codex-acp`). A missing Claude or Codex adapter is installed with npm. Cursor uses the Cursor CLI. Run `agent login` before the first Cursor prompt. The page does not store API keys.
 
 `--agent` replaces that list for one process. Settings shows the list and refuses a save until you start `mancerd` without `--agent`.
 

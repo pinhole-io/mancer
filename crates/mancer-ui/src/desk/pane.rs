@@ -210,6 +210,7 @@ pub(super) fn agent_start(
 pub(super) struct PanelState {
     pub(super) model: SharedString,
     pub(super) thinking: SharedString,
+    pub(super) folder: SharedString,
     pub(super) menu: Menu,
     pub(super) names: Vec<String>,
     pub(super) ready: bool,
@@ -225,6 +226,7 @@ pub(super) fn input_panel(
     let PanelState {
         model,
         thinking,
+        folder,
         menu,
         names,
         ready,
@@ -263,6 +265,15 @@ pub(super) fn input_panel(
                 .flex()
                 .items_center()
                 .gap_1()
+                .child(style::tool_chip(
+                    "folder-chip",
+                    folder.clone(),
+                    false,
+                    cx.listener(|desk, _, _, cx| {
+                        desk.pick_folder(cx);
+                        cx.notify();
+                    }),
+                ))
                 .child(style::tool_chip(
                     "model-chip",
                     model.clone(),
@@ -396,6 +407,19 @@ pub(super) fn shown_levels(levels: &[String]) -> Vec<String> {
         .collect()
 }
 
+pub(super) fn folder_label(path: &str) -> String {
+    let path = path.trim();
+    if path.is_empty() {
+        return "folder".to_string();
+    }
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
+
 pub(super) fn rail_width_at(x: f32) -> f32 {
     let handle_half = f32::from(style::gutter()) / 2.;
     (x - handle_half).clamp(RAIL_MIN, RAIL_MAX)
@@ -403,7 +427,7 @@ pub(super) fn rail_width_at(x: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{menu_hits, rail_width_at, shown_levels};
+    use super::{folder_label, menu_hits, rail_width_at, shown_levels};
     use crate::style;
 
     #[test]
@@ -431,5 +455,11 @@ mod tests {
             return Err("the reasoning list was empty".to_string());
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_folder_chip_uses_the_directory_name() {
+        assert_eq!(folder_label(""), "folder");
+        assert_eq!(folder_label("/home/nick/Projects/root"), "root");
     }
 }

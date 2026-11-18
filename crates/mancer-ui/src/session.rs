@@ -76,6 +76,7 @@ pub(crate) enum Command {
     Open {
         agent: Option<String>,
         id: Option<String>,
+        folder: String,
         ticket: u64,
     },
     Refresh,
@@ -133,8 +134,19 @@ impl Link {
         let _ = self.commands.send(Command::Decide(id, decision));
     }
 
-    pub(crate) fn open(&self, agent: Option<String>, id: Option<String>, ticket: u64) {
-        let _ = self.commands.send(Command::Open { agent, id, ticket });
+    pub(crate) fn open(
+        &self,
+        agent: Option<String>,
+        id: Option<String>,
+        folder: String,
+        ticket: u64,
+    ) {
+        let _ = self.commands.send(Command::Open {
+            agent,
+            id,
+            folder,
+            ticket,
+        });
     }
 
     pub(crate) fn refresh(&self) {
@@ -256,6 +268,7 @@ pub(crate) fn connect_loop(slot: Arc<Slot>, notes: Sender<Note>, path: PathBuf) 
                                         &session,
                                         open_agent.as_deref(),
                                         open_id.as_deref(),
+                                        None,
                                     )
                                     .map_err(|error| error.to_string());
                                 let models = if opened.is_ok() {
@@ -377,15 +390,18 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             Ok(()) => Note::Decided(decision),
             Err(error) => Note::DecideFailed(error.to_string()),
         },
-        Command::Open { agent, id, ticket } => {
-            match client.open_thread(&session, agent.as_deref(), id.as_deref()) {
-                Ok(opened) => Note::Opened { opened, ticket },
-                Err(error) => Note::OpenFailed {
-                    ticket,
-                    message: error.to_string(),
-                },
-            }
-        }
+        Command::Open {
+            agent,
+            id,
+            folder,
+            ticket,
+        } => match client.open_thread(&session, agent.as_deref(), id.as_deref(), Some(&folder)) {
+            Ok(opened) => Note::Opened { opened, ticket },
+            Err(error) => Note::OpenFailed {
+                ticket,
+                message: error.to_string(),
+            },
+        },
         Command::Refresh => match client.threads(&session) {
             Ok(rows) => Note::Threads(rows),
             Err(error) => Note::CallFailed(error.to_string()),

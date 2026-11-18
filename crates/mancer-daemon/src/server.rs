@@ -441,13 +441,18 @@ fn dispatch(bytes: &[u8], parts: &Loop<'_>) {
             session_id,
             agent,
             thread_id,
+            folder,
         } => desk(
             hub,
             id,
             &session_id,
             roster,
             turn_runtime,
-            DeskCall::Open { agent, thread_id },
+            DeskCall::Open {
+                agent,
+                thread_id,
+                folder,
+            },
         ),
         ClientFrame::Models { id, session_id } => {
             desk(hub, id, &session_id, roster, turn_runtime, DeskCall::Models);
@@ -723,6 +728,7 @@ enum DeskCall {
     Open {
         agent: Option<String>,
         thread_id: Option<String>,
+        folder: Option<String>,
     },
     Models,
     Model(String),
@@ -804,7 +810,7 @@ fn run_desk_call(
     let (name, brain) = lock(roster).brain_for(requested.as_deref())?;
     let mut value = match brain.as_ref() {
         Brain::Acp(agent) => acp_value(agent, &hub.project, &name, call)?,
-        Brain::Harn(_) => turn_runtime.block_on(harn_value(&brain, &name, call))?,
+        Brain::Harn(_) => turn_runtime.block_on(harn_value(&brain, &hub.project, &name, call))?,
     };
     if let Some(seq) = open_seq {
         if hub.turn_busy() {
@@ -829,25 +835,40 @@ fn merged_threads(
             Brain::Acp(agent) => match agent.threads() {
                 Ok(rows) => rows
                     .into_iter()
-                    .map(|row| (row.id, shown_preview(&row.preview), row.updated_at))
+                    .map(|row| {
+                        (
+                            row.id,
+                            shown_preview(&row.preview),
+                            row.updated_at,
+                            row.folder,
+                        )
+                    })
                     .collect::<Vec<_>>(),
                 Err(_) => continue,
             },
             Brain::Harn(session) => match turn_runtime.block_on(session.threads()) {
                 Ok(rows) => rows
                     .into_iter()
-                    .map(|row| (row.id, shown_preview(&row.preview), row.updated_at))
+                    .map(|row| {
+                        (
+                            row.id,
+                            shown_preview(&row.preview),
+                            row.updated_at,
+                            row.folder,
+                        )
+                    })
                     .collect(),
                 Err(_) => continue,
             },
         };
-        for (id, preview, updated_at) in listed {
+        for (id, preview, updated_at, folder) in listed {
             let preview = titles.get(&name, &id).unwrap_or(preview);
             rows.push(serde_json::json!({
                 "id": id,
                 "preview": preview,
                 "updated_at": updated_at,
                 "agent": name.clone(),
+                "folder": folder,
             }));
         }
     }
@@ -868,10 +889,15 @@ fn acp_value(
 ) -> Result<serde_json::Value, String> {
     match call {
         DeskCall::Threads => Err("the thread list is collected once".to_string()),
-        DeskCall::Open { thread_id, .. } => agent
-            .open(thread_id.as_deref())
-            .map(|opened| acp_opened_json(&opened, name))
-            .map_err(|error| error.to_string()),
+        DeskCall::Open {
+            thread_id, folder, ..
+        } => {
+            let path = open_folder(project, thread_id.as_deref(), folder.as_deref())?;
+            agent
+                .open(thread_id.as_deref(), &path)
+                .map(|opened| acp_opened_json(&opened, name))
+                .map_err(|error| error.to_string())
+        }
         DeskCall::Models => agent
             .models()
             .map(|list| {
@@ -914,6 +940,7 @@ fn acp_value(
 
 async fn harn_value(
     brain: &Brain,
+    project: &Path,
     name: &str,
     call: DeskCall,
 ) -> Result<serde_json::Value, String> {
@@ -922,9 +949,12 @@ async fn harn_value(
     };
     match call {
         DeskCall::Threads => Err("the thread list is collected once".to_string()),
-        DeskCall::Open { thread_id, .. } => {
+        DeskCall::Open {
+            thread_id, folder, ..
+        } => {
+            let path = open_folder(project, thread_id.as_deref(), folder.as_deref())?;
             let view = session
-                .open_thread(thread_id.as_deref())
+                .open_in(thread_id.as_deref(), Some(&path))
                 .await
                 .map_err(|error| error.to_string())?;
             let mut value = opened_json(view, name);
@@ -990,12 +1020,37 @@ fn acp_opened_json(opened: &mancer_acp::AcpOpened, agent: &str) -> serde_json::V
         "thinking": opened.thinking,
         "levels": opened.levels,
         "models": opened.models,
+        "folder": opened.folder,
         "agent": agent,
         "lines": opened.lines.iter().map(|line| serde_json::json!({
             "role": line.role,
             "text": line.text,
         })).collect::<Vec<_>>(),
     })
+}
+
+fn open_folder(
+    project: &Path,
+    thread_id: Option<&str>,
+    requested: Option<&str>,
+) -> Result<PathBuf, String> {
+    if thread_id.is_some_and(|id| !id.is_empty()) {
+        return Ok(project.to_path_buf());
+    }
+    let path = match requested.filter(|path| !path.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => project.to_path_buf(),
+    };
+    let canon = path
+        .canonicalize()
+        .map_err(|_| "the folder is missing".to_string())?;
+    if !canon.is_dir() {
+        return Err("the folder is not a directory".to_string());
+    }
+    if canon.parent().is_none() {
+        return Err("the folder cannot be the root".to_string());
+    }
+    Ok(canon)
 }
 
 fn project_paths(root: &Path, query: &str) -> Vec<String> {
@@ -1088,6 +1143,7 @@ fn opened_json(view: harn::runtime::ThreadView, agent: &str) -> serde_json::Valu
         "updated_at": view.updated_at,
         "model": view.model,
         "thinking": view.thinking,
+        "folder": view.folder,
         "levels": harn::runtime::thinking_levels(&view.model),
         "lines": lines,
         "agent": agent,
@@ -1316,7 +1372,7 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
     let native = false;
     let mut thread = None;
     if fresh {
-        match open_job_thread(&brain, &turn_runtime) {
+        match open_job_thread(&brain, &turn_runtime, &hub.project) {
             Ok(id) => {
                 hub.note_reply_thread(id.clone());
                 thread = Some(id);
@@ -1328,7 +1384,7 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
         }
     }
     if let Some(run) = job_run {
-        match open_job_thread(&brain, &turn_runtime) {
+        match open_job_thread(&brain, &turn_runtime, &hub.project) {
             Ok(opened) => {
                 let _ = jobs.bind_thread(run, &opened);
                 if let Some(name) = job_name.as_deref() {
@@ -1702,10 +1758,10 @@ fn ensure_open_thread(brain: &Brain, turn_runtime: &Handle) -> Result<String, St
     }
 }
 
-fn open_job_thread(brain: &Brain, turn_runtime: &Handle) -> Result<String, String> {
+fn open_job_thread(brain: &Brain, turn_runtime: &Handle, folder: &Path) -> Result<String, String> {
     match brain {
         Brain::Acp(agent) => agent
-            .open(None)
+            .open(None, folder)
             .map(|opened| opened.id)
             .map_err(|error| error.to_string()),
         Brain::Harn(session) => turn_runtime
@@ -2138,7 +2194,7 @@ impl crate::mcp::SessionDesk for McpSessions {
                 Ok(opened_json(view, &name))
             }
             Brain::Acp(agent) => agent
-                .open(id.as_deref())
+                .open(id.as_deref(), &self.hub.project)
                 .map(|opened| acp_opened_json(&opened, &name))
                 .map_err(|error| error.to_string()),
         }?;
@@ -2319,10 +2375,22 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn a_new_thread_uses_a_directory_and_rejects_the_root() {
+        let project = std::env::temp_dir();
+        let opened = open_folder(&project, None, None).expect("project");
+        assert!(opened.is_dir());
+        let kept = open_folder(&project, Some("t1"), Some("/missing")).expect("existing");
+        assert_eq!(kept, project);
+        assert!(open_folder(&project, None, Some("/")).is_err());
+        assert!(open_folder(&project, None, Some("/no/such/mancer-folder")).is_err());
+    }
+
     fn a_delete_keeps_the_open_agent() {
         let open = DeskCall::Open {
             agent: Some("claude-code".to_string()),
             thread_id: None,
+            folder: None,
         };
         let delete = DeskCall::Delete {
             agent: Some("harn".to_string()),
