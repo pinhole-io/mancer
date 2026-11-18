@@ -1,0 +1,425 @@
+//! Clickable controls. The window and the style guide share them.
+
+use gpui::{
+    AnyElement, App, Div, ElementId, MouseButton, MouseDownEvent, Rgba, SharedString, Stateful,
+    Window, div, prelude::*, px, rgb, rgba,
+};
+
+use super::control_radius;
+use super::*;
+
+pub fn select_face(
+    id: &'static str,
+    label: SharedString,
+    open: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let edge = if open { focus_border() } else { border() };
+    div()
+        .id(id)
+        .w_full()
+        .h(bar())
+        .px_3()
+        .flex()
+        .items_center()
+        .justify_between()
+        .rounded(control_radius())
+        .border_1()
+        .border_color(edge)
+        .bg(raised())
+        .text_sm()
+        .cursor_pointer()
+        .hover(|mark| mark.border_color(border_hover()))
+        .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+        .child(div().text_xs().text_color(muted()).child("▾"))
+        .on_mouse_down(MouseButton::Left, on_click)
+}
+
+/// One choice in a select menu.
+pub fn option_row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover = if on { selected_hover() } else { row_hover() };
+    let pressed = if on {
+        selected_pressed()
+    } else {
+        row_pressed()
+    };
+    let mut row = div()
+        .flex_shrink_0()
+        .px_2()
+        .py_1()
+        .rounded(control_radius())
+        .text_sm()
+        .child(label.into());
+    if on {
+        row = row.bg(selected());
+    }
+    clickable(row, id, hover, pressed, on_click)
+}
+
+/// Labeled button.
+pub fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tone: Tone,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (rest, hover, pressed, color) = tone_colors(tone);
+    clickable(
+        div()
+            .px_3()
+            .py_1()
+            .rounded(control_radius())
+            .bg(rest)
+            .text_sm()
+            .text_color(color)
+            .child(label.into()),
+        id,
+        hover,
+        pressed,
+        on_click,
+    )
+}
+
+/// Square icon control. `bright` is the accent send state.
+pub fn icon_button(
+    id: &'static str,
+    glyph: &'static str,
+    bright: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let mut button = div()
+        .id(id)
+        .w(px(28.))
+        .h(px(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(control_radius())
+        .text_sm()
+        .cursor_pointer()
+        .child(glyph)
+        .on_mouse_down(MouseButton::Left, on_click);
+    if bright {
+        button = button
+            .bg(accent_fill())
+            .text_color(on_accent())
+            .hover(|mark| mark.bg(accent_fill_hover()).text_color(on_accent()))
+            .active(|mark| mark.bg(accent_fill_pressed()).text_color(on_accent()));
+    } else {
+        button = button
+            .text_color(muted())
+            .hover(|mark| mark.bg(chip()).text_color(text()))
+            .active(|mark| mark.bg(row_pressed()).text_color(text()));
+    }
+    button
+}
+
+/// Model or thinking pill.
+pub fn tool_chip(
+    id: &'static str,
+    label: SharedString,
+    open: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover = if open { selected_hover() } else { chip_hover() };
+    let pressed = if open {
+        selected_pressed()
+    } else {
+        chip_pressed()
+    };
+    let caption: SharedString = format!("{label} ▾").into();
+    clickable(
+        div()
+            .max_w(px(220.))
+            .px_2()
+            .py(px(4.))
+            .rounded_full()
+            .bg(if open { selected() } else { chip() })
+            .text_xs()
+            .text_color(if open { text() } else { muted() })
+            .child(div().truncate().child(caption)),
+        id,
+        hover,
+        pressed,
+        on_click,
+    )
+}
+
+/// Thread title row. The title opens the thread. The mark deletes it.
+pub fn thread_row(
+    id: &str,
+    title: SharedString,
+    age: SharedString,
+    is_selected: bool,
+    on_open: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_delete: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let rest = if is_selected { selected() } else { rail() };
+    let hover = if is_selected {
+        selected_hover()
+    } else {
+        row_hover()
+    };
+    let pressed = if is_selected {
+        selected_pressed()
+    } else {
+        row_pressed()
+    };
+    let open_id: SharedString = format!("open-{id}").into();
+    let delete_id: SharedString = format!("delete-{id}").into();
+    div()
+        .id(SharedString::from(format!("row-{id}")))
+        .mx(px(6.))
+        .my(px(1.))
+        .rounded(control_radius())
+        .flex()
+        .items_center()
+        .bg(rest)
+        .hover(move |row| row.bg(hover))
+        .active(move |row| row.bg(pressed))
+        .child(
+            div()
+                .id(open_id)
+                .flex_1()
+                .min_w(px(0.))
+                .px_2()
+                .py(px(6.))
+                .flex()
+                .flex_col()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, on_open)
+                .child(div().text_sm().truncate().child(title))
+                .child(div().text_xs().text_color(muted()).child(age)),
+        )
+        .child(
+            div()
+                .pr(px(4.))
+                .child(mark_button(delete_id, "×", true, on_delete)),
+        )
+}
+
+/// One menu line.
+pub fn menu_row(
+    id: SharedString,
+    label: SharedString,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    clickable(
+        div()
+            .px_2()
+            .py_1()
+            .rounded(control_radius())
+            .text_sm()
+            .child(label),
+        id,
+        menu_hover(),
+        menu_pressed(),
+        on_click,
+    )
+}
+
+/// Quiet text action. It stays plain until the pointer is over it.
+pub fn text_line(
+    id: SharedString,
+    label: SharedString,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    clickable(
+        div()
+            .px_2()
+            .py(px(2.))
+            .rounded(control_radius())
+            .text_xs()
+            .text_color(text())
+            .child(label),
+        id,
+        row_hover(),
+        row_pressed(),
+        on_click,
+    )
+}
+
+/// Allow or deny decision.
+pub fn decision_button(
+    id: &'static str,
+    label: &'static str,
+    allow_choice: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let tone = if allow_choice {
+        Tone::Allow
+    } else {
+        Tone::Deny
+    };
+    button(id, label, tone, on_click)
+}
+
+/// Small icon in a dense row. `hot` uses the danger color.
+pub fn mark_button(
+    id: impl Into<ElementId>,
+    glyph: impl Into<SharedString>,
+    hot: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let rest = if hot { danger() } else { muted() };
+    let hover_text = if hot { danger() } else { text() };
+    let hover_fill = if hot { danger_hover() } else { row_hover() };
+    let pressed_fill = if hot { danger_pressed() } else { row_pressed() };
+    div()
+        .id(id)
+        .flex_none()
+        .w(px(22.))
+        .h(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(control_radius())
+        .text_xs()
+        .text_color(rest)
+        .cursor_pointer()
+        .hover(move |mark| mark.bg(hover_fill).text_color(hover_text))
+        .active(move |mark| mark.bg(pressed_fill).text_color(hover_text))
+        .child(glyph.into())
+        .on_mouse_down(MouseButton::Left, on_click)
+}
+
+/// Agent-owned job name.
+pub fn badge(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    clickable(
+        div()
+            .px_2()
+            .py(px(1.))
+            .rounded_full()
+            .text_xs()
+            .text_color(danger())
+            .child(label.into()),
+        id,
+        row_hover(),
+        row_pressed(),
+        on_click,
+    )
+}
+
+/// Service state mark.
+pub fn status_icon(state: &str) -> AnyElement {
+    let mark = match state {
+        "running" => dot(allow(), true),
+        "starting" => dot(focus_border(), false),
+        "stopped" => square(muted()),
+        "unhealthy" => dot(danger(), false),
+        "backing_off" => wait_dots(),
+        "failed" => div()
+            .text_xs()
+            .text_color(danger())
+            .child("×")
+            .into_any_element(),
+        _ => dot(muted(), false),
+    };
+    div()
+        .w(px(12.))
+        .h(px(12.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(mark)
+        .into_any_element()
+}
+
+/// Rail splitter.
+pub fn resize_bar() -> Stateful<Div> {
+    div()
+        .id("rail-resize")
+        .w(gutter())
+        .h_full()
+        .flex_shrink_0()
+        .cursor_col_resize()
+        .bg(border())
+        .hover(|style| style.bg(focus_border()))
+}
+
+pub(super) fn accent_fill() -> Rgba {
+    rgb(0x3a468f)
+}
+
+pub(super) fn accent_fill_hover() -> Rgba {
+    rgb(0x4654a8)
+}
+
+fn accent_fill_pressed() -> Rgba {
+    rgb(0x2e3874)
+}
+
+fn on_accent() -> Rgba {
+    rgb(0xf5f7ff)
+}
+
+fn tone_colors(tone: Tone) -> (Rgba, Rgba, Rgba, Rgba) {
+    match tone {
+        Tone::Primary => (
+            accent_fill(),
+            accent_fill_hover(),
+            accent_fill_pressed(),
+            on_accent(),
+        ),
+        Tone::Ghost => (rgba(0x00000000), row_hover(), row_pressed(), muted()),
+        Tone::Allow => (allow(), allow_hover(), allow_pressed(), on_accent()),
+        Tone::Deny => (deny(), deny_hover(), deny_pressed(), on_accent()),
+    }
+}
+
+fn clickable(
+    element: Div,
+    id: impl Into<ElementId>,
+    hover: Rgba,
+    pressed: Rgba,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    element
+        .id(id)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .active(move |style| style.bg(pressed))
+        .on_mouse_down(MouseButton::Left, on_click)
+}
+
+fn dot(color: Rgba, filled: bool) -> AnyElement {
+    let mut mark = div().w(px(7.)).h(px(7.)).rounded_full();
+    if filled {
+        mark = mark.bg(color);
+    } else {
+        mark = mark.border_1().border_color(color);
+    }
+    mark.into_any_element()
+}
+
+fn square(color: Rgba) -> AnyElement {
+    div()
+        .w(px(6.))
+        .h(px(6.))
+        .rounded(px(1.))
+        .bg(color)
+        .into_any_element()
+}
+
+fn wait_dots() -> AnyElement {
+    let dot = || div().w(px(2.)).h(px(2.)).rounded_full().bg(danger());
+    div()
+        .w(px(8.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(dot())
+        .child(dot())
+        .child(dot())
+        .into_any_element()
+}

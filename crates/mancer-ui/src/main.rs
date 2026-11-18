@@ -1,6 +1,7 @@
 //! GPL desktop window. It speaks the public socket protocol only.
 
 mod composer;
+mod guide;
 mod markdown;
 mod mention;
 mod style;
@@ -16,9 +17,9 @@ use composer::{
     Backspace, Composer, ComposerEvent, InsertNewline, MoveLeft, MoveRight, Paste, Submit,
 };
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, DragMoveEvent, Entity, KeyBinding, MouseButton,
-    MouseDownEvent, Rgba, ScrollHandle, SharedString, Timer, Window, WindowBounds, WindowOptions,
-    deferred, div, prelude::*, px, rgba, size,
+    AnyElement, App, Application, Bounds, Context, Div, DragMoveEvent, Entity, KeyBinding,
+    MouseButton, ScrollHandle, SharedString, Timer, Window, WindowBounds, WindowOptions, deferred,
+    div, prelude::*, px, size,
 };
 use mancer_protocol::{
     Client, Decision, JobList, JobRun, JobSave, JobStatus, LineRole, ModelList, OpenedThread,
@@ -51,6 +52,7 @@ fn main() {
                 cx.new(|cx| {
                     let composer = cx.new(Composer::new);
                     let search = cx.new(Composer::search);
+                    let menu_search = cx.new(Composer::query);
                     let job_fields = JobFields {
                         name: cx.new(|cx| Composer::line("name", cx)),
                         project: cx.new(|cx| Composer::line("project", cx)),
@@ -59,7 +61,7 @@ fn main() {
                         minute_scroll: ScrollHandle::new(),
                     };
                     composer.read(cx).focus(window);
-                    Desk::new(composer, search, job_fields, link)
+                    Desk::new(composer, search, menu_search, job_fields, link)
                 })
             },
         ) {
@@ -100,6 +102,18 @@ fn main() {
                     cx.notify();
                 }
             })
+            .detach();
+            let menu_search = desk.menu_search.clone();
+            cx.subscribe(
+                &menu_search,
+                |desk, _, event: &ComposerEvent, cx| match event {
+                    ComposerEvent::Edit { text, .. } => {
+                        desk.menu_query = text.clone();
+                        cx.notify();
+                    }
+                    ComposerEvent::Submit(_) => desk.pick_menu_match(cx),
+                },
+            )
             .detach();
         });
         cx.spawn(async move |cx| {
@@ -211,11 +225,12 @@ struct JobForm {
 struct Desk {
     composer: Entity<Composer>,
     search: Entity<Composer>,
+    menu_search: Entity<Composer>,
+    menu_query: String,
     job_fields: JobFields,
     job_form: Option<JobForm>,
     link: Link,
     scroll: ScrollHandle,
-    status: SharedString,
     preview: String,
     thread_id: String,
     threads: Vec<ThreadRow>,
@@ -250,6 +265,7 @@ struct Desk {
     deciding: bool,
     sending: bool,
     phase: u8,
+    guide: bool,
 }
 
 struct ToolCard {
@@ -280,17 +296,19 @@ impl Desk {
     fn new(
         composer: Entity<Composer>,
         search: Entity<Composer>,
+        menu_search: Entity<Composer>,
         job_fields: JobFields,
         link: Link,
     ) -> Self {
         Self {
             composer,
             search,
+            menu_search,
+            menu_query: String::new(),
             job_fields,
             job_form: None,
             link,
             scroll: ScrollHandle::new(),
-            status: "Looking for the daemon.".into(),
             preview: "New thread".to_string(),
             thread_id: String::new(),
             threads: Vec::new(),
@@ -325,6 +343,7 @@ impl Desk {
             deciding: false,
             sending: false,
             phase: 0,
+            guide: std::env::var_os("MANCER_STYLEGUIDE").is_some(),
         }
     }
 
@@ -461,15 +480,43 @@ impl Desk {
         self.link.delete(id);
     }
 
-    fn toggle_menu(&mut self, menu: Menu) {
+    fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = if self.menu == menu {
             Menu::Closed
         } else {
             menu
         };
+        self.clear_menu_query(cx);
+        if self.menu == Menu::Closed {
+            self.composer.read(cx).focus(window);
+            return;
+        }
         if self.menu == Menu::Models && self.models.is_empty() {
             self.link.models();
         }
+        self.menu_search.read(cx).focus(window);
+    }
+
+    fn clear_menu_query(&mut self, cx: &mut Context<Self>) {
+        self.menu_query.clear();
+        self.menu_search.update(cx, |field, cx| field.clear(cx));
+    }
+
+    fn pick_menu_match(&mut self, cx: &mut Context<Self>) {
+        let names = match self.menu {
+            Menu::Models => self.models.clone(),
+            Menu::Thinking => shown_levels(&self.levels),
+            Menu::Closed => return,
+        };
+        let Some(first) = menu_hits(&names, &self.menu_query).into_iter().next() else {
+            return;
+        };
+        if self.menu == Menu::Models {
+            self.choose_model(first);
+        } else {
+            self.choose_thinking(first);
+        }
+        self.clear_menu_query(cx);
     }
 
     fn choose_model(&mut self, model: String) {
@@ -694,7 +741,7 @@ impl Desk {
     fn apply(&mut self, notes: Vec<Note>) {
         for note in notes {
             match note {
-                Note::Status(text) => self.status = text.into(),
+                Note::Status(_) => {}
                 Note::Notice(notice) => self.notice(notice),
                 Note::Decided(decision) => self.decided(decision),
                 Note::PromptDone => {
@@ -725,13 +772,7 @@ impl Desk {
                         self.paths = paths;
                     }
                 }
-                Note::CallFailed(message) => {
-                    if message == "this agent has no threads" {
-                        self.status = message.into();
-                    } else {
-                        self.push_note(message);
-                    }
-                }
+                Note::CallFailed(message) => self.push_note(message),
                 Note::Deleted { id, opened } => self.deleted(id, opened),
                 Note::Services(rows) => self.services = rows,
                 Note::Jobs(list) => self.show_jobs(list),
@@ -847,7 +888,7 @@ impl Desk {
         self.threads = loaded.threads;
         match loaded.opened {
             Ok(opened) => self.show_thread(opened),
-            Err(message) => self.status = message.into(),
+            Err(message) => self.push_note(message),
         }
         match loaded.models {
             Ok(list) => {
@@ -858,7 +899,7 @@ impl Desk {
             }
             Err(message) => {
                 if self.model.is_empty() {
-                    self.status = message.into();
+                    self.push_note(message);
                 }
             }
         }
@@ -1062,11 +1103,6 @@ impl Render for Desk {
             .cloned()
             .collect();
         let active = self.thread_id.clone();
-        let preview: SharedString = if self.preview.is_empty() {
-            "New thread".into()
-        } else {
-            self.preview.clone().into()
-        };
         let model_label: SharedString = if self.model.is_empty() {
             "model".into()
         } else {
@@ -1077,10 +1113,10 @@ impl Render for Desk {
         } else {
             self.thinking.clone().into()
         };
-        let status_text: SharedString = if self.pending.is_some() {
-            "Waiting for you.".into()
+        let title: SharedString = if self.preview.is_empty() {
+            "New thread".into()
         } else {
-            self.status.clone()
+            self.preview.clone().into()
         };
         let mut main = style::pane()
             .relative()
@@ -1089,127 +1125,140 @@ impl Render for Desk {
             .h_full()
             .flex()
             .flex_col()
-            .child(thread_tab(preview));
-        let mut transcript = div()
-            .id("transcript")
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .px_4()
-            .py_2()
-            .flex()
-            .flex_col()
-            .gap_3();
-        for block in blocks {
-            transcript = match block {
-                Block::Line(index) => match self.lines.get(index) {
-                    Some(entry) => transcript.child(draw_entry(entry)),
-                    None => transcript,
-                },
-                Block::Tools { start, items } => {
-                    let agents = agent_rows(&items);
-                    if agents.len() > 1 {
-                        let open = self.agent_open.clone();
-                        transcript.child(agent_board(cx, start, &agents, open.as_ref()))
-                    } else {
-                        let shown = self.tools.label_at(start, items.len());
-                        let open = self.tool_open == Some(start);
-                        transcript.child(tool_menu(cx, start, &items, shown, open))
+            .child(thread_head(cx, title, self.guide));
+        if self.guide {
+            main = main.child(guide::view());
+        } else {
+            let mut column = thread_column()
+                .id("transcript")
+                .h_full()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .pt_3()
+                .pb_3()
+                .flex()
+                .flex_col()
+                .gap_4();
+            for block in blocks {
+                column = match block {
+                    Block::Line(index) => match self.lines.get(index) {
+                        Some(entry) => column.child(draw_entry(entry)),
+                        None => column,
+                    },
+                    Block::Tools { start, items } => {
+                        let agents = agent_rows(&items);
+                        if agents.len() > 1 {
+                            let open = self.agent_open.clone();
+                            column.child(agent_board(cx, start, &agents, open.as_ref()))
+                        } else {
+                            let shown = self.tools.label_at(start, items.len());
+                            let open = self.tool_open == Some(start);
+                            column.child(tool_menu(cx, start, &items, shown, open))
+                        }
                     }
-                }
-                Block::Card(index) => match self.lines.get(index) {
-                    Some(Entry::Tool(card)) => {
-                        let open = self.open_tool.as_deref() == Some(card.id.as_str());
-                        transcript.child(tool_card(cx, card, open))
-                    }
-                    _ => transcript,
-                },
-            };
-        }
-        if show_wait {
-            transcript = transcript.child(
-                div()
-                    .text_sm()
-                    .text_color(style::muted())
-                    .child(thinking_label(self.phase)),
-            );
-        }
-        main = main.child(transcript);
-        if let Some(request) = &self.pending {
-            let label: SharedString = describe(request).into();
+                    Block::Card(index) => match self.lines.get(index) {
+                        Some(Entry::Tool(card)) => {
+                            let open = self.open_tool.as_deref() == Some(card.id.as_str());
+                            column.child(tool_card(cx, card, open))
+                        }
+                        _ => column,
+                    },
+                };
+            }
+            if show_wait {
+                column = column.child(
+                    div()
+                        .text_sm()
+                        .italic()
+                        .text_color(style::muted())
+                        .child(thinking_label(self.phase)),
+                );
+            }
             main = main.child(
                 div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .w_full()
                     .flex()
-                    .gap_2()
-                    .px_4()
-                    .py_2()
-                    .bg(style::raised())
-                    .items_center()
-                    .child(div().flex_1().child(label))
-                    .child(style::decision_button(
-                        "allow",
-                        "Allow",
-                        true,
-                        cx.listener(|desk, _, _, cx| {
-                            desk.choose(Decision::Allow);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(style::decision_button(
-                        "deny",
-                        "Deny",
-                        false,
-                        cx.listener(|desk, _, _, cx| {
-                            desk.choose(Decision::Deny);
-                            cx.notify();
-                        }),
-                    )),
+                    .justify_center()
+                    .child(column),
             );
-        }
-        if self.mention.is_some() && !self.paths.is_empty() {
-            let paths = self.paths.clone();
-            main = main.child(div().px_4().py_1().flex().flex_col().children(
-                paths.into_iter().map(|path| {
-                    let label: SharedString = path.clone().into();
-                    let row_id: SharedString = format!("path-{path}").into();
-                    style::menu_row(
-                        row_id,
-                        label,
-                        cx.listener(move |desk, _, _, cx| {
-                            desk.pick_path(path.clone(), cx);
-                        }),
-                    )
-                }),
-            ));
-        }
-        let ready = !self.composer.read(cx).text().trim().is_empty();
-        let focused = self.composer.read(cx).is_focused(window);
-        main = main.child(input_panel(
-            cx,
-            self.composer.clone(),
-            PanelState {
-                model: model_label.clone(),
-                thinking: thinking_level.clone(),
-                menu: self.menu,
-                ready,
-                focused,
-            },
-        ));
-        if self.menu != Menu::Closed {
+            if let Some(request) = &self.pending {
+                let label: SharedString = describe(request).into();
+                main = main.child(center_row(
+                    thread_column().pb_2().child(
+                        style::notice()
+                            .child(div().flex_1().min_w(px(0.)).child(label))
+                            .child(style::decision_button(
+                                "allow",
+                                "Allow",
+                                true,
+                                cx.listener(|desk, _, _, cx| {
+                                    desk.choose(Decision::Allow);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(style::decision_button(
+                                "deny",
+                                "Deny",
+                                false,
+                                cx.listener(|desk, _, _, cx| {
+                                    desk.choose(Decision::Deny);
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+                ));
+            }
+            if self.mention.is_some() && !self.paths.is_empty() {
+                let paths = self.paths.clone();
+                main =
+                    main.child(center_row(
+                        thread_column().pb_1().child(
+                            style::popover().flex().flex_col().p_1().children(
+                                paths.into_iter().map(|path| {
+                                    let label: SharedString = path.clone().into();
+                                    let row_id: SharedString = format!("path-{path}").into();
+                                    style::menu_row(
+                                        row_id,
+                                        label,
+                                        cx.listener(move |desk, _, _, cx| {
+                                            desk.pick_path(path.clone(), cx);
+                                        }),
+                                    )
+                                }),
+                            ),
+                        ),
+                    ));
+            }
+            let ready = !self.composer.read(cx).text().trim().is_empty();
+            let focused = self.composer.read(cx).is_focused(window);
             let names = match self.menu {
-                Menu::Models => self.models.clone(),
-                Menu::Thinking => shown_levels(&self.levels),
+                Menu::Models => menu_hits(&self.models, &self.menu_query),
+                Menu::Thinking => menu_hits(&shown_levels(&self.levels), &self.menu_query),
                 Menu::Closed => Vec::new(),
             };
-            main = main.child(flyout(cx, self.menu == Menu::Thinking, names));
+            main = main.child(input_panel(
+                cx,
+                self.composer.clone(),
+                self.menu_search.clone(),
+                PanelState {
+                    model: model_label.clone(),
+                    thinking: thinking_level.clone(),
+                    menu: self.menu,
+                    names,
+                    ready,
+                    focused,
+                },
+            ));
         }
         let body = div()
             .flex_1()
             .min_h(px(0.))
             .flex()
             .flex_row()
-            .p(style::gutter())
             .child(rail(
                 cx,
                 &listed,
@@ -1245,8 +1294,7 @@ impl Render for Desk {
                 desk.rail_width = rail_width_at(f32::from(event.event.position.x));
                 cx.notify();
             }))
-            .child(body)
-            .child(status_bar(status_text, model_label, thinking_level));
+            .child(body);
         if let Some(form) = self.job_form.as_ref() {
             root = root.child(job_modal(cx, form, &self.job_fields));
         }
@@ -1293,17 +1341,7 @@ fn rail(
         .min_h(px(0.))
         .overflow_y_scroll()
         .flex()
-        .flex_col()
-        .gap_1()
-        .px_2();
-    list = list.child(style::text_button(
-        "new-thread",
-        "New thread",
-        cx.listener(|desk, _, _, cx| {
-            desk.open_thread(None);
-            cx.notify();
-        }),
-    ));
+        .flex_col();
     for row in rows {
         let id = row.id.clone();
         let delete_id = row.id.clone();
@@ -1325,16 +1363,35 @@ fn rail(
             }),
         ));
     }
+    let threads = div()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(style::bar())
+                .min_h(style::bar())
+                .max_h(style::bar())
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .px_3()
+                .gap_2()
+                .border_b_1()
+                .border_color(style::border())
+                .child(style::search_mark())
+                .child(div().flex_1().min_w(px(0.)).h_full().child(search)),
+        )
+        .child(list);
     style::pane()
         .w(px(width))
         .flex_shrink_0()
         .h_full()
         .flex()
         .flex_col()
-        .gap_2()
-        .py_3()
-        .child(div().px_2().child(search))
-        .child(list)
+        .child(threads)
         .child(review_pane(cx, reviews))
         .child(job_pane(cx, jobs))
         .child(service_pane(cx, services))
@@ -1354,49 +1411,24 @@ fn review_pane(cx: &mut Context<Desk>, reviews: ReviewView<'_>) -> impl IntoElem
         diff,
         error,
     } = reviews;
-    let mut pane = div()
-        .id("reviews")
-        .flex_shrink_0()
+    let mut pane = style::side_block("reviews")
         .max_h(px(220.))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_2()
-        .pt_2()
-        .border_t_1()
-        .border_color(style::border())
-        .child(div().text_xs().text_color(style::muted()).child("Review"));
+        .child(style::meta("Review"));
     if rows.is_empty() && error.is_empty() {
-        return pane.child(
-            div()
-                .text_xs()
-                .text_color(style::muted())
-                .child("No reviews."),
-        );
+        return pane.child(style::meta("No reviews."));
     }
     if rows.is_empty() && !error.is_empty() {
-        return pane.child(
-            div()
-                .text_xs()
-                .text_color(style::danger())
-                .child(error.to_string()),
-        );
+        return pane.child(style::alarm(error.to_string()));
     }
     for review in rows {
         let id = review.id.clone();
         let title: SharedString = review.branch.clone().into();
         let row_id: SharedString = format!("review-{id}").into();
         let mut item = div().w_full().flex().flex_col().gap_1().child(
-            div()
-                .id(row_id)
+            style::hover_row(row_id)
                 .w_full()
                 .min_w(px(0.))
-                .py(px(1.))
-                .rounded_md()
                 .text_xs()
-                .cursor_pointer()
-                .hover(|row| row.bg(style::row_hover()))
                 .child(div().truncate().child(title))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1411,12 +1443,7 @@ fn review_pane(cx: &mut Context<Desk>, reviews: ReviewView<'_>) -> impl IntoElem
             let toss_id = review.id.clone();
             item = item.child(review_diff_body(&review.id, diff));
             if !error.is_empty() {
-                item = item.child(
-                    div()
-                        .text_xs()
-                        .text_color(style::danger())
-                        .child(error.to_string()),
-                );
+                item = item.child(style::alarm(error.to_string()));
             }
             item = item.child(
                 div()
@@ -1446,12 +1473,10 @@ fn review_pane(cx: &mut Context<Desk>, reviews: ReviewView<'_>) -> impl IntoElem
 }
 
 fn review_diff_body(id: &str, text: &str) -> AnyElement {
-    let mut body = div()
+    let mut body = style::code_well()
         .id(SharedString::from(format!("review-diff-{id}")))
         .max_h(px(160.))
         .overflow_y_scroll()
-        .flex()
-        .flex_col()
         .text_xs()
         .text_color(style::muted());
     if text.is_empty() {
@@ -1475,76 +1500,39 @@ fn review_diff_body(id: &str, text: &str) -> AnyElement {
 
 fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoElement {
     let JobView { rows } = jobs;
-    let mut pane = div()
-        .id("jobs")
-        .flex_shrink_0()
-        .max_h(px(220.))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_2()
-        .pt_2()
-        .border_t_1()
-        .border_color(style::border())
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(div().text_xs().text_color(style::muted()).child("Jobs"))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("job-runs")
-                                .text_xs()
-                                .text_color(style::muted())
-                                .cursor_pointer()
-                                .hover(|mark| mark.text_color(style::text()))
-                                .child("Runs")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|desk, _, _, cx| {
-                                        desk.open_runs();
-                                        cx.notify();
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("job-new")
-                                .flex_none()
-                                .w(px(16.))
-                                .h(px(16.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_md()
-                                .text_xs()
-                                .text_color(style::muted())
-                                .cursor_pointer()
-                                .hover(|mark| mark.bg(style::row_hover()).text_color(style::text()))
-                                .active(|mark| {
-                                    mark.bg(style::row_pressed()).text_color(style::text())
-                                })
-                                .child("+")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|desk, _, window, cx| {
-                                        desk.open_job_form(None, window, cx);
-                                        cx.notify();
-                                    }),
-                                ),
-                        ),
-                ),
-        );
+    let mut pane = style::side_block("jobs").max_h(px(220.)).child(
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(style::meta("Jobs"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(style::text_line(
+                        "job-runs".into(),
+                        "Runs".into(),
+                        cx.listener(|desk, _, _, cx| {
+                            desk.open_runs();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(style::mark_button(
+                        "job-new",
+                        "+",
+                        false,
+                        cx.listener(|desk, _, window, cx| {
+                            desk.open_job_form(None, window, cx);
+                            cx.notify();
+                        }),
+                    )),
+            ),
+    );
     if rows.is_empty() {
-        return pane.child(div().text_xs().text_color(style::muted()).child("No jobs."));
+        return pane.child(style::meta("No jobs."));
     }
     for job in rows {
         let id = job.id.clone();
@@ -1553,6 +1541,63 @@ fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoElement {
         let session = job.session.clone();
         let title: SharedString = job.name.clone().into();
         let when: SharedString = format!("{} · {}", job.when, job.next).into();
+        let pause_glyph: SharedString = if job.paused {
+            "▷".into()
+        } else {
+            "‖".into()
+        };
+        let paused = job.paused;
+        let managed = job.managed && job.kind == "schedule";
+        let edit_job = job.clone();
+        let remove_id = id.clone();
+        let mut marks = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(style::mark_button(
+                SharedString::from(format!("job-run-{id}")),
+                "▶",
+                false,
+                cx.listener(move |desk, _, _, cx| {
+                    desk.run_job(run_id.clone());
+                    cx.notify();
+                }),
+            ));
+        marks = marks.child(style::mark_button(
+            SharedString::from(format!("job-pause-{id}")),
+            pause_glyph,
+            false,
+            cx.listener(move |desk, _, _, cx| {
+                if paused {
+                    desk.resume_job(pause_id.clone());
+                } else {
+                    desk.pause_job(pause_id.clone());
+                }
+                cx.notify();
+            }),
+        ));
+        if managed {
+            marks = marks
+                .child(style::mark_button(
+                    SharedString::from(format!("job-edit-{id}")),
+                    "✎",
+                    false,
+                    cx.listener(move |desk, _, window, cx| {
+                        desk.open_job_form(Some(&edit_job), window, cx);
+                        cx.notify();
+                    }),
+                ))
+                .child(style::mark_button(
+                    SharedString::from(format!("job-remove-{id}")),
+                    "×",
+                    true,
+                    cx.listener(move |desk, _, _, cx| {
+                        desk.remove_job(remove_id.clone());
+                        cx.notify();
+                    }),
+                ));
+        }
         let mut item = div().w_full().flex().flex_col().child(
             div()
                 .flex()
@@ -1562,7 +1607,15 @@ fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoElement {
                 .py(px(1.))
                 .text_xs()
                 .child(div().flex_1().min_w(px(0.)).truncate().child(title))
-                .child(div().flex_none().text_color(style::muted()).child(when)),
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(88.))
+                        .truncate()
+                        .text_color(style::muted())
+                        .child(when),
+                )
+                .child(marks),
         );
         if job.owner == "agent" {
             let label: SharedString = if job.created_by.is_empty() {
@@ -1570,80 +1623,21 @@ fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoElement {
             } else {
                 job.created_by.clone().into()
             };
-            item = item.child(
-                div()
-                    .id(SharedString::from(format!("job-badge-{id}")))
-                    .text_xs()
-                    .text_color(style::danger())
-                    .cursor_pointer()
-                    .child(label)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |desk, _, _, cx| {
-                            if !session.is_empty() {
-                                desk.open_thread(Some(session.clone()));
-                            }
-                            cx.notify();
-                        }),
-                    ),
-            );
-        }
-        if !job.last_result.is_empty() {
-            let result: SharedString = job.last_result.clone().into();
-            item = item.child(div().text_xs().text_color(style::muted()).child(result));
-        }
-        let pause_label: SharedString = if job.paused {
-            "Resume".into()
-        } else {
-            "Pause".into()
-        };
-        let paused = job.paused;
-        let managed = job.managed && job.kind == "schedule";
-        let edit_job = job.clone();
-        let remove_id = id.clone();
-        let mut actions = div()
-            .flex()
-            .gap_2()
-            .child(style::text_line(
-                SharedString::from(format!("job-run-{id}")),
-                "Run".into(),
+            item = item.child(style::badge(
+                SharedString::from(format!("job-badge-{id}")),
+                label,
                 cx.listener(move |desk, _, _, cx| {
-                    desk.run_job(run_id.clone());
-                    cx.notify();
-                }),
-            ))
-            .child(style::text_line(
-                SharedString::from(format!("job-pause-{id}")),
-                pause_label,
-                cx.listener(move |desk, _, _, cx| {
-                    if paused {
-                        desk.resume_job(pause_id.clone());
-                    } else {
-                        desk.pause_job(pause_id.clone());
+                    if !session.is_empty() {
+                        desk.open_thread(Some(session.clone()));
                     }
                     cx.notify();
                 }),
             ));
-        if managed {
-            actions = actions
-                .child(style::text_line(
-                    SharedString::from(format!("job-edit-{id}")),
-                    "Edit".into(),
-                    cx.listener(move |desk, _, window, cx| {
-                        desk.open_job_form(Some(&edit_job), window, cx);
-                        cx.notify();
-                    }),
-                ))
-                .child(style::text_line(
-                    SharedString::from(format!("job-remove-{id}")),
-                    "Remove".into(),
-                    cx.listener(move |desk, _, _, cx| {
-                        desk.remove_job(remove_id.clone());
-                        cx.notify();
-                    }),
-                ));
         }
-        item = item.child(actions);
+        if !job.last_result.is_empty() {
+            let result: SharedString = job.last_result.clone().into();
+            item = item.child(style::meta(result));
+        }
         pane = pane.child(item);
     }
     pane
@@ -1652,7 +1646,7 @@ fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoElement {
 fn runs_modal(cx: &mut Context<Desk>, runs: &[JobRun]) -> impl IntoElement {
     let mut list = div().flex().flex_col().gap_3();
     if runs.is_empty() {
-        list = list.child(div().text_xs().text_color(style::muted()).child("No runs."));
+        list = list.child(style::meta("No runs."));
     }
     for (index, run) in runs.iter().enumerate() {
         let name: SharedString = run.name.clone().into();
@@ -1669,9 +1663,10 @@ fn runs_modal(cx: &mut Context<Desk>, runs: &[JobRun]) -> impl IntoElement {
                 .flex_col()
                 .gap_1()
                 .cursor_pointer()
-                .rounded_md()
                 .p_2()
+                .rounded(px(8.))
                 .hover(|row| row.bg(style::row_hover()))
+                .active(|row| row.bg(style::row_pressed()))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |desk, _, _, cx| {
@@ -1695,20 +1690,12 @@ fn runs_modal(cx: &mut Context<Desk>, runs: &[JobRun]) -> impl IntoElement {
                         .child(name)
                         .child(div().text_color(style::muted()).child(at)),
                 )
-                .child(job_label("Prompt"))
+                .child(style::meta("Prompt"))
                 .child(run_message(index, "prompt", &run.message))
                 .child(run_reply(index, run)),
         );
     }
-    div()
-        .id("job-runs-modal")
-        .occlude()
-        .absolute()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(rgba(0x000000b0))
+    style::scrim("job-runs-modal")
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|desk, _, _, cx| {
@@ -1717,34 +1704,17 @@ fn runs_modal(cx: &mut Context<Desk>, runs: &[JobRun]) -> impl IntoElement {
             }),
         )
         .child(
-            div()
-                .id("job-runs-card")
-                .occlude()
-                .w(px(480.))
-                .max_h(px(640.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_4()
-                .rounded_md()
-                .border_1()
-                .border_color(style::border())
-                .bg(style::canvas())
+            style::dialog("job-runs-card")
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                .child(div().text_sm().child("Runs"))
+                .child(style::title("Runs"))
                 .child(list),
         )
 }
 
 fn run_reply(index: usize, run: &JobRun) -> impl IntoElement {
     if !run.done {
-        return div()
-            .text_xs()
-            .text_color(style::muted())
-            .child("Running.")
-            .into_any_element();
+        return style::meta("Running.").into_any_element();
     }
     let text = if run.response.is_empty() {
         "No response."
@@ -1755,7 +1725,7 @@ fn run_reply(index: usize, run: &JobRun) -> impl IntoElement {
         .flex()
         .flex_col()
         .gap_1()
-        .child(job_label("Response"))
+        .child(style::meta("Response"))
         .child(run_message(index, "reply", text))
         .into_any_element()
 }
@@ -1766,18 +1736,7 @@ fn run_message(index: usize, kind: &'static str, text: &str) -> impl IntoElement
     } else {
         text.lines().collect()
     };
-    let mut body = div()
-        .w_full()
-        .px_2()
-        .py_2()
-        .rounded_md()
-        .border_1()
-        .border_color(style::border())
-        .bg(style::raised())
-        .text_xs()
-        .text_color(style::text())
-        .flex()
-        .flex_col();
+    let mut body = style::code_well().text_xs();
     for (line_index, line) in lines.into_iter().enumerate() {
         let shown = if line.is_empty() {
             " ".to_string()
@@ -1801,15 +1760,7 @@ fn job_modal(cx: &mut Context<Desk>, form: &JobForm, fields: &JobFields) -> impl
     } else {
         "Edit job".into()
     };
-    div()
-        .id("job-modal")
-        .occlude()
-        .absolute()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(rgba(0x000000b0))
+    style::scrim("job-modal")
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|desk, _, _, cx| {
@@ -1818,22 +1769,9 @@ fn job_modal(cx: &mut Context<Desk>, form: &JobForm, fields: &JobFields) -> impl
             }),
         )
         .child(
-            div()
-                .id("job-modal-card")
-                .occlude()
-                .w(px(480.))
-                .max_h(px(640.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_4()
-                .rounded_md()
-                .border_1()
-                .border_color(style::border())
-                .bg(style::canvas())
+            style::dialog("job-modal-card")
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(div().text_sm().child(title))
+                .child(style::title(title))
                 .child(job_form(cx, form, fields)),
         )
 }
@@ -1843,9 +1781,9 @@ fn job_form(cx: &mut Context<Desk>, form: &JobForm, fields: &JobFields) -> impl 
         .flex()
         .flex_col()
         .gap_2()
-        .child(job_label("Name"))
+        .child(style::meta("Name"))
         .child(fields.name.clone())
-        .child(job_label("When"))
+        .child(style::meta("When"))
         .child(job_select(
             cx,
             "job-kind",
@@ -1856,9 +1794,9 @@ fn job_form(cx: &mut Context<Desk>, form: &JobForm, fields: &JobFields) -> impl 
         ));
     body = match form.kind {
         JobKind::Daily | JobKind::Weekdays => body
-            .child(job_label("Time"))
+            .child(style::meta("Time"))
             .child(time_picker(cx, form, fields)),
-        JobKind::Every => body.child(job_label("Interval")).child(job_select(
+        JobKind::Every => body.child(style::meta("Interval")).child(job_select(
             cx,
             "job-every",
             JobMenu::Every,
@@ -1866,14 +1804,9 @@ fn job_form(cx: &mut Context<Desk>, form: &JobForm, fields: &JobFields) -> impl 
             choice_label(&every_choices(), &form.every),
             with_current(every_choices(), &form.every),
         )),
-        JobKind::Hourly => body.child(
-            div()
-                .text_xs()
-                .text_color(style::muted())
-                .child("Runs each hour."),
-        ),
+        JobKind::Hourly => body.child(style::meta("Runs each hour.")),
     };
-    body.child(job_label("Rate"))
+    body.child(style::meta("Rate"))
         .child(job_select(
             cx,
             "job-rate",
@@ -1893,7 +1826,7 @@ fn job_form(cx: &mut Context<Desk>, form: &JobForm, fields: &JobFields) -> impl 
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(job_label("Catch-up"))
+                        .child(style::meta("Catch-up"))
                         .child(job_select(
                             cx,
                             "job-catch-up",
@@ -1910,7 +1843,7 @@ fn job_form(cx: &mut Context<Desk>, form: &JobForm, fields: &JobFields) -> impl 
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(job_label("Overlap"))
+                        .child(style::meta("Overlap"))
                         .child(job_select(
                             cx,
                             "job-overlap",
@@ -1921,25 +1854,27 @@ fn job_form(cx: &mut Context<Desk>, form: &JobForm, fields: &JobFields) -> impl 
                         )),
                 ),
         )
-        .child(job_label("Project"))
+        .child(style::meta("Project"))
         .child(fields.project.clone())
-        .child(job_label("Prompt"))
+        .child(style::meta("Prompt"))
         .child(fields.prompt.clone())
         .child(
             div()
                 .flex()
                 .gap_2()
-                .child(style::menu_row(
-                    "job-save".into(),
-                    "Save".into(),
+                .child(style::button(
+                    "job-save",
+                    "Save",
+                    style::Tone::Primary,
                     cx.listener(|desk, _, _, cx| {
                         desk.save_job(cx);
                         cx.notify();
                     }),
                 ))
-                .child(style::menu_row(
-                    "job-close".into(),
-                    "Close".into(),
+                .child(style::button(
+                    "job-close",
+                    "Close",
+                    style::Tone::Ghost,
                     cx.listener(|desk, _, _, cx| {
                         desk.close_job_form();
                         cx.notify();
@@ -1957,7 +1892,7 @@ fn job_select(
     choices: Vec<(String, String)>,
 ) -> impl IntoElement {
     let shown: SharedString = shown.into();
-    let mut field = div().relative().child(select_face(
+    let mut field = div().relative().child(style::select_face(
         id,
         shown,
         open,
@@ -1995,7 +1930,7 @@ fn job_select(
 fn time_picker(cx: &mut Context<Desk>, form: &JobForm, fields: &JobFields) -> impl IntoElement {
     let shown: SharedString = format!("{:02}:{:02}", form.hour, form.minute).into();
     let open = form.menu == JobMenu::Time;
-    let mut field = div().relative().child(select_face(
+    let mut field = div().relative().child(style::select_face(
         "job-time",
         shown,
         open,
@@ -2033,18 +1968,12 @@ fn time_picker(cx: &mut Context<Desk>, form: &JobForm, fields: &JobFields) -> im
 
 fn float_under(child: impl IntoElement) -> impl IntoElement {
     deferred(
-        div()
+        style::popover()
             .occlude()
             .absolute()
-            .top(px(35.))
+            .top(px(40.))
             .left(px(0.))
             .right(px(0.))
-            .overflow_hidden()
-            .rounded_b_md()
-            .border_1()
-            .border_t_0()
-            .border_color(style::border())
-            .bg(style::canvas())
             .child(child),
     )
 }
@@ -2073,79 +2002,27 @@ fn clock_column(
     for value in 0..count {
         let label: SharedString = format!("{value:02}").into();
         let row_id: SharedString = format!("{id}-{value}").into();
-        let mut row = div()
-            .id(row_id)
-            .flex_shrink_0()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .child(label)
-            .hover(|row| row.bg(style::row_hover()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |desk, _, _, cx| {
-                    desk.set_clock(hour, value);
-                    cx.notify();
-                }),
-            );
-        if value == selected {
-            row = row.bg(style::selected());
-        }
-        list = list.child(row);
+        list = list.child(style::option_row(
+            row_id,
+            label,
+            value == selected,
+            cx.listener(move |desk, _, _, cx| {
+                desk.set_clock(hour, value);
+                cx.notify();
+            }),
+        ));
     }
     let mut column = div()
         .flex_1()
         .min_w(px(0.))
         .flex()
         .flex_col()
-        .child(
-            div()
-                .px_2()
-                .py_1()
-                .text_xs()
-                .text_color(style::muted())
-                .child(title),
-        )
+        .child(style::meta(title))
         .child(list);
     if !hour {
         column = column.border_l_1().border_color(style::border());
     }
     column
-}
-
-fn select_face(
-    id: &'static str,
-    label: SharedString,
-    open: bool,
-    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let mut face = div()
-        .id(id)
-        .w_full()
-        .h(px(36.))
-        .px_3()
-        .flex()
-        .items_center()
-        .justify_between()
-        .border_1()
-        .border_color(style::border())
-        .bg(style::raised())
-        .cursor_pointer()
-        .hover(|style| style.border_color(style::border_hover()))
-        .child(label)
-        .child(div().text_xs().text_color(style::muted()).child("▾"))
-        .on_mouse_down(MouseButton::Left, on_click);
-    if open {
-        face = face.rounded_t_md().rounded_b_none().border_b_0();
-    } else {
-        face = face.rounded_md();
-    }
-    face
-}
-
-fn job_label(text: &'static str) -> impl IntoElement {
-    div().text_xs().text_color(style::muted()).child(text)
 }
 
 struct ClockPick {
@@ -2314,45 +2191,25 @@ fn service_pane(cx: &mut Context<Desk>, services: ServiceView<'_>) -> impl IntoE
         logs,
         trace,
     } = services;
-    let mut pane = div()
-        .id("services")
-        .flex_shrink_0()
+    let mut pane = style::side_block("services")
         .max_h(px(340.))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_2()
-        .pt_2()
-        .border_t_1()
-        .border_color(style::border())
-        .child(div().text_xs().text_color(style::muted()).child("Services"));
+        .child(style::meta("Services"));
     if rows.is_empty() {
-        return pane.child(
-            div()
-                .text_xs()
-                .text_color(style::muted())
-                .child("No services."),
-        );
+        return pane.child(style::meta("No services."));
     }
     for service in rows {
         let id = service.id.clone();
         let name: SharedString = service.name.clone().into();
         let row_id: SharedString = format!("svc-{id}").into();
         let mut item = div().w_full().flex().flex_col().gap_1().child(
-            div()
-                .id(row_id)
+            style::hover_row(row_id)
                 .flex()
                 .items_center()
                 .gap_2()
                 .min_w(px(0.))
-                .py(px(1.))
-                .rounded_md()
                 .text_xs()
-                .cursor_pointer()
-                .hover(|row| row.bg(style::row_hover()))
                 .child(div().flex_1().min_w(px(0.)).truncate().child(name))
-                .child(status_icon(&service.state))
+                .child(style::status_icon(&service.state))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |desk, _, _, cx| {
@@ -2413,58 +2270,6 @@ fn status_kind(state: &str) -> StatusKind {
         "failed" => StatusKind::Failed,
         _ => StatusKind::Unknown,
     }
-}
-
-fn status_icon(state: &str) -> AnyElement {
-    let mark = match status_kind(state) {
-        StatusKind::Running => disc(style::allow(), true),
-        StatusKind::Starting => disc(style::focus_border(), false),
-        StatusKind::Stopped => square(style::muted()),
-        StatusKind::Unhealthy => disc(style::danger(), false),
-        StatusKind::BackingOff => wait_marks(),
-        StatusKind::Failed => div()
-            .text_xs()
-            .text_color(style::danger())
-            .child("×")
-            .into_any_element(),
-        StatusKind::Unknown => disc(style::muted(), false),
-    };
-    div()
-        .w(px(12.))
-        .h(px(12.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(mark)
-        .into_any_element()
-}
-
-fn disc(color: Rgba, filled: bool) -> AnyElement {
-    let mut mark = div().w(px(6.)).h(px(6.)).rounded_full();
-    if filled {
-        mark = mark.bg(color);
-    } else {
-        mark = mark.border_1().border_color(color);
-    }
-    mark.into_any_element()
-}
-
-fn square(color: Rgba) -> AnyElement {
-    div().w(px(6.)).h(px(6.)).bg(color).into_any_element()
-}
-
-fn wait_marks() -> AnyElement {
-    let dot = || div().w(px(2.)).h(px(2.)).rounded_full().bg(style::danger());
-    div()
-        .w(px(8.))
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(dot())
-        .child(dot())
-        .child(dot())
-        .into_any_element()
 }
 
 struct Fault {
@@ -2566,7 +2371,6 @@ fn fault_row(cx: &mut Context<Desk>, id: &str, logs: &str, open: bool) -> AnyEle
             div()
                 .id(SharedString::from(format!("fault-{id}")))
                 .py(px(1.))
-                .rounded_md()
                 .text_xs()
                 .text_color(style::muted())
                 .cursor_pointer()
@@ -2602,66 +2406,77 @@ fn resize_handle() -> impl IntoElement {
     style::resize_bar().on_drag(RailDrag, |_: &RailDrag, _, _, cx| cx.new(|_| DragGhost))
 }
 
-fn thread_tab(title: SharedString) -> impl IntoElement {
+/// Thread title, the style guide, and the new-chat icon.
+fn thread_head(cx: &mut Context<Desk>, title: SharedString, guide: bool) -> Div {
+    let guide_label: SharedString = if guide { "Chat".into() } else { "Style".into() };
     div()
-        .h(px(36.))
-        .flex_shrink_0()
-        .flex()
-        .items_end()
-        .px_3()
-        .bg(style::canvas())
-        .border_b_1()
-        .border_color(style::border())
-        .child(
-            div()
-                .mb(px(-1.))
-                .max_w(px(480.))
-                .px_3()
-                .pt_2()
-                .pb_2()
-                .border_b_2()
-                .border_color(style::focus_border())
-                .text_sm()
-                .text_color(style::text())
-                .child(div().truncate().child(title)),
-        )
-}
-
-fn status_bar(
-    status: SharedString,
-    model: SharedString,
-    thinking: SharedString,
-) -> impl IntoElement {
-    div()
-        .h(px(28.))
+        .h(style::bar())
+        .min_h(style::bar())
+        .max_h(style::bar())
         .w_full()
         .flex_shrink_0()
-        .px_3()
+        .overflow_hidden()
         .flex()
         .items_center()
-        .justify_between()
-        .gap_3()
-        .bg(style::window())
-        .border_t_1()
+        .border_b_1()
         .border_color(style::border())
-        .text_xs()
-        .text_color(style::muted())
-        .child(div().min_w(px(0.)).flex_1().truncate().child(status))
-        .child(
-            div()
-                .flex_shrink_0()
+        .child(center_row(
+            thread_column()
                 .flex()
                 .items_center()
-                .gap_3()
-                .child(model)
-                .child(thinking),
-        )
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_sm()
+                        .text_color(style::text())
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(style::text_line(
+                            "style-guide".into(),
+                            guide_label,
+                            cx.listener(|desk, _, _, cx| {
+                                desk.guide = !desk.guide;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(style::icon_button(
+                            "new-chat",
+                            "+",
+                            false,
+                            cx.listener(|desk, _, _, cx| {
+                                desk.open_thread(None);
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        ))
+}
+
+/// Row that centers the thread column in the pane.
+fn center_row(child: impl IntoElement) -> Div {
+    div().w_full().flex().justify_center().child(child)
+}
+
+/// Thread column. It is at most [`style::column`] wide and it shrinks with the pane.
+fn thread_column() -> Div {
+    div().w(style::column()).max_w_full().min_w(px(0.))
 }
 
 struct PanelState {
     model: SharedString,
     thinking: SharedString,
     menu: Menu,
+    names: Vec<String>,
     ready: bool,
     focused: bool,
 }
@@ -2669,136 +2484,167 @@ struct PanelState {
 fn input_panel(
     cx: &mut Context<Desk>,
     composer: Entity<Composer>,
+    query: Entity<Composer>,
     state: PanelState,
 ) -> impl IntoElement {
     let PanelState {
         model,
         thinking,
         menu,
+        names,
         ready,
         focused,
     } = state;
-    let border = if focused {
-        style::focus_border()
-    } else {
-        style::border()
-    };
-    let mut panel = div()
-        .relative()
-        .mx_4()
-        .mb_3()
-        .rounded_md()
-        .border_1()
-        .border_color(border)
-        .bg(style::raised())
+    let toolbar = div()
+        .px_2()
+        .pb_2()
         .flex()
-        .flex_col()
-        .child(composer)
+        .items_center()
+        .justify_between()
         .child(
             div()
-                .px_2()
-                .pb_2()
                 .flex()
                 .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(style::icon_button(
-                            "add-context",
-                            "+",
-                            false,
-                            cx.listener(|desk, _, window, cx| {
-                                desk.add_context(window, cx);
-                            }),
-                        ))
-                        .child(style::icon_button(
-                            "insert-slash",
-                            "○",
-                            false,
-                            cx.listener(|desk, _, window, cx| {
-                                desk.insert_slash(window, cx);
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(style::tool_chip(
-                            "model-chip",
-                            model.clone(),
-                            menu == Menu::Models,
-                            cx.listener(|desk, _, _, cx| {
-                                desk.toggle_menu(Menu::Models);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(style::tool_chip(
-                            "thinking-chip",
-                            thinking.clone(),
-                            menu == Menu::Thinking,
-                            cx.listener(|desk, _, _, cx| {
-                                desk.toggle_menu(Menu::Thinking);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(style::icon_button(
-                            "send-prompt",
-                            "▶",
-                            ready,
-                            cx.listener(|desk, _, _, cx| {
-                                desk.send_draft(cx);
-                            }),
-                        )),
-                ),
+                .gap_1()
+                .child(style::icon_button(
+                    "add-context",
+                    "+",
+                    false,
+                    cx.listener(|desk, _, window, cx| {
+                        desk.add_context(window, cx);
+                    }),
+                ))
+                .child(style::icon_button(
+                    "insert-slash",
+                    "○",
+                    false,
+                    cx.listener(|desk, _, window, cx| {
+                        desk.insert_slash(window, cx);
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(style::tool_chip(
+                    "model-chip",
+                    model.clone(),
+                    menu == Menu::Models,
+                    cx.listener(|desk, _, window, cx| {
+                        desk.toggle_menu(Menu::Models, window, cx);
+                        cx.notify();
+                    }),
+                ))
+                .child(style::tool_chip(
+                    "thinking-chip",
+                    thinking.clone(),
+                    menu == Menu::Thinking,
+                    cx.listener(|desk, _, window, cx| {
+                        desk.toggle_menu(Menu::Thinking, window, cx);
+                        cx.notify();
+                    }),
+                ))
+                .child(style::icon_button(
+                    "send-prompt",
+                    "▶",
+                    ready,
+                    cx.listener(|desk, _, _, cx| {
+                        desk.send_draft(cx);
+                    }),
+                )),
         );
-    if !focused {
-        panel = panel.hover(|refine| refine.border_color(style::border_hover()));
+    let mut card = style::composer_card(focused).child(composer).child(toolbar);
+    if menu != Menu::Closed {
+        card = card.child(flyout(cx, menu == Menu::Thinking, names, query));
+    } else {
+        let _ = (names, query);
     }
-    panel
+    div()
+        .w_full()
+        .pt_2()
+        .pb_3()
+        .flex()
+        .justify_center()
+        .child(thread_column().child(card))
 }
 
-fn flyout(cx: &mut Context<Desk>, thinking: bool, names: Vec<String>) -> impl IntoElement {
-    let mut menu = div()
-        .id("flyout")
-        .occlude()
-        .absolute()
-        .bottom(px(132.))
-        .right(px(24.))
-        .w(px(360.))
+fn flyout(
+    cx: &mut Context<Desk>,
+    thinking: bool,
+    names: Vec<String>,
+    query: Entity<Composer>,
+) -> impl IntoElement {
+    let mut list = div()
+        .id("flyout-list")
+        .w_full()
         .max_h(px(240.))
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap_1()
-        .p_2()
-        .rounded_md()
-        .border_1()
-        .border_color(style::border())
-        .bg(style::raised());
+        .p_1();
+    if names.is_empty() {
+        list = list.child(div().px_2().py_1().child(style::meta("No matches.")));
+    }
     for name in names {
         let picked = name.clone();
         let label: SharedString = name.clone().into();
         let row_id: SharedString =
             format!("{}-{name}", if thinking { "level" } else { "model" }).into();
-        menu = menu.child(style::menu_row(
+        list = list.child(style::menu_row(
             row_id,
             label,
-            cx.listener(move |desk, _, _, cx| {
+            cx.listener(move |desk, _, window, cx| {
                 if thinking {
                     desk.choose_thinking(picked.clone());
                 } else {
                     desk.choose_model(picked.clone());
                 }
+                desk.clear_menu_query(cx);
+                desk.composer.read(cx).focus(window);
                 cx.notify();
             }),
         ));
     }
-    menu
+    deferred(
+        style::popover()
+            .id("flyout")
+            .occlude()
+            .absolute()
+            .bottom_full()
+            .left(px(0.))
+            .right(px(0.))
+            .mb_1()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .h(style::bar())
+                    .min_h(style::bar())
+                    .max_h(style::bar())
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(style::border())
+                    .child(style::search_mark())
+                    .child(div().flex_1().min_w(px(0.)).h_full().child(query)),
+            )
+            .child(list),
+    )
+}
+
+fn menu_hits(names: &[String], query: &str) -> Vec<String> {
+    let needle = query.trim().to_lowercase();
+    names
+        .iter()
+        .filter(|name| needle.is_empty() || name.to_lowercase().contains(&needle))
+        .cloned()
+        .collect()
 }
 
 fn shown_levels(levels: &[String]) -> Vec<String> {
@@ -2812,9 +2658,8 @@ fn shown_levels(levels: &[String]) -> Vec<String> {
 }
 
 fn rail_width_at(x: f32) -> f32 {
-    let gutter = f32::from(style::gutter());
-    let handle_half = gutter / 2.;
-    (x - gutter - handle_half).clamp(RAIL_MIN, RAIL_MAX)
+    let handle_half = f32::from(style::gutter()) / 2.;
+    (x - handle_half).clamp(RAIL_MIN, RAIL_MAX)
 }
 
 const TOOL_DELAY: u8 = 2;
@@ -2928,52 +2773,22 @@ fn tool_menu(
     shown: usize,
     open: bool,
 ) -> AnyElement {
-    let label = items.get(shown).map(String::as_str).unwrap_or("");
+    let _ = shown;
     let mark = if open { "▾" } else { "▸" };
-    let caption: SharedString = format!("{mark}  {}", tool_caption(label, items.len())).into();
-    let mut column = div().flex().flex_col().gap_1().child(
-        div()
-            .id(SharedString::from(format!("tool-head-{start}")))
-            .max_w(px(640.))
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(style::chip())
-            .text_sm()
-            .text_color(style::muted())
-            .cursor_pointer()
-            .hover(|row| row.bg(style::row_hover()).text_color(style::text()))
-            .child(div().truncate().child(caption))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |desk, _, _, cx| {
-                    desk.toggle_tools(start);
-                    cx.notify();
-                }),
-            ),
-    );
-    if open {
-        let mut list = div()
-            .id(SharedString::from(format!("tool-list-{start}")))
-            .max_h(px(220.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .pl_3();
-        for text in items {
-            list = list.child(
-                div()
-                    .text_sm()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(style::chip())
-                    .text_color(style::muted())
-                    .child(text.to_string()),
-            );
-        }
-        column = column.child(list);
+    let mut column = div().w_full().flex().flex_col().gap_2();
+    for (index, text) in items.iter().enumerate() {
+        let caption: SharedString = format!("{mark}  {text}").into();
+        column = column.child(
+            style::quiet_line(SharedString::from(format!("tool-head-{start}-{index}")))
+                .child(caption)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |desk, _, _, cx| {
+                        desk.toggle_tools(start);
+                        cx.notify();
+                    }),
+                ),
+        );
     }
     column.into_any_element()
 }
@@ -3063,18 +2878,11 @@ fn agent_board(
         let toggle_name = name.clone();
         let summary: SharedString = agent.summary.clone().into();
         column = column.child(
-            div()
-                .id(SharedString::from(format!("agent-{start}-{name}")))
+            style::hover_row(SharedString::from(format!("agent-{start}-{name}")))
                 .flex()
                 .items_center()
                 .gap_2()
-                .max_w(px(640.))
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(style::chip())
-                .cursor_pointer()
-                .hover(|row| row.bg(style::row_hover()))
+                .w_full()
                 .child(
                     div()
                         .flex_shrink_0()
@@ -3112,12 +2920,9 @@ fn agent_board(
                 list = list.child(
                     div()
                         .text_sm()
-                        .px_2()
                         .py_1()
-                        .rounded_md()
-                        .bg(style::chip())
                         .text_color(style::muted())
-                        .child(text.clone()),
+                        .child(format!("▸  {text}")),
                 );
             }
             column = column.child(list);
@@ -3129,34 +2934,13 @@ fn agent_board(
 fn tool_card(cx: &mut Context<Desk>, card: &ToolCard, open: bool) -> AnyElement {
     let mark = if open { "▾" } else { "▸" };
     let id = card.id.clone();
-    let mut column = div()
-        .w_full()
-        .max_w(px(640.))
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap_1();
-    if open {
-        column = column
-            .rounded_md()
-            .border_1()
-            .border_color(style::border())
-            .bg(style::canvas())
-            .p_1();
-    }
+    let mut column = if open {
+        style::panel()
+    } else {
+        div().w_full().min_w(px(0.)).flex().flex_col().gap_1()
+    };
     column = column.child(
-        div()
-            .id(SharedString::from(format!("tool-card-{id}")))
-            .w_full()
-            .min_w(px(0.))
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(style::chip())
-            .text_sm()
-            .text_color(style::text())
-            .cursor_pointer()
-            .hover(|row| row.bg(style::row_hover()))
+        style::quiet_line(SharedString::from(format!("tool-card-{id}")))
             .child(
                 div()
                     .w_full()
@@ -3181,20 +2965,11 @@ fn tool_card(cx: &mut Context<Desk>, card: &ToolCard, open: bool) -> AnyElement 
 
 fn tool_section(card_id: &str, kind: &str, label: &str, text: &str) -> AnyElement {
     let lines = tool_text_lines(text);
-    let mut body = div()
+    let mut body = style::code_well()
         .id(SharedString::from(format!("tool-{kind}-{card_id}")))
-        .w_full()
-        .min_w(px(0.))
         .max_h(px(180.))
         .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .rounded_md()
-        .bg(style::chip())
-        .px_2()
-        .py_1()
-        .text_xs()
-        .text_color(style::text());
+        .text_xs();
     for (index, line) in lines.iter().enumerate() {
         body = body.child(
             div()
@@ -3214,12 +2989,7 @@ fn tool_section(card_id: &str, kind: &str, label: &str, text: &str) -> AnyElemen
         .flex_col()
         .gap_1()
         .px_1()
-        .child(
-            div()
-                .text_xs()
-                .text_color(style::muted())
-                .child(label.to_string()),
-        )
+        .child(style::meta(label.to_string()))
         .child(body)
         .into_any_element()
 }
@@ -3255,12 +3025,16 @@ fn tool_caption(text: &str, count: usize) -> String {
 fn draw_entry(entry: &Entry) -> AnyElement {
     match entry {
         Entry::User(text) => div()
-            .max_w(px(560.))
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(style::chip())
-            .child(text.clone())
+            .w_full()
+            .flex()
+            .justify_end()
+            .child(
+                style::bubble().children(
+                    tool_text_lines(text)
+                        .into_iter()
+                        .map(|line| div().child(line)),
+                ),
+            )
             .into_any_element(),
         Entry::Note(text) => div()
             .text_sm()
@@ -3270,6 +3044,7 @@ fn draw_entry(entry: &Entry) -> AnyElement {
         Entry::Reply(source) => markdown::view(source).into_any_element(),
         Entry::Thinking(text) => div()
             .text_sm()
+            .italic()
             .text_color(style::muted())
             .flex()
             .flex_col()
@@ -3277,13 +3052,10 @@ fn draw_entry(entry: &Entry) -> AnyElement {
             .children(text.lines().map(|line| div().child(line.to_string())))
             .into_any_element(),
         Entry::Tool(card) => div()
+            .w_full()
             .text_sm()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(style::chip())
             .text_color(style::muted())
-            .child(card.title.clone())
+            .child(format!("▸  {}", card.title))
             .into_any_element(),
     }
 }
@@ -3773,8 +3545,8 @@ mod tests {
 
     use super::{
         Block, Entry, JobForm, JobKind, JobMenu, StatusKind, ToolFace, agent_rows, append_reply,
-        append_thinking, clock_from, describe, fault_from, plain_tool, rail_width_at, shown_levels,
-        status_kind, tool_caption, tool_text_lines, transcript_blocks, when_text,
+        append_thinking, clock_from, describe, fault_from, menu_hits, plain_tool, rail_width_at,
+        shown_levels, status_kind, tool_caption, tool_text_lines, transcript_blocks, when_text,
     };
     use crate::style;
 
@@ -3982,6 +3754,17 @@ Traceback (most recent call last):
     }
 
     #[test]
+    fn a_menu_search_keeps_matching_names() {
+        let names = vec![
+            "openrouter:deepseek/deepseek-v4.1-flash".to_string(),
+            "typesafe:jev-latest".to_string(),
+        ];
+        let hits = menu_hits(&names, "Jev");
+        assert_eq!(hits, vec!["typesafe:jev-latest".to_string()]);
+        assert_eq!(menu_hits(&names, "  ").len(), 2);
+    }
+
+    #[test]
     fn a_tool_ask_shows_its_name() -> Result<(), String> {
         let request = PermissionRequest {
             id: RequestId::new("ask").map_err(|error| error.to_string())?,
@@ -3999,7 +3782,7 @@ Traceback (most recent call last):
 
     #[test]
     fn a_drag_stays_inside_the_rail_limits() -> Result<(), String> {
-        let tracked = 240. + f32::from(style::gutter()) * 1.5;
+        let tracked = 240. + f32::from(style::gutter()) / 2.;
         if rail_width_at(10.) != 180.
             || rail_width_at(900.) != 480.
             || rail_width_at(tracked) != 240.

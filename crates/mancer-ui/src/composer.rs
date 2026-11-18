@@ -21,6 +21,7 @@ pub struct Composer {
     text: String,
     placeholder: SharedString,
     compact: bool,
+    boxed: bool,
     selected: Range<usize>,
     marked: Option<Range<usize>>,
     rows: Vec<LaidRow>,
@@ -45,24 +46,30 @@ impl Composer {
         Self::field(
             "Message mancer — @ to include context, / for commands",
             false,
+            false,
             cx,
         )
     }
 
     pub fn search(cx: &mut Context<Self>) -> Self {
-        Self::field("Search threads...", true, cx)
+        Self::field("Search threads...", true, false, cx)
+    }
+
+    pub fn query(cx: &mut Context<Self>) -> Self {
+        Self::field("Search...", true, false, cx)
     }
 
     pub fn line(placeholder: &str, cx: &mut Context<Self>) -> Self {
-        Self::field(placeholder, true, cx)
+        Self::field(placeholder, true, true, cx)
     }
 
-    fn field(placeholder: &str, compact: bool, cx: &mut Context<Self>) -> Self {
+    fn field(placeholder: &str, compact: bool, boxed: bool, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
             text: String::new(),
             placeholder: placeholder.to_string().into(),
             compact,
+            boxed,
             selected: 0..0,
             marked: None,
             rows: Vec::new(),
@@ -222,26 +229,31 @@ impl Render for Composer {
             .track_focus(&self.focus)
             .w_full()
             .cursor(CursorStyle::IBeam)
-            .text_color(style::text());
-        if self.compact {
+            .text_color(style::input_text());
+        if self.compact && self.boxed {
             let border = if focused {
                 style::focus_border()
             } else {
                 style::border()
             };
             field = field
-                .min_h(px(32.))
+                .h(style::bar())
+                .min_h(style::bar())
+                .max_h(style::bar())
                 .px_3()
-                .py_2()
+                .flex()
+                .items_center()
+                .rounded(px(8.))
                 .bg(style::raised())
                 .border_1()
-                .border_color(border)
-                .rounded_md();
+                .border_color(border);
             if !focused {
                 field = field.hover(|refine| refine.border_color(style::border_hover()));
             }
+        } else if self.compact {
+            field = field.h_full().flex().items_center();
         } else {
-            field = field.min_h(px(72.)).px_3().pt_3().pb_1();
+            field = field.min_h(px(72.)).px_4().pt_3().pb_2();
         }
         field
             .on_action(cx.listener(Self::submit))
@@ -471,7 +483,7 @@ impl Element for FieldElement {
                 placeholder,
                 font.clone(),
                 font_size,
-                style::muted().into(),
+                style::placeholder().into(),
             )]
         } else {
             visible_lines(&composer.text, cursor)
@@ -483,7 +495,7 @@ impl Element for FieldElement {
                         line.into(),
                         font.clone(),
                         font_size,
-                        style::text().into(),
+                        style::input_text().into(),
                     )
                 })
                 .collect()
@@ -503,7 +515,7 @@ impl Element for FieldElement {
                     point(bounds.left() + x, bounds.top() + line_height * row),
                     size(px(1.5), line_height),
                 ),
-                style::text(),
+                style::input_text(),
             ))
         } else {
             None

@@ -46,6 +46,8 @@ fn draw_block(block: Block) -> gpui::AnyElement {
         Block::Paragraph(text) => lines(&text).into_any_element(),
         Block::Quote(text) => lines(&text)
             .pl_3()
+            .border_l_2()
+            .border_color(style::focus_border())
             .text_color(style::muted())
             .into_any_element(),
         Block::Bullet(items) => list(items, false).into_any_element(),
@@ -92,16 +94,7 @@ fn list(items: Vec<String>, ordered: bool) -> gpui::Div {
 }
 
 fn code_block(text: &str) -> gpui::Div {
-    let mut column = div()
-        .w_full()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(style::raised())
-        .text_color(style::text())
-        .text_sm()
-        .flex()
-        .flex_col();
+    let mut column = style::code_well().text_sm();
     let body = if text.is_empty() { " " } else { text };
     for line in body.split('\n') {
         let shown: SharedString = if line.is_empty() {
