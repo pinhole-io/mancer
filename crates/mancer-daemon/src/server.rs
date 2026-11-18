@@ -2305,7 +2305,7 @@ mod tests {
 
     use super::{
         DYNAMIC_PROMPT_BYTES, DeskCall, Hub, choose_context, dynamic_context, memory_preamble,
-        permission_title, shown_preview,
+        open_folder, permission_title, shown_preview,
     };
     use harn::runtime::ToolAsk;
     use mancer_lua::{InMemoryStore, MemoryStore};
@@ -2375,7 +2375,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn a_new_thread_uses_a_directory_and_rejects_the_root() {
         let project = std::env::temp_dir();
         let opened = open_folder(&project, None, None).expect("project");
@@ -2386,6 +2385,7 @@ mod tests {
         assert!(open_folder(&project, None, Some("/no/such/mancer-folder")).is_err());
     }
 
+    #[test]
     fn a_delete_keeps_the_open_agent() {
         let open = DeskCall::Open {
             agent: Some("claude-code".to_string()),

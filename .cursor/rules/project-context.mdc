@@ -25,6 +25,7 @@ Chief-of-staff slice at `projects/mancer/`.
 - The socket opens before external agents finish starting. A slow agent does not delay the window.
 - A missing `claude-agent-acp` or `codex-acp` is installed with `npm`. The page does not store API keys.
 - Cursor CLI runs as `agent acp`. Log in with `agent login`. Mancer does not install that program.
+- `session/delete` is sent only when the agent advertises `sessionCapabilities.delete`. Otherwise Mancer drops the thread from its list.
 - A thread folder is an absolute directory the user picks. The daemon rejects a missing path, a file, and the filesystem root. An existing thread keeps the folder it was created in.
 
 ## Lua

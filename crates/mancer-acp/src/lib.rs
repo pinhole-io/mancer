@@ -3,6 +3,7 @@
 //! The client advertises permission requests. It does not advertise file or
 //! terminal capabilities.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -263,6 +264,10 @@ struct FeedBox {
 struct OpenSession {
     id: Option<SessionId>,
     options: Vec<agent_client_protocol::v1::schema::SessionConfigOption>,
+    /// The agent advertised `sessionCapabilities.delete` at initialize.
+    delete: bool,
+    /// Session ids removed here after the agent refused `session/delete`.
+    dropped: HashSet<String>,
 }
 
 async fn drive<F>(
@@ -333,6 +338,8 @@ where
             let mut open = OpenSession {
                 id: None,
                 options: Vec::new(),
+                delete: supports_delete(&started.agent_capabilities),
+                dropped: HashSet::new(),
             };
             while let Some(work) = jobs.recv().await {
                 match work {
@@ -390,6 +397,7 @@ async fn desk_op(
             let sessions = list_sessions(connection, cwd).await?;
             let threads = sessions
                 .into_iter()
+                .filter(|session| !open.dropped.contains(session.session_id.0.as_ref()))
                 .map(|session| AcpThread {
                     id: session.session_id.0.to_string(),
                     preview: session.title.unwrap_or_else(|| "New thread".to_string()),
@@ -584,20 +592,30 @@ async fn delete_thread(
         .id
         .as_ref()
         .is_some_and(|session| session.0.as_ref() == id);
-    connection
+    if !open.delete {
+        return Ok(forget_thread(open, id, active));
+    }
+    let deleted = connection
         .send_request(DeleteSessionRequest::new(SessionId::new(id)))
         .block_task()
-        .await
-        .map_err(acp_message)?;
+        .await;
+    if let Err(error) = deleted {
+        if !unsupported_method(&error) {
+            return Err(acp_message(error));
+        }
+        return Ok(forget_thread(open, id, active));
+    }
+    open.dropped.insert(id.to_string());
     if !active {
         return Ok(None);
     }
     open.id = None;
     open.options.clear();
     let sessions = list_sessions(connection, cwd).await?;
-    let next = sessions
-        .into_iter()
-        .find(|session| session.session_id.0.as_ref() != id);
+    let next = sessions.into_iter().find(|session| {
+        let session_id = session.session_id.0.as_ref();
+        session_id != id && !open.dropped.contains(session_id)
+    });
     let Some(session) = next else {
         return Ok(None);
     };
@@ -788,6 +806,23 @@ fn acp_message(error: impl ToString) -> AcpError {
     AcpError::Message(error.to_string())
 }
 
+fn forget_thread(open: &mut OpenSession, id: &str, active: bool) -> Option<AcpOpened> {
+    open.dropped.insert(id.to_string());
+    if active {
+        open.id = None;
+        open.options.clear();
+    }
+    None
+}
+
+fn supports_delete(capabilities: &agent_client_protocol::v1::schema::AgentCapabilities) -> bool {
+    capabilities.session_capabilities.delete.is_some()
+}
+
+fn unsupported_method(error: &agent_client_protocol::Error) -> bool {
+    error.code == agent_client_protocol::ErrorCode::METHOD_NOT_FOUND
+}
+
 /// Cursor CLI advertises this method from `agent acp`.
 fn offers_cursor_login(methods: &[AuthMethod]) -> bool {
     methods.iter().any(|method| {
@@ -797,8 +832,11 @@ fn offers_cursor_login(methods: &[AuthMethod]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::offers_cursor_login;
-    use agent_client_protocol::v1::schema::{AuthMethod, AuthMethodAgent};
+    use super::{offers_cursor_login, supports_delete, unsupported_method};
+    use agent_client_protocol::v1::schema::{
+        AgentCapabilities, AuthMethod, AuthMethodAgent, SessionCapabilities,
+        SessionDeleteCapabilities,
+    };
 
     #[test]
     fn cursor_login_is_the_only_auth_call() {
@@ -807,5 +845,24 @@ mod tests {
         assert!(offers_cursor_login(&[cursor]));
         assert!(!offers_cursor_login(&[other]));
         assert!(!offers_cursor_login(&[]));
+    }
+
+    #[test]
+    fn a_missing_delete_capability_stays_local() {
+        assert!(!supports_delete(&AgentCapabilities::new()));
+        let advertised = AgentCapabilities::new().session_capabilities(
+            SessionCapabilities::new().delete(SessionDeleteCapabilities::new()),
+        );
+        assert!(supports_delete(&advertised));
+    }
+
+    #[test]
+    fn a_method_not_found_stays_local() {
+        assert!(unsupported_method(
+            &agent_client_protocol::Error::method_not_found()
+        ));
+        assert!(!unsupported_method(
+            &agent_client_protocol::Error::internal_error()
+        ));
     }
 }
