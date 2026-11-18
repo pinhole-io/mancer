@@ -2,9 +2,6 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const MAX_LINES: usize = 8;
-const MAX_BYTES: usize = 2048;
-
 pub trait MemoryStore: Send + Sync {
     fn recall(&self, session: &str, prompt: &str) -> String;
     fn ingest(&self, session: &str, transcript: &str);
@@ -31,9 +28,9 @@ impl InMemoryStore {
         self.writes.load(Ordering::Relaxed)
     }
 
-    /// The next `recall` for `session` returns `context`.
+    /// The next `recall` for `session` returns `context` once.
     ///
-    /// Porque chooses this text. The line list is the fallback.
+    /// Porque chooses this text. A later recall stays empty.
     pub fn prime(&self, session: &str, context: &str) {
         let trimmed = context.trim();
         if trimmed.is_empty() {
@@ -46,14 +43,7 @@ impl InMemoryStore {
 impl MemoryStore for InMemoryStore {
     fn recall(&self, session: &str, prompt: &str) -> String {
         let _ = prompt;
-        if let Some(context) = lock(&self.primed).remove(session) {
-            return context;
-        }
-        let sessions = lock(&self.sessions);
-        let Some(lines) = sessions.get(session) else {
-            return String::new();
-        };
-        recent(lines)
+        lock(&self.primed).remove(session).unwrap_or_default()
     }
 
     fn ingest(&self, session: &str, transcript: &str) {
@@ -74,26 +64,6 @@ impl MemoryStore for InMemoryStore {
     }
 }
 
-fn recent(lines: &[String]) -> String {
-    let start = lines.len().saturating_sub(MAX_LINES);
-    let mut out = String::new();
-    for line in &lines[start..] {
-        if out.len() >= MAX_BYTES {
-            break;
-        }
-        push_line(&mut out, line);
-    }
-    out
-}
-
-fn push_line(out: &mut String, line: &str) {
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    let room = MAX_BYTES.saturating_sub(out.len());
-    out.extend(line.chars().take(room));
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
@@ -103,17 +73,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recall_returns_the_latest_lines() {
+    fn recall_without_a_prime_is_empty() {
         let store = InMemoryStore::default();
         store.ingest("s", "the invoice export is broken\nunrelated note");
-        assert_eq!(
-            store.recall("s", "zz"),
-            "the invoice export is broken\nunrelated note"
-        );
+        assert_eq!(store.writes(), 1);
+        assert_eq!(store.recall("s", "zz"), "");
     }
 
     #[test]
-    fn prime_replaces_the_latest_lines() {
+    fn prime_is_returned_once() {
         let store = InMemoryStore::default();
         store.ingest("s", "the invoice export is broken");
         store.prime("s", "### Retrieved memory and goals\nNick");
@@ -121,6 +89,6 @@ mod tests {
             store.recall("s", "whats my name"),
             "### Retrieved memory and goals\nNick"
         );
-        assert_eq!(store.recall("s", "again"), "the invoice export is broken");
+        assert_eq!(store.recall("s", "again"), "");
     }
 }

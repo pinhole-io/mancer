@@ -186,6 +186,8 @@ pub struct OpenedThread {
     pub thinking: String,
     #[serde(default)]
     pub levels: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
     pub lines: Vec<TranscriptLine>,
     #[serde(default)]
     pub agent: String,

@@ -195,11 +195,19 @@ pub fn thread_row(
                 .h_full()
                 .flex()
                 .items_center()
+                .gap_2()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, on_open)
-                .child(div().text_sm().truncate().child(title)),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_sm()
+                        .truncate()
+                        .child(title),
+                )
+                .child(div().flex_none().text_xs().text_color(muted()).child(age)),
         )
-        .child(div().flex_none().text_xs().text_color(muted()).child(age))
         .child(quiet_delete(delete_id, on_delete))
 }
 

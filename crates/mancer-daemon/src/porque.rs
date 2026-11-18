@@ -24,7 +24,7 @@ pub(crate) async fn choose(
 ) -> Option<TurnContextPacket> {
     let session_id = session_id(session);
     engine
-        .ensure_session(session_id, serde_json::json!({ "mancer_session": session }))
+        .ensure_session(session_id, serde_json::json!({ "mancer_thread": session }))
         .await
         .ok()?;
     engine
@@ -48,4 +48,17 @@ pub(crate) async fn store(
 
 fn session_id(session: &str) -> Uuid {
     Uuid::new_v5(&MANCER_PORQUE_NAMESPACE, session.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_id;
+
+    #[test]
+    fn each_thread_keeps_its_own_session() {
+        let one = session_id("thread-a");
+        let two = session_id("thread-b");
+        assert_ne!(one, two);
+        assert_eq!(session_id("thread-a"), one);
+    }
 }

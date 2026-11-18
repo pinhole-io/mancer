@@ -15,9 +15,8 @@ use mancer_lua::{InMemoryStore, MemoryStore, Outcome, Reload, Runtime, UpdateEff
 use mancer_protocol::{
     CODE_INTERNAL, CODE_NO_PERMISSION, CODE_NO_SESSION, CODE_PARAMS, CODE_SESSION_OPEN, CODE_TURN,
     ClientFrame, Decision, MemoryMarker, PermissionRequest, ProtocolError, RequestId, ServerNotice,
-    SessionId, ToolKind, cap, chmod_socket, decode_client_frame,
-    encode_error, encode_event, encode_result, mcp_socket_path, prepare_socket_dir, read_frame,
-    write_frame,
+    SessionId, ToolKind, cap, chmod_socket, decode_client_frame, encode_error, encode_event,
+    encode_result, mcp_socket_path, prepare_socket_dir, read_frame, write_frame,
 };
 use porque::turn::{TurnContextPacket, TurnEngine};
 use tokio::runtime::Handle;
@@ -59,7 +58,8 @@ async fn listen(
     )?);
     let (specs, from_cli) = agents::resolve_specs(&settings.agent, lua.agents()?);
     let project = settings.project.clone();
-    let hub = Arc::new(Hub::new(project.clone()));
+    let titles = Arc::new(crate::titles::Titles::open(settings.config_dir.as_deref()));
+    let hub = Arc::new(Hub::new(project.clone(), titles));
     let on_permission = Arc::new({
         let lua = Arc::clone(&lua);
         let hub = Arc::clone(&hub);
@@ -740,7 +740,7 @@ impl DeskCall {
     fn blocks(&self) -> bool {
         matches!(
             self,
-            Self::Open { .. } | Self::Model(_) | Self::Thinking(_) | Self::Delete { .. }
+            Self::Model(_) | Self::Thinking(_) | Self::Delete { .. }
         )
     }
 }
@@ -757,6 +757,11 @@ fn desk(
         hub.send_error(Some(id), code, message);
         return;
     }
+    let open_seq = if call.sets_open_agent() {
+        Some(hub.begin_open())
+    } else {
+        None
+    };
     let hub = Arc::clone(hub);
     let worker = Arc::clone(&hub);
     let roster = Arc::clone(roster);
@@ -764,7 +769,7 @@ fn desk(
     let spawned = std::thread::Builder::new()
         .name("mancer-desk".to_string())
         .spawn(move || {
-            let result = run_desk_call(&worker, &roster, &turn_runtime, call);
+            let result = run_desk_call(&worker, &roster, &turn_runtime, call, open_seq);
             match result {
                 Ok(value) => worker.send_result(id, &value),
                 Err(message) => worker.send_error(Some(id), CODE_TURN, &message),
@@ -780,10 +785,11 @@ fn run_desk_call(
     roster: &Mutex<Roster>,
     turn_runtime: &Handle,
     call: DeskCall,
+    open_seq: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     agents::wait_boot(roster);
     if matches!(call, DeskCall::Threads) {
-        return merged_threads(roster, turn_runtime);
+        return merged_threads(roster, turn_runtime, &hub.titles);
     }
     let requested = match &call {
         DeskCall::Open { agent, .. } | DeskCall::Delete { agent, .. } => agent.clone(),
@@ -794,13 +800,17 @@ fn run_desk_call(
         DeskCall::Threads => None,
     };
     let (name, brain) = lock(roster).brain_for(requested.as_deref())?;
-    let note = call.sets_open_agent();
-    let value = match brain.as_ref() {
+    let mut value = match brain.as_ref() {
         Brain::Acp(agent) => acp_value(agent, &hub.project, &name, call)?,
         Brain::Harn(_) => turn_runtime.block_on(harn_value(&brain, &name, call))?,
     };
-    if note {
-        hub.note_open_agent(name);
+    if let Some(seq) = open_seq {
+        if hub.turn_busy() {
+            crate::titles::use_saved(&hub.titles, &name, &mut value);
+        } else {
+            crate::titles::apply(&hub.titles, turn_runtime, &name, &mut value);
+        }
+        hub.finish_open(seq, name);
     }
     Ok(value)
 }
@@ -808,6 +818,7 @@ fn run_desk_call(
 fn merged_threads(
     roster: &Mutex<Roster>,
     turn_runtime: &Handle,
+    titles: &crate::titles::Titles,
 ) -> Result<serde_json::Value, String> {
     let running = lock(roster).running();
     let mut rows = Vec::new();
@@ -816,7 +827,7 @@ fn merged_threads(
             Brain::Acp(agent) => match agent.threads() {
                 Ok(rows) => rows
                     .into_iter()
-                    .map(|row| (row.id, row.preview, row.updated_at))
+                    .map(|row| (row.id, shown_preview(&row.preview), row.updated_at))
                     .collect::<Vec<_>>(),
                 Err(_) => continue,
             },
@@ -829,11 +840,12 @@ fn merged_threads(
             },
         };
         for (id, preview, updated_at) in listed {
+            let preview = titles.get(&name, &id).unwrap_or(preview);
             rows.push(serde_json::json!({
                 "id": id,
                 "preview": preview,
                 "updated_at": updated_at,
-                "agent": name,
+                "agent": name.clone(),
             }));
         }
     }
@@ -871,7 +883,14 @@ fn acp_value(
             .map_err(|error| error.to_string()),
         DeskCall::Model(model) => agent
             .set_model(&model)
-            .map(|levels| serde_json::json!({ "levels": levels }))
+            .map(|list| {
+                serde_json::json!({
+                    "current": list.current,
+                    "thinking": list.thinking,
+                    "models": list.models,
+                    "levels": list.levels,
+                })
+            })
             .map_err(|error| error.to_string()),
         DeskCall::Thinking(level) => agent
             .set_thinking(&level)
@@ -906,7 +925,11 @@ async fn harn_value(
                 .open_thread(thread_id.as_deref())
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok(opened_json(view, name))
+            let mut value = opened_json(view, name);
+            if let Ok(choices) = session.models().await {
+                value["models"] = serde_json::json!(choices.models);
+            }
+            Ok(value)
         }
         DeskCall::Delete { thread_id, .. } => {
             let opened = session
@@ -931,7 +954,13 @@ async fn harn_value(
                 .set_model(&model)
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok(serde_json::json!({ "levels": levels }))
+            let choices = session.models().await.map_err(|error| error.to_string())?;
+            Ok(serde_json::json!({
+                "current": choices.current,
+                "thinking": choices.thinking,
+                "models": choices.models,
+                "levels": levels,
+            }))
         }
         DeskCall::Thinking(level) => {
             session
@@ -958,6 +987,7 @@ fn acp_opened_json(opened: &mancer_acp::AcpOpened, agent: &str) -> serde_json::V
         "model": opened.model,
         "thinking": opened.thinking,
         "levels": opened.levels,
+        "models": opened.models,
         "agent": agent,
         "lines": opened.lines.iter().map(|line| serde_json::json!({
             "role": line.role,
@@ -1033,14 +1063,20 @@ fn opened_json(view: harn::runtime::ThreadView, agent: &str) -> serde_json::Valu
         .lines
         .into_iter()
         .map(|line| {
+            let role = match line.kind {
+                harn::runtime::LineKind::User => "user",
+                harn::runtime::LineKind::Assistant => "assistant",
+                harn::runtime::LineKind::Thinking => "thinking",
+                harn::runtime::LineKind::Tool => "tool",
+            };
+            let text = if role == "user" {
+                mancer_acp::strip_memory(&line.text)
+            } else {
+                line.text
+            };
             serde_json::json!({
-                "role": match line.kind {
-                    harn::runtime::LineKind::User => "user",
-                    harn::runtime::LineKind::Assistant => "assistant",
-                    harn::runtime::LineKind::Thinking => "thinking",
-                    harn::runtime::LineKind::Tool => "tool",
-                },
-                "text": line.text,
+                "role": role,
+                "text": text,
             })
         })
         .collect::<Vec<_>>();
@@ -1140,10 +1176,11 @@ fn agent_section_views(from_cli: bool, views: &[AgentView]) -> serde_json::Value
 }
 
 fn shown_preview(preview: &str) -> String {
+    let preview = mancer_acp::strip_memory(preview);
     if preview.is_empty() {
         "New thread".to_string()
     } else {
-        preview.to_string()
+        preview
     }
 }
 
@@ -1201,11 +1238,14 @@ struct TurnJob {
     fresh: bool,
 }
 
+const DYNAMIC_PROMPT_BYTES: usize = 64 * 1024;
+
 fn choose_context(
     engine: &Option<Arc<TurnEngine>>,
     runtime: &Handle,
     memory: &InMemoryStore,
-    session: &str,
+    window: &str,
+    thread: &str,
     text: &str,
     native: bool,
 ) -> Option<TurnContextPacket> {
@@ -1213,9 +1253,27 @@ fn choose_context(
         return None;
     }
     let engine = engine.as_ref()?;
-    let packet = runtime.block_on(crate::porque::choose(engine, session, text))?;
-    memory.prime(session, &clip(&packet.dynamic_prompt_md, 16_000));
+    let packet = runtime.block_on(crate::porque::choose(engine, thread, text))?;
+    if let Some(markdown) = dynamic_context(&packet.dynamic_prompt_md) {
+        memory.prime(window, &markdown);
+    }
     Some(packet)
+}
+
+fn dynamic_context(markdown: &str) -> Option<String> {
+    let trimmed = markdown.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(memory_preamble(&clip_bytes(trimmed, DYNAMIC_PROMPT_BYTES)))
+}
+
+fn memory_preamble(markdown: &str) -> String {
+    format!(
+        "{}\n{markdown}\n{}",
+        mancer_acp::MEMORY_OPEN,
+        mancer_acp::MEMORY_CLOSE
+    )
 }
 
 fn keep_context(
@@ -1254,17 +1312,13 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
     let live = job_run.is_none() && !fresh;
     // Mancer owns memory for every agent it runs, including Harn.
     let native = false;
-    let chosen = choose_context(
-        &porque,
-        &turn_runtime,
-        &memory,
-        session.as_str(),
-        &text,
-        native,
-    );
+    let mut thread = None;
     if fresh {
         match open_job_thread(&brain, &turn_runtime) {
-            Ok(thread) => hub.note_reply_thread(thread),
+            Ok(id) => {
+                hub.note_reply_thread(id.clone());
+                thread = Some(id);
+            }
             Err(error) => {
                 stop_turn(&hub, id, &jobs, job_run, job_name.as_deref(), &error);
                 return;
@@ -1273,13 +1327,14 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
     }
     if let Some(run) = job_run {
         match open_job_thread(&brain, &turn_runtime) {
-            Ok(thread) => {
-                let _ = jobs.bind_thread(run, &thread);
+            Ok(opened) => {
+                let _ = jobs.bind_thread(run, &opened);
                 if let Some(name) = job_name.as_deref() {
                     hub.send_event(ServerNotice::Job {
                         id: name.to_string(),
                     });
                 }
+                thread = Some(opened);
             }
             Err(error) => {
                 stop_turn(&hub, id, &jobs, job_run, job_name.as_deref(), &error);
@@ -1287,6 +1342,25 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
             }
         }
     }
+    let thread = match thread {
+        Some(thread) => thread,
+        None => match ensure_open_thread(&brain, &turn_runtime) {
+            Ok(thread) => thread,
+            Err(error) => {
+                stop_turn(&hub, id, &jobs, job_run, job_name.as_deref(), &error);
+                return;
+            }
+        },
+    };
+    let chosen = choose_context(
+        &porque,
+        &turn_runtime,
+        &memory,
+        session.as_str(),
+        &thread,
+        &text,
+        native,
+    );
     if let Ok(Reload::Failed(message)) = lua.reload_if_changed() {
         hub.send_event(ServerNotice::Error {
             message: cap(&message),
@@ -1466,7 +1540,7 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
     keep_context(
         &porque,
         &turn_runtime,
-        session.as_str(),
+        &thread,
         &text,
         &body,
         chosen.as_ref(),
@@ -1497,6 +1571,12 @@ fn run_turn(hub: Arc<Hub>, job: TurnJob) {
                 &error.to_string(),
             );
             return;
+        }
+    }
+    if hub.titles.get(&agent_name, &thread).is_none() {
+        let model = current_model(&brain, &turn_runtime);
+        if let Some(title) = turn_runtime.block_on(crate::titles::name_message(&model, &text)) {
+            hub.titles.remember(&agent_name, &thread, &title);
         }
     }
     let reply_text: String = body.chars().take(4_000).collect();
@@ -1552,6 +1632,16 @@ fn permission_title(ask: &ToolAsk) -> String {
     }
 }
 
+fn current_model(brain: &Brain, runtime: &Handle) -> String {
+    match brain {
+        Brain::Acp(agent) => agent.models().map(|list| list.current).unwrap_or_default(),
+        Brain::Harn(session) => runtime
+            .block_on(session.models())
+            .map(|list| list.current)
+            .unwrap_or_default(),
+    }
+}
+
 fn kind_for(tool: &str) -> ToolKind {
     match tool {
         "read" | "ls" | "grep" => ToolKind::Read,
@@ -1599,6 +1689,15 @@ fn emit_notes(hub: &Hub, notes: &[mancer_lua::HookNote]) {
 
 fn emit_update(hub: &Hub, effect: &UpdateEffect) {
     emit_notes(hub, &effect.notes);
+}
+
+fn ensure_open_thread(brain: &Brain, turn_runtime: &Handle) -> Result<String, String> {
+    match brain {
+        Brain::Acp(agent) => agent.ensure_thread().map_err(|error| error.to_string()),
+        Brain::Harn(session) => turn_runtime
+            .block_on(session.ensure_thread())
+            .map_err(|error| error.to_string()),
+    }
 }
 
 fn open_job_thread(brain: &Brain, turn_runtime: &Handle) -> Result<String, String> {
@@ -1674,6 +1773,7 @@ struct State {
     reply: Option<Sender<Result<TurnReply, String>>>,
     reply_thread: String,
     open_agent: String,
+    open_seq: u64,
 }
 
 struct Writer {
@@ -1688,10 +1788,11 @@ struct Hub {
     next_id: AtomicU64,
     generation: AtomicU64,
     project: PathBuf,
+    titles: Arc<crate::titles::Titles>,
 }
 
 impl Hub {
-    fn new(project: PathBuf) -> Self {
+    fn new(project: PathBuf, titles: Arc<crate::titles::Titles>) -> Self {
         Self {
             writer: Mutex::new(None),
             state: Mutex::new(State {
@@ -1701,7 +1802,9 @@ impl Hub {
                 reply: None,
                 reply_thread: String::new(),
                 open_agent: String::new(),
+                open_seq: 0,
             }),
+            titles,
             turn: Mutex::new(None),
             next_id: AtomicU64::new(1),
             generation: AtomicU64::new(1),
@@ -1872,8 +1975,17 @@ impl Hub {
         lock(&self.state).reply_thread = thread;
     }
 
-    fn note_open_agent(&self, agent: String) {
-        lock(&self.state).open_agent = agent;
+    fn begin_open(&self) -> u64 {
+        let mut state = lock(&self.state);
+        state.open_seq = state.open_seq.wrapping_add(1);
+        state.open_seq
+    }
+
+    fn finish_open(&self, seq: u64, agent: String) {
+        let mut state = lock(&self.state);
+        if state.open_seq == seq {
+            state.open_agent = agent;
+        }
     }
 
     fn open_agent(&self) -> String {
@@ -1980,6 +2092,17 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
+fn clip_bytes(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if out.len().saturating_add(ch.len_utf8()) > max {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
@@ -1997,13 +2120,13 @@ struct McpSessions {
 
 impl crate::mcp::SessionDesk for McpSessions {
     fn list_threads(&self) -> Result<serde_json::Value, String> {
-        merged_threads(&self.roster, &self.turn_runtime)
+        merged_threads(&self.roster, &self.turn_runtime, &self.hub.titles)
     }
 
     fn open_thread(&self, id: Option<String>) -> Result<serde_json::Value, String> {
         agents::wait_boot(&self.roster);
         let (name, brain) = lock(&self.roster).brain_for(None)?;
-        match brain.as_ref() {
+        let mut value = match brain.as_ref() {
             Brain::Harn(_) => {
                 let view = harn_call(brain, self.turn_runtime.clone(), move |session, runtime| {
                     runtime
@@ -2016,7 +2139,9 @@ impl crate::mcp::SessionDesk for McpSessions {
                 .open(id.as_deref())
                 .map(|opened| acp_opened_json(&opened, &name))
                 .map_err(|error| error.to_string()),
-        }
+        }?;
+        crate::titles::apply(&self.hub.titles, &self.turn_runtime, &name, &mut value);
+        Ok(value)
     }
 
     fn prompt(&self, text: &str, fresh: bool) -> Result<serde_json::Value, String> {
@@ -2117,8 +2242,79 @@ fn run_mcp_prompt(
 
 #[cfg(test)]
 mod tests {
-    use super::{DeskCall, permission_title};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use super::{
+        DYNAMIC_PROMPT_BYTES, DeskCall, Hub, choose_context, dynamic_context, memory_preamble,
+        permission_title, shown_preview,
+    };
     use harn::runtime::ToolAsk;
+    use mancer_lua::{InMemoryStore, MemoryStore};
+
+    #[test]
+    fn an_empty_dynamic_prompt_is_not_primed() {
+        assert!(dynamic_context("").is_none());
+        assert!(dynamic_context("   \n").is_none());
+    }
+
+    #[test]
+    fn a_dynamic_prompt_is_capped_and_wraps_the_typed_text() {
+        let primed = dynamic_context(&"x".repeat(70_000)).expect("a prompt");
+        assert!(primed.starts_with(mancer_acp::MEMORY_OPEN));
+        assert!(primed.ends_with(mancer_acp::MEMORY_CLOSE));
+        let inner = primed
+            .trim_start_matches(mancer_acp::MEMORY_OPEN)
+            .trim_end_matches(mancer_acp::MEMORY_CLOSE)
+            .trim();
+        assert!(inner.len() <= DYNAMIC_PROMPT_BYTES);
+        let prompt = format!("{primed}\n\nWhats my name?\nline two");
+        assert_eq!(
+            mancer_acp::strip_memory(&prompt),
+            "Whats my name?\nline two"
+        );
+    }
+
+    #[test]
+    fn an_empty_engine_primes_nothing() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let memory = InMemoryStore::default();
+        let chosen = choose_context(
+            &None,
+            runtime.handle(),
+            &memory,
+            "window",
+            "thread-a",
+            "hi",
+            false,
+        );
+        assert!(chosen.is_none());
+        assert_eq!(memory.recall("window", "hi"), "");
+        let skipped = choose_context(
+            &None,
+            runtime.handle(),
+            &memory,
+            "window",
+            "thread-a",
+            "hi",
+            true,
+        );
+        assert!(skipped.is_none());
+    }
+
+    #[test]
+    fn a_memory_preamble_round_trips_to_the_typed_text() {
+        let block = memory_preamble("Nick");
+        let prompt = format!("{block}\n\nWhats my name?\nline two");
+        assert_eq!(
+            mancer_acp::strip_memory(&prompt),
+            "Whats my name?\nline two"
+        );
+        assert_eq!(shown_preview(&prompt), "Whats my name?\nline two");
+        assert_eq!(shown_preview(""), "New thread");
+    }
 
     #[test]
     fn a_delete_keeps_the_open_agent() {
@@ -2132,6 +2328,22 @@ mod tests {
         };
         assert!(open.sets_open_agent());
         assert!(!delete.sets_open_agent());
+    }
+
+    #[test]
+    fn an_older_open_does_not_replace_the_agent() {
+        let hub = Hub::new(
+            PathBuf::from("/tmp"),
+            Arc::new(crate::titles::Titles::open(None)),
+        );
+        let first = hub.begin_open();
+        let second = hub.begin_open();
+        hub.finish_open(first, "harn".to_string());
+        assert!(hub.open_agent().is_empty());
+        hub.finish_open(second, "claude-code".to_string());
+        assert_eq!(hub.open_agent(), "claude-code");
+        hub.finish_open(first, "harn".to_string());
+        assert_eq!(hub.open_agent(), "claude-code");
     }
 
     #[test]

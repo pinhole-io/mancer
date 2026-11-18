@@ -26,9 +26,15 @@ pub(crate) enum Note {
     DecideFailed(String),
     Loaded(Loaded),
     Threads(Vec<ThreadRow>),
-    Opened(OpenedThread),
+    Opened {
+        opened: OpenedThread,
+        ticket: u64,
+    },
+    OpenFailed {
+        ticket: u64,
+        message: String,
+    },
     Models(ModelList),
-    Levels(Vec<String>),
     Thinking(String),
     Paths {
         query: String,
@@ -70,6 +76,7 @@ pub(crate) enum Command {
     Open {
         agent: Option<String>,
         id: Option<String>,
+        ticket: u64,
     },
     Refresh,
     Model(String),
@@ -126,8 +133,8 @@ impl Link {
         let _ = self.commands.send(Command::Decide(id, decision));
     }
 
-    pub(crate) fn open(&self, agent: Option<String>, id: Option<String>) {
-        let _ = self.commands.send(Command::Open { agent, id });
+    pub(crate) fn open(&self, agent: Option<String>, id: Option<String>, ticket: u64) {
+        let _ = self.commands.send(Command::Open { agent, id, ticket });
     }
 
     pub(crate) fn refresh(&self) {
@@ -370,10 +377,13 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             Ok(()) => Note::Decided(decision),
             Err(error) => Note::DecideFailed(error.to_string()),
         },
-        Command::Open { agent, id } => {
+        Command::Open { agent, id, ticket } => {
             match client.open_thread(&session, agent.as_deref(), id.as_deref()) {
-                Ok(opened) => Note::Opened(opened),
-                Err(error) => Note::CallFailed(error.to_string()),
+                Ok(opened) => Note::Opened { opened, ticket },
+                Err(error) => Note::OpenFailed {
+                    ticket,
+                    message: error.to_string(),
+                },
             }
         }
         Command::Refresh => match client.threads(&session) {
@@ -381,7 +391,7 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             Err(error) => Note::CallFailed(error.to_string()),
         },
         Command::Model(model) => match client.set_model(&session, &model) {
-            Ok(levels) => Note::Levels(levels),
+            Ok(list) => Note::Models(list),
             Err(error) => Note::CallFailed(error.to_string()),
         },
         Command::Thinking(level) => match client.set_thinking(&session, &level) {

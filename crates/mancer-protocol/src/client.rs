@@ -142,16 +142,12 @@ impl Client {
         serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
     }
 
-    pub fn set_model(
-        &self,
-        session: &SessionId,
-        model: &str,
-    ) -> Result<Vec<String>, ProtocolError> {
+    pub fn set_model(&self, session: &SessionId, model: &str) -> Result<ModelList, ProtocolError> {
         let value = self.call(
             METHOD_MODEL,
             json!({ "session_id": session.as_str(), "model": model }),
         )?;
-        Ok(string_list(&value, "levels"))
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
     }
 
     pub fn set_thinking(&self, session: &SessionId, level: &str) -> Result<(), ProtocolError> {
@@ -417,20 +413,6 @@ impl Client {
             Err(_) => Err(ProtocolError::Disconnected),
         }
     }
-}
-
-fn string_list(value: &Value, key: &str) -> Vec<String> {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 impl Drop for Client {

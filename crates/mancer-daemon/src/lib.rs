@@ -7,6 +7,7 @@ mod porque;
 mod review;
 mod server;
 mod services;
+mod titles;
 
 pub use review::open;
 

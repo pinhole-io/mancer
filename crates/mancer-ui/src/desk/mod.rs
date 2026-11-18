@@ -10,6 +10,7 @@ mod settings;
 mod transcript;
 mod view;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -30,6 +31,33 @@ use crate::mention::Mention;
 use crate::session::Link;
 use settings::{AgentDraft, Pane};
 use transcript::{Entry, ToolFace};
+
+pub(super) struct RunHold {
+    agent: String,
+    thread: String,
+    preview: String,
+    lines: Vec<Entry>,
+    tools: ToolFace,
+    pending: Option<PermissionRequest>,
+    held: String,
+    tool_open: Option<usize>,
+    open_tool: Option<String>,
+    switched: bool,
+}
+
+pub(super) struct HeldPrompt {
+    agent: String,
+    thread: String,
+    ticket: u64,
+    text: String,
+}
+
+pub(super) struct SeenThread {
+    preview: String,
+    model: String,
+    thinking: String,
+    lines: Vec<Entry>,
+}
 
 pub(super) const RAIL_MIN: f32 = 180.;
 pub(super) const RAIL_MAX: f32 = 480.;
@@ -108,7 +136,7 @@ pub(super) struct Desk {
     keep_choice: bool,
     picking: bool,
     retargeting: bool,
-    queued_prompt: Option<String>,
+    queued: Option<HeldPrompt>,
     retire: Option<(String, String)>,
     quiet_delete: Option<(String, String)>,
     start_error: String,
@@ -116,6 +144,7 @@ pub(super) struct Desk {
     roster: Vec<AgentConfig>,
     drafts: Vec<AgentDraft>,
     draft_seq: u64,
+    open_ticket: u64,
     settings_error: String,
     settings_from_cli: bool,
     expect_roster: bool,
@@ -147,6 +176,10 @@ pub(super) struct Desk {
     agent_open: Option<(usize, String)>,
     pending: Option<PermissionRequest>,
     held: String,
+    run: Option<RunHold>,
+    seen: HashMap<(String, String), SeenThread>,
+    opening: bool,
+    follow: bool,
     deciding: bool,
     sending: bool,
     phase: u8,

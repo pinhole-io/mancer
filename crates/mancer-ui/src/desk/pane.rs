@@ -99,6 +99,68 @@ pub(super) fn thread_column() -> Div {
     div().w(style::column()).max_w_full().min_w(px(0.))
 }
 
+/// Agent list for a new thread. A click on the dimmer closes it.
+pub(super) fn agent_modal(
+    cx: &mut Context<Desk>,
+    names: Vec<String>,
+    query: Entity<Composer>,
+) -> impl IntoElement {
+    let mut list = div()
+        .id("agent-modal-list")
+        .w_full()
+        .max_h(px(280.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col();
+    if names.is_empty() {
+        list = list.child(div().px_2().py_1().child(style::meta("No matches.")));
+    }
+    for name in names {
+        let picked = name.clone();
+        let row_id: SharedString = format!("agent-modal-{name}").into();
+        list = list.child(style::menu_row(
+            row_id,
+            name.into(),
+            cx.listener(move |desk, _, window, cx| {
+                desk.choose_agent(picked.clone());
+                desk.clear_menu_query(cx);
+                desk.composer.read(cx).focus(window);
+                cx.notify();
+            }),
+        ));
+    }
+    style::scrim("agent-modal")
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|desk, _, window, cx| {
+                desk.menu = Menu::Closed;
+                desk.clear_menu_query(cx);
+                desk.composer.read(cx).focus(window);
+                cx.notify();
+            }),
+        )
+        .child(
+            style::dialog("agent-modal-card")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(style::title("New thread"))
+                .child(
+                    div()
+                        .h(style::bar())
+                        .min_h(style::bar())
+                        .max_h(style::bar())
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(style::border())
+                        .child(style::search_mark())
+                        .child(div().flex_1().min_w(px(0.)).h_full().child(query)),
+                )
+                .child(list),
+        )
+}
+
 /// Agent choices for a session that has no messages yet.
 pub(super) fn agent_start(
     cx: &mut Context<Desk>,
@@ -229,7 +291,7 @@ pub(super) fn input_panel(
                 )),
         );
     let mut card = style::composer_card(focused).child(composer).child(toolbar);
-    if menu != Menu::Closed {
+    if menu != Menu::Closed && menu != Menu::Agents {
         card = card.child(flyout(cx, menu, names, query));
     } else {
         let _ = (names, query);

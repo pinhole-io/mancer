@@ -25,7 +25,7 @@ use tokio::sync::{mpsc as async_mpsc, oneshot};
 
 mod desk;
 
-pub use desk::{AcpLine, AcpModels, AcpOpened, AcpThread};
+pub use desk::{AcpLine, AcpModels, AcpOpened, AcpThread, MEMORY_CLOSE, MEMORY_OPEN, strip_memory};
 
 #[derive(Debug, Error)]
 pub enum AcpError {
@@ -177,6 +177,14 @@ impl AgentHandle {
         }
     }
 
+    /// The open thread. Creates one when none is open.
+    pub fn ensure_thread(&self) -> Result<String, AcpError> {
+        match self.desk(desk::DeskOp::Ensure)? {
+            desk::DeskOut::Thread(id) => Ok(id),
+            _ => Err(AcpError::Message("the thread did not open".to_string())),
+        }
+    }
+
     pub fn open(&self, id: Option<&str>) -> Result<AcpOpened, AcpError> {
         let id = id.map(str::to_string).filter(|id| !id.is_empty());
         match self.desk(desk::DeskOp::Open(id))? {
@@ -192,16 +200,16 @@ impl AgentHandle {
         }
     }
 
-    pub fn set_model(&self, model: &str) -> Result<Vec<String>, AcpError> {
+    pub fn set_model(&self, model: &str) -> Result<AcpModels, AcpError> {
         match self.desk(desk::DeskOp::Model(model.to_string()))? {
-            desk::DeskOut::Levels(levels) => Ok(levels),
+            desk::DeskOut::Models(models) => Ok(models),
             _ => Err(AcpError::Message("the model was not set".to_string())),
         }
     }
 
     pub fn set_thinking(&self, level: &str) -> Result<(), AcpError> {
         match self.desk(desk::DeskOp::Thinking(level.to_string()))? {
-            desk::DeskOut::Levels(_) => Ok(()),
+            desk::DeskOut::Levels => Ok(()),
             _ => Err(AcpError::Message(
                 "the thinking level was not set".to_string(),
             )),
@@ -393,6 +401,13 @@ async fn desk_op(
             };
             Ok(desk::DeskOut::Opened(opened))
         }
+        desk::DeskOp::Ensure => {
+            if let Some(id) = open.id.clone() {
+                return Ok(desk::DeskOut::Thread(id.0.to_string()));
+            }
+            let opened = create_thread(connection, cwd, open).await?;
+            Ok(desk::DeskOut::Thread(opened.id))
+        }
         desk::DeskOp::Models => {
             let picked = desk::picker(&open.options);
             Ok(desk::DeskOut::Models(AcpModels {
@@ -403,8 +418,19 @@ async fn desk_op(
             }))
         }
         desk::DeskOp::Model(model) => {
-            let levels = set_option(connection, open, "model", &model).await?;
-            Ok(desk::DeskOut::Levels(levels))
+            let id = desk::picker(&open.options).model_id;
+            let id = if id.is_empty() {
+                "model".to_string()
+            } else {
+                id
+            };
+            let picked = set_option(connection, open, &id, &model).await?;
+            Ok(desk::DeskOut::Models(AcpModels {
+                current: picked.model,
+                thinking: picked.thinking,
+                models: picked.models,
+                levels: picked.levels,
+            }))
         }
         desk::DeskOp::Thinking(level) => {
             let id = desk::picker(&open.options).thinking_id;
@@ -413,8 +439,8 @@ async fn desk_op(
                     "this agent has no thinking control".to_string(),
                 ));
             }
-            let levels = set_option(connection, open, &id, &level).await?;
-            Ok(desk::DeskOut::Levels(levels))
+            set_option(connection, open, &id, &level).await?;
+            Ok(desk::DeskOut::Levels)
         }
         desk::DeskOp::Delete(id) => {
             let opened = delete_thread(connection, cwd, feed, open, &id).await?;
@@ -498,7 +524,7 @@ async fn set_option(
     open: &mut OpenSession,
     config_id: &str,
     value: &str,
-) -> Result<Vec<String>, AcpError> {
+) -> Result<desk::Picker, AcpError> {
     let Some(session_id) = open.id.clone() else {
         return Err(AcpError::Message("open a thread first".to_string()));
     };
@@ -514,7 +540,7 @@ async fn set_option(
         .await
         .map_err(acp_message)?;
     open.options = updated.config_options;
-    Ok(desk::picker(&open.options).levels)
+    Ok(desk::picker(&open.options))
 }
 
 async fn delete_thread(

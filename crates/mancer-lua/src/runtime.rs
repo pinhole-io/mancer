@@ -1155,7 +1155,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_middleware_injects_a_recalled_line() -> Result<(), LuaError> {
+    fn memory_middleware_injects_only_a_primed_line() -> Result<(), LuaError> {
         let dir = std::env::temp_dir().join(format!("mancer-lua-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         write_config(
@@ -1165,12 +1165,18 @@ mod tests {
         )?;
         let store = Arc::new(InMemoryStore::default());
         store.ingest("s", "invoice export is broken");
-        let runtime = Runtime::open(Some(dir.clone()), store)?;
-        let effect = runtime.prepare_prompt("s", "invoice status", "harn", false)?;
-        assert!(effect.aborted.is_none(), "{:?}", effect.aborted);
-        assert!(effect.injected);
-        assert!(effect.text.contains("invoice export is broken"));
-        assert!(effect.text.contains("invoice status"));
+        let shared: Arc<dyn MemoryStore> = store.clone();
+        let runtime = Runtime::open(Some(dir.clone()), shared)?;
+        let plain = runtime.prepare_prompt("s", "invoice status", "harn", false)?;
+        assert!(plain.aborted.is_none(), "{:?}", plain.aborted);
+        assert!(!plain.injected);
+        assert_eq!(plain.text, "invoice status");
+        store.prime("s", "### Porque memory (retrieved)\nNick");
+        let primed = runtime.prepare_prompt("s", "invoice status", "harn", false)?;
+        assert!(primed.injected);
+        assert!(primed.text.contains("Nick"));
+        assert!(primed.text.contains("invoice status"));
+        assert!(!primed.text.contains("invoice export is broken"));
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

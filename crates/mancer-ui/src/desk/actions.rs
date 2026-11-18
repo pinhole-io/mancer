@@ -10,7 +10,7 @@ use crate::session::Link;
 use super::pane::{menu_hits, shown_levels};
 use super::schedule::{clock_from, kind_from, when_text};
 use super::settings::fill_field;
-use super::transcript::{clip_preview, composer_insert, has_conversation};
+use super::transcript::{ToolFace, clip_preview, composer_insert, has_conversation};
 use super::*;
 
 impl Desk {
@@ -37,7 +37,7 @@ impl Desk {
             keep_choice: false,
             picking: false,
             retargeting: false,
-            queued_prompt: None,
+            queued: None,
             retire: None,
             quiet_delete: None,
             start_error: String::new(),
@@ -45,6 +45,7 @@ impl Desk {
             roster: Vec::new(),
             drafts: Vec::new(),
             draft_seq: 0,
+            open_ticket: 0,
             settings_error: String::new(),
             settings_from_cli: false,
             expect_roster: false,
@@ -76,6 +77,10 @@ impl Desk {
             agent_open: None,
             pending: None,
             held: String::new(),
+            run: None,
+            seen: std::collections::HashMap::new(),
+            opening: false,
+            follow: false,
             deciding: false,
             sending: false,
             phase: 0,
@@ -88,11 +93,21 @@ impl Desk {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.sending || self.pending.is_some()
+        self.run.is_some() || self.opening || self.sending || self.pending.is_some()
     }
 
     pub(super) fn thinking(&self) -> bool {
-        self.sending && self.pending.is_none()
+        self.viewing_run() && self.pending.is_none()
+    }
+
+    pub(super) fn viewing_run(&self) -> bool {
+        match &self.run {
+            Some(run) if run.thread.is_empty() => {
+                self.thread_id.is_empty() && run.agent == self.agent
+            }
+            Some(run) => run.agent == self.agent && run.thread == self.thread_id,
+            None => self.sending,
+        }
     }
 
     pub(super) fn pulse(&mut self) {
@@ -100,7 +115,7 @@ impl Desk {
     }
 
     pub(super) fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.sending || self.pending.is_some() {
+        if self.queued.is_some() || self.sending || self.pending.is_some() || self.viewing_run() {
             return;
         }
         let text = text.trim();
@@ -112,6 +127,7 @@ impl Desk {
         self.mention = None;
         self.paths.clear();
         self.lines.push(Entry::User(text.clone()));
+        self.chosen = true;
         if self.preview == "New thread" {
             self.preview = clip_preview(&text);
             if let Some(row) = self
@@ -123,16 +139,81 @@ impl Desk {
             }
         }
         self.trim_lines();
-        self.sending = true;
-        self.phase = 0;
         self.menu = Menu::Closed;
-        if self.retargeting {
-            self.queued_prompt = Some(text);
+        if self.opening
+            || self.thread_id.is_empty()
+            || self.retargeting
+            || self.run.is_some()
+            || self.follow
+        {
+            self.queued = Some(HeldPrompt {
+                agent: self.agent.clone(),
+                thread: self.thread_id.clone(),
+                ticket: self.open_ticket,
+                text,
+            });
             cx.notify();
             return;
         }
-        self.link.prompt(text);
+        self.begin_prompt(text);
         cx.notify();
+    }
+
+    fn begin_prompt(&mut self, text: String) {
+        self.sending = true;
+        self.run = Some(RunHold {
+            agent: self.agent.clone(),
+            thread: self.thread_id.clone(),
+            preview: self.preview.clone(),
+            lines: Vec::new(),
+            tools: ToolFace::new(),
+            pending: None,
+            held: String::new(),
+            tool_open: None,
+            open_tool: None,
+            switched: false,
+        });
+        self.phase = 0;
+        self.link.prompt(text);
+    }
+
+    pub(super) fn after_open(&mut self, ticket: u64) {
+        if let Some(queued) = self.queued.as_mut()
+            && queued.thread.is_empty()
+            && queued.ticket == ticket
+        {
+            queued.agent = self.agent.clone();
+            queued.thread = self.thread_id.clone();
+        }
+        if self.follow && self.run.is_none() && !self.thread_id.is_empty() {
+            self.follow = false;
+            self.opening = true;
+            self.open_ticket = self.open_ticket.wrapping_add(1).max(1);
+            self.link.open(
+                Some(self.agent.clone()),
+                Some(self.thread_id.clone()),
+                self.open_ticket,
+            );
+            return;
+        }
+        self.flush_queued();
+    }
+
+    fn flush_queued(&mut self) {
+        if self.opening || self.follow || self.run.is_some() || self.thread_id.is_empty() {
+            return;
+        }
+        let Some(queued) = self.queued.as_ref() else {
+            return;
+        };
+        if queued.agent != self.agent || queued.thread != self.thread_id {
+            return;
+        }
+        let text = self.queued.take().map(|queued| queued.text);
+        let Some(text) = text else {
+            return;
+        };
+        self.begin_prompt(text);
     }
 
     pub(super) fn on_draft(&mut self, text: &str, cursor: usize, cx: &mut Context<Self>) {
@@ -214,12 +295,134 @@ impl Desk {
     }
 
     pub(super) fn open_thread(&mut self, agent: Option<String>, id: Option<String>) {
-        if self.busy() {
+        let agent = agent.unwrap_or_else(|| self.agent.clone());
+        let on_run = self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.agent == agent && id.as_deref() == Some(run.thread.as_str()));
+        if on_run {
+            if self.viewing_run() {
+                self.menu = Menu::Closed;
+                self.pane = Pane::Chat;
+                return;
+            }
+            self.open_ticket = self.open_ticket.wrapping_add(1).max(1);
+            self.restore_run();
             return;
         }
+        self.park_run();
+        self.remember_view();
+        self.show_known(&agent, id.as_deref());
         self.menu = Menu::Closed;
         self.pane = Pane::Chat;
-        self.link.open(agent, id);
+        self.follow = self.run.is_some();
+        self.opening = true;
+        self.open_ticket = self.open_ticket.wrapping_add(1).max(1);
+        self.link.open(Some(agent), id, self.open_ticket);
+    }
+
+    fn park_run(&mut self) {
+        let Some(mut run) = self.run.take() else {
+            return;
+        };
+        if run.agent != self.agent || run.thread != self.thread_id {
+            self.run = Some(run);
+            return;
+        }
+        run.preview = self.preview.clone();
+        run.lines = std::mem::take(&mut self.lines);
+        run.tools = std::mem::replace(&mut self.tools, ToolFace::new());
+        run.pending = self.pending.take();
+        run.held = std::mem::take(&mut self.held);
+        run.tool_open = self.tool_open.take();
+        run.open_tool = self.open_tool.take();
+        run.switched = true;
+        self.run = Some(run);
+    }
+
+    fn restore_run(&mut self) {
+        let Some(mut run) = self.run.take() else {
+            return;
+        };
+        self.menu = Menu::Closed;
+        self.pane = Pane::Chat;
+        self.agent = run.agent.clone();
+        self.thread_id = run.thread.clone();
+        self.preview = run.preview.clone();
+        self.lines = std::mem::take(&mut run.lines);
+        self.tools = std::mem::replace(&mut run.tools, ToolFace::new());
+        self.pending = run.pending.take();
+        self.held = std::mem::take(&mut run.held);
+        self.tool_open = run.tool_open.take();
+        self.open_tool = run.open_tool.take();
+        self.sending = true;
+        self.chosen = true;
+        self.opening = false;
+        self.run = Some(run);
+    }
+
+    fn remember_view(&mut self) {
+        if self.thread_id.is_empty() {
+            return;
+        }
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.agent == self.agent && run.thread == self.thread_id)
+        {
+            return;
+        }
+        self.seen.insert(
+            (self.agent.clone(), self.thread_id.clone()),
+            SeenThread {
+                preview: self.preview.clone(),
+                model: self.model.clone(),
+                thinking: self.thinking.clone(),
+                lines: self.lines.clone(),
+            },
+        );
+    }
+
+    fn show_known(&mut self, agent: &str, id: Option<&str>) {
+        let Some(id) = id else {
+            self.agent = agent.to_string();
+            self.thread_id.clear();
+            self.lines.clear();
+            self.tools.clear();
+            self.pending = None;
+            self.held.clear();
+            self.sending = false;
+            self.preview = "New thread".to_string();
+            self.chosen = true;
+            return;
+        };
+        let key = (agent.to_string(), id.to_string());
+        self.agent = key.0.clone();
+        self.thread_id = key.1.clone();
+        self.tools.clear();
+        self.pending = None;
+        self.held.clear();
+        self.tool_open = None;
+        self.open_tool = None;
+        self.sending = false;
+        self.chosen = true;
+        if let Some(seen) = self.seen.get(&key) {
+            self.preview = seen.preview.clone();
+            self.model = seen.model.clone();
+            self.thinking = seen.thinking.clone();
+            self.lines = seen.lines.clone();
+            return;
+        }
+        if let Some(row) = self
+            .threads
+            .iter()
+            .find(|row| row.agent == self.agent && row.id == self.thread_id)
+        {
+            self.preview = row.preview.clone();
+        } else {
+            self.preview = "New thread".to_string();
+        }
+        self.lines.clear();
     }
 
     pub(super) fn delete_thread(&mut self, agent: String, id: String) {
@@ -231,9 +434,6 @@ impl Desk {
     }
 
     pub(super) fn start_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() {
-            return;
-        }
         self.pane = Pane::Chat;
         let names = self.saved_agent_names();
         if names.len() <= 1 {
@@ -246,7 +446,7 @@ impl Desk {
     pub(super) fn choose_agent(&mut self, name: String) {
         self.menu = Menu::Closed;
         self.pane = Pane::Chat;
-        if self.picking || self.busy() {
+        if self.picking {
             return;
         }
         match agent_choice(

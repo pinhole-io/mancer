@@ -12,6 +12,7 @@ use crate::style;
 
 use super::Desk;
 
+#[derive(Clone, Debug)]
 pub(super) struct ToolCard {
     pub(super) id: String,
     pub(super) title: String,
@@ -37,6 +38,7 @@ pub(super) fn has_conversation(lines: &[Entry]) -> bool {
     })
 }
 
+#[derive(Clone, Debug)]
 pub(super) enum Entry {
     User(String),
     Note(SharedString),

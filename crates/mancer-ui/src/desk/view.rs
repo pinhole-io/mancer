@@ -6,8 +6,8 @@ use mancer_protocol::{Decision, ThreadRow};
 use crate::{guide, style};
 
 use super::pane::{
-    PanelState, agent_start, center_row, input_panel, menu_hits, rail_width_at, shown_levels,
-    thread_column, thread_head,
+    PanelState, agent_modal, agent_start, center_row, input_panel, menu_hits, rail_width_at,
+    shown_levels, thread_column, thread_head,
 };
 use super::rail::{JobView, RailSide, ReviewView, ServiceView, rail, resize_handle};
 use super::schedule::{job_modal, runs_modal};
@@ -96,6 +96,7 @@ impl Render for Desk {
                     .id("transcript")
                     .h_full()
                     .min_h(px(0.))
+                    .overflow_hidden()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .pt_3()
@@ -202,7 +203,7 @@ impl Render for Desk {
                         ),
                     ));
             }
-            let ready = !self.composer.read(cx).text().trim().is_empty();
+            let ready = !self.busy() && !self.composer.read(cx).text().trim().is_empty();
             let focused = self.composer.read(cx).is_focused(window);
             let names = match self.menu {
                 Menu::Models => menu_hits(&self.models, &self.menu_query),
@@ -273,6 +274,10 @@ impl Render for Desk {
         }
         if self.runs_open {
             root = root.child(runs_modal(cx, &self.runs));
+        }
+        if self.menu == Menu::Agents {
+            let names = menu_hits(&self.saved_agent_names(), &self.menu_query);
+            root = root.child(agent_modal(cx, names, self.menu_search.clone()));
         }
         root
     }

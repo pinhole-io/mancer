@@ -4,11 +4,37 @@
 //! and `session/set_config_option`.
 
 use agent_client_protocol::v1::schema::{
-    SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions,
 };
 use std::sync::mpsc::Sender;
 
 use crate::{AgentUpdate, UpdateKind};
+
+pub const MEMORY_OPEN: &str = "<!-- mancer-memory -->";
+pub const MEMORY_CLOSE: &str = "<!-- /mancer-memory -->";
+
+/// Remove a leading memory block and the blank line after it.
+///
+/// The typed text stays, including later newlines. A missing closer leaves the
+/// original string in place.
+pub fn strip_memory(text: &str) -> String {
+    if !text.starts_with(MEMORY_OPEN) {
+        return text.to_string();
+    }
+    let Some(close_at) = text.find(MEMORY_CLOSE) else {
+        return text.to_string();
+    };
+    let mut rest = &text[close_at + MEMORY_CLOSE.len()..];
+    rest = strip_one_break(rest);
+    rest = strip_one_break(rest);
+    rest.to_string()
+}
+
+fn strip_one_break(text: &str) -> &str {
+    text.strip_prefix("\r\n")
+        .or_else(|| text.strip_prefix('\n'))
+        .unwrap_or(text)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcpThread {
@@ -31,6 +57,7 @@ pub struct AcpOpened {
     pub model: String,
     pub thinking: String,
     pub levels: Vec<String>,
+    pub models: Vec<String>,
     pub lines: Vec<AcpLine>,
 }
 
@@ -45,6 +72,7 @@ pub struct AcpModels {
 pub(crate) enum DeskOp {
     Threads,
     Open(Option<String>),
+    Ensure,
     Models,
     Model(String),
     Thinking(String),
@@ -54,8 +82,9 @@ pub(crate) enum DeskOp {
 pub(crate) enum DeskOut {
     Threads(Vec<AcpThread>),
     Opened(AcpOpened),
+    Thread(String),
     Models(AcpModels),
-    Levels(Vec<String>),
+    Levels,
     MaybeOpened(Option<AcpOpened>),
 }
 
@@ -67,6 +96,7 @@ pub(crate) struct DeskJob {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Picker {
     pub model: String,
+    pub model_id: String,
     pub thinking: String,
     pub thinking_id: String,
     pub models: Vec<String>,
@@ -76,13 +106,15 @@ pub(crate) struct Picker {
 pub(crate) fn picker(options: &[SessionConfigOption]) -> Picker {
     let mut picked = Picker {
         model: String::new(),
+        model_id: String::new(),
         thinking: String::new(),
         thinking_id: String::new(),
         models: Vec::new(),
         levels: Vec::new(),
     };
-    if let Some(option) = select_named(options, "model") {
+    if let Some(option) = model_select(options) {
         picked.model = option.current.clone();
+        picked.model_id = option.id;
         picked.models = option.values;
     }
     if let Some(option) = thinking_select(options) {
@@ -99,30 +131,54 @@ struct SelectView {
     values: Vec<String>,
 }
 
-fn thinking_select(options: &[SessionConfigOption]) -> Option<SelectView> {
-    for id in ["thinking", "thought_level", "reasoning_effort"] {
-        if let Some(option) = select_named(options, id) {
-            return Some(option);
-        }
-    }
-    None
-}
-
-fn select_named(options: &[SessionConfigOption], id: &str) -> Option<SelectView> {
+fn model_select(options: &[SessionConfigOption]) -> Option<SelectView> {
+    let mut by_id = None;
     for option in options {
-        if option.id.0.as_ref() != id {
-            continue;
-        }
-        let SessionConfigKind::Select(select) = &option.kind else {
+        let Some(view) = select_of(option) else {
             continue;
         };
-        return Some(SelectView {
-            id: id.to_string(),
-            current: select.current_value.0.to_string(),
-            values: select_ids(&select.options),
-        });
+        if option.category == Some(SessionConfigOptionCategory::Model) {
+            return Some(view);
+        }
+        if by_id.is_none() && option.id.0.as_ref() == "model" {
+            by_id = Some(view);
+        }
     }
-    None
+    by_id
+}
+
+fn thinking_select(options: &[SessionConfigOption]) -> Option<SelectView> {
+    let mut by_id = None;
+    for option in options {
+        let Some(view) = select_of(option) else {
+            continue;
+        };
+        if option.category == Some(SessionConfigOptionCategory::ThoughtLevel) {
+            return Some(view);
+        }
+        if by_id.is_none() && effort_id(option.id.0.as_ref()) {
+            by_id = Some(view);
+        }
+    }
+    by_id
+}
+
+fn effort_id(id: &str) -> bool {
+    matches!(
+        id,
+        "effort" | "thinking" | "thought_level" | "reasoning_effort"
+    )
+}
+
+fn select_of(option: &SessionConfigOption) -> Option<SelectView> {
+    let SessionConfigKind::Select(select) = &option.kind else {
+        return None;
+    };
+    Some(SelectView {
+        id: option.id.0.to_string(),
+        current: select.current_value.0.to_string(),
+        values: select_ids(&select.options),
+    })
 }
 
 fn select_ids(options: &SessionConfigSelectOptions) -> Vec<String> {
@@ -155,7 +211,12 @@ pub(crate) fn opened_from(
             .map(|line| clip_preview(&line.text))
             .unwrap_or_else(|| "New thread".to_string())
     } else {
-        preview.to_string()
+        let stripped = strip_memory(preview);
+        if stripped.is_empty() {
+            "New thread".to_string()
+        } else {
+            stripped
+        }
     };
     AcpOpened {
         id: id.to_string(),
@@ -164,6 +225,7 @@ pub(crate) fn opened_from(
         model: picked.model,
         thinking: picked.thinking,
         levels: picked.levels,
+        models: picked.models,
         lines,
     }
 }
@@ -198,6 +260,11 @@ pub(crate) fn lines_from(updates: &[AgentUpdate]) -> Vec<AcpLine> {
             text,
         });
     }
+    for line in &mut lines {
+        if line.role == "user" {
+            line.text = strip_memory(&line.text);
+        }
+    }
     lines
 }
 
@@ -219,7 +286,9 @@ fn clip_preview(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::v1::schema::{SessionConfigOption, SessionConfigSelectOption};
+    use agent_client_protocol::v1::schema::{
+        SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    };
 
     #[test]
     fn a_model_option_fills_the_picker() {
@@ -277,6 +346,41 @@ mod tests {
     }
 
     #[test]
+    fn claude_effort_is_the_reasoning_list() {
+        let mut model = SessionConfigOption::select(
+            "model",
+            "Model",
+            "default",
+            vec![
+                SessionConfigSelectOption::new("default", "Default"),
+                SessionConfigSelectOption::new("opus", "Opus"),
+            ],
+        );
+        model.category = Some(SessionConfigOptionCategory::Model);
+        let mut effort = SessionConfigOption::select(
+            "effort",
+            "Effort",
+            "high",
+            vec![
+                SessionConfigSelectOption::new("default", "Default"),
+                SessionConfigSelectOption::new("low", "Low"),
+                SessionConfigSelectOption::new("high", "High"),
+            ],
+        );
+        effort.category = Some(SessionConfigOptionCategory::ThoughtLevel);
+        let picked = picker(&[model, effort]);
+        assert_eq!(picked.model, "default");
+        assert_eq!(picked.model_id, "model");
+        assert_eq!(
+            picked.models,
+            vec!["default".to_string(), "opus".to_string()]
+        );
+        assert_eq!(picked.thinking, "high");
+        assert_eq!(picked.thinking_id, "effort");
+        assert_eq!(picked.levels.len(), 3);
+    }
+
+    #[test]
     fn chunks_of_one_reply_join() {
         let updates = vec![
             AgentUpdate::text(UpdateKind::User, "hi".to_string()),
@@ -286,5 +390,73 @@ mod tests {
         let lines = lines_from(&updates);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1].text, "hello");
+    }
+
+    fn prompted(body: &str, typed: &str) -> String {
+        format!("{MEMORY_OPEN}\n{body}\n{MEMORY_CLOSE}\n\n{typed}")
+    }
+
+    #[test]
+    fn a_reloaded_user_line_keeps_the_typed_text() {
+        let lines = lines_from(&[
+            AgentUpdate::text(
+                UpdateKind::User,
+                prompted(
+                    "### Porque memory (retrieved)\nNick",
+                    "Whats my name?\nstill here",
+                ),
+            ),
+            AgentUpdate::text(UpdateKind::Assistant, "Nick".to_string()),
+        ]);
+        let opened = opened_from("t", "", "", &[], lines);
+        assert_eq!(opened.lines[0].role, "user");
+        assert_eq!(opened.lines[0].text, "Whats my name?\nstill here");
+        assert_eq!(opened.lines[1].text, "Nick");
+        assert_eq!(opened.preview, "Whats my name?");
+    }
+
+    #[test]
+    fn each_user_turn_drops_its_own_block() {
+        let lines = lines_from(&[
+            AgentUpdate::text(UpdateKind::User, prompted("A", "first")),
+            AgentUpdate::text(UpdateKind::Assistant, "reply".to_string()),
+            AgentUpdate::text(UpdateKind::User, prompted("B", "second")),
+        ]);
+        assert_eq!(lines[0].text, "first");
+        assert_eq!(lines[1].text, "reply");
+        assert_eq!(lines[2].text, "second");
+    }
+
+    #[test]
+    fn a_user_line_without_a_closer_stays() {
+        let text = format!("{MEMORY_OPEN}\nNick\nWhats my name?");
+        let lines = lines_from(&[AgentUpdate::text(UpdateKind::User, text.clone())]);
+        assert_eq!(lines[0].text, text);
+    }
+
+    #[test]
+    fn a_sentinel_later_in_the_question_stays() {
+        let text = format!("see {MEMORY_OPEN} later");
+        let lines = lines_from(&[AgentUpdate::text(UpdateKind::User, text.clone())]);
+        assert_eq!(lines[0].text, text);
+    }
+
+    #[test]
+    fn an_assistant_line_keeps_a_leading_sentinel() {
+        let text = prompted("Nick", "quoted");
+        let lines = lines_from(&[AgentUpdate::text(UpdateKind::Assistant, text.clone())]);
+        assert_eq!(lines[0].text, text);
+    }
+
+    #[test]
+    fn a_title_drops_the_memory_block() {
+        let opened = opened_from(
+            "t",
+            &prompted("Nick", "Whats my name?"),
+            "",
+            &[],
+            Vec::new(),
+        );
+        assert_eq!(opened.preview, "Whats my name?");
     }
 }

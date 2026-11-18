@@ -203,7 +203,7 @@ mancer.permissions({
 }
 
 #[test]
-fn a_later_prompt_injects_recalled_memory() -> Result<(), String> {
+fn a_later_prompt_keeps_the_typed_text() -> Result<(), String> {
     let temp = TempDir::new("memory").map_err(|error| error.to_string())?;
     let daemon = spawn(
         &temp,
@@ -255,7 +255,7 @@ return mancer.middleware({
         "what is the invoice export",
         Some(Decision::Allow),
     )?;
-    if !second.iter().any(|event| {
+    if second.iter().any(|event| {
         matches!(
             event,
             ServerNotice::Memory {
@@ -264,7 +264,7 @@ return mancer.middleware({
             }
         )
     }) {
-        return Err(format!("the second turn did not inject memory: {second:?}"));
+        return Err(format!("the second turn injected stored lines: {second:?}"));
     }
     Ok(())
 }
