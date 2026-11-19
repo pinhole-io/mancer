@@ -361,10 +361,14 @@ fn valid_name(name: &str) -> Result<String, ServiceError> {
 }
 
 fn valid_command(run: &str) -> Result<String, ServiceError> {
-    if run.is_empty()
-        || run.len() > RUN_LIMIT
-        || run.chars().any(|ch| ch == '\0' || ch == '\n' || ch == '\r')
-    {
+    let stripped = run.replace("${port}", "");
+    let shell = stripped.chars().any(|ch| {
+        matches!(
+            ch,
+            '&' | '|' | ';' | '`' | '$' | '<' | '>' | '(' | ')' | '\n' | '\r' | '\0'
+        )
+    });
+    if run.is_empty() || run.len() > RUN_LIMIT || shell || run.split_whitespace().next().is_none() {
         return Err(message("invalid run command"));
     }
     Ok(run.to_string())
@@ -632,6 +636,13 @@ mod tests {
             Err(error) if error.to_string().contains("cycle") => Ok(()),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    #[test]
+    fn a_shell_command_fails_to_load() {
+        let mut draft = draft("api");
+        draft.run = "sleep 1; rm -rf /".to_string();
+        assert!(Spec::parse(draft).is_err());
     }
 
     #[test]

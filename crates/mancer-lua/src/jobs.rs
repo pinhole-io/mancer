@@ -297,6 +297,42 @@ pub fn apply_origin(lua: &Lua, path: &Path, text: &str) -> mlua::Result<()> {
     Ok(())
 }
 
+pub fn fill_loaded(slot: &Mutex<Vec<Spec>>, text: &str, from: usize) {
+    if !text.starts_with("-- @mancer managed\n") {
+        return;
+    }
+    let project = quoted_field(text, "project = ").unwrap_or_default();
+    let prompt = quoted_field(text, "prompt = ").unwrap_or_default();
+    let mut specs = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+    for spec in specs.iter_mut().skip(from) {
+        spec.project.clone_from(&project);
+        spec.prompt.clone_from(&prompt);
+    }
+}
+
+fn quoted_field(text: &str, key: &str) -> Option<String> {
+    let rest = text.get(text.find(key)? + key.len()..)?;
+    let mut chars = rest.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            return Some(out);
+        }
+        if ch == '\\' {
+            match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
 fn push(lua: &Lua, slot: &Mutex<Vec<Spec>>, spec: Spec, func: Function) -> mlua::Result<()> {
     let mut slot = slot.lock().unwrap_or_else(|poison| poison.into_inner());
     if slot.len() >= 64 {

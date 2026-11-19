@@ -1,4 +1,4 @@
-//! `mancerd` listens on a private Unix socket and runs one process per saved agent.
+//! `mancerd` listens on a private Unix socket and runs one process per thread.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -25,6 +25,9 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--clean-env") {
+        mancer_daemon::exec_clean_agent_env();
+    }
     let cli = Cli::parse();
     let project = match cli.project {
         Some(path) => path,

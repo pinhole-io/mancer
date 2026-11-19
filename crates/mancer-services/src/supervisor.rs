@@ -147,6 +147,7 @@ impl Supervisor {
         validate_persistent(&specs)?;
         let mut start = Vec::new();
         let mut stop = Vec::new();
+        let mut promoted = Vec::new();
         {
             let mut slots = lock(&self.shared.slots);
             let mut kept = HashSet::new();
@@ -154,6 +155,9 @@ impl Supervisor {
                 if let Some((id, slot)) = slots.iter_mut().find(|(_, slot)| {
                     slot.spec.name == spec.name && slot.spec.same_process(spec) && !slot.retire
                 }) {
+                    if !matches!(slot.spec.lifetime, Lifetime::Persistent) {
+                        promoted.push(id.clone());
+                    }
                     slot.spec.lifetime = Lifetime::Persistent;
                     kept.insert(id.clone());
                 } else {
@@ -171,6 +175,9 @@ impl Supervisor {
                     stop.push(id.clone());
                 }
             }
+        }
+        for id in &promoted {
+            announce(&self.shared, id);
         }
         for id in stop {
             self.retire(&id);
@@ -285,10 +292,15 @@ impl Supervisor {
     }
 
     fn retire(&self, id: &str) {
-        if let Some(slot) = lock(&self.shared.slots).get_mut(id) {
+        {
+            let mut slots = lock(&self.shared.slots);
+            let Some(slot) = slots.get_mut(id) else {
+                return;
+            };
             slot.retire = true;
             slot.stop.signal();
         }
+        announce(&self.shared, id);
     }
 
     fn launch(&self, spec: Spec) -> Result<String, ServiceError> {
@@ -329,6 +341,7 @@ impl Supervisor {
         self.handle.spawn(async move {
             supervise(shared, task_id, generation, stop).await;
         });
+        announce(&self.shared, &id);
         Ok(id)
     }
 
@@ -691,8 +704,11 @@ fn spawn_child(spec: &Spec, port: u16) -> std::io::Result<Child> {
 }
 
 fn prepared(spec: &Spec, run: &str, port: u16) -> Command {
-    let mut command = Command::new("/bin/sh");
-    command.arg("-c").arg(run);
+    let run = command_line(run, port);
+    let mut words = run.split_whitespace();
+    let program = words.next().unwrap_or("");
+    let mut command = Command::new(program);
+    command.args(words);
     command.current_dir(&spec.project);
     command.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
@@ -789,10 +805,19 @@ fn set_state(shared: &Shared, id: &str, generation: u64, state: State) {
         return;
     }
     slot.state = state;
+    drop(slots);
+    announce(shared, id);
+}
+
+fn announce(shared: &Shared, id: &str) {
+    let slots = lock(&shared.slots);
+    let Some(slot) = slots.get(id) else {
+        return;
+    };
     let notice = Notice {
         id: id.to_string(),
         name: slot.spec.name.clone(),
-        state,
+        state: slot.state,
         on_crash: slot.spec.on_crash,
     };
     drop(slots);
@@ -848,8 +873,21 @@ mod tests {
             .unwrap_or_else(|_| ".".to_string())
     }
 
-    fn ephemeral(run: &str) -> Spec {
-        let mut draft = Draft::persistent("job", project(), run);
+    fn script(body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("mancer-svc-{}-{id}", std::process::id()));
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("script");
+        let mut permissions = std::fs::metadata(&path).expect("meta").permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&path, permissions).expect("mode");
+        path.display().to_string()
+    }
+
+    fn ephemeral(body: &str) -> Spec {
+        let mut draft = Draft::persistent("job", project(), &script(body));
         draft.session_id = Some("s1".to_string());
         draft.backoff = Some(Duration::from_millis(20));
         draft.restart_max = Some(2);
@@ -875,7 +913,7 @@ mod tests {
     async fn a_live_process_reaches_running_and_stop_reaps_it() -> Result<(), String> {
         let supervisor = Supervisor::attach();
         let status = supervisor
-            .start_ephemeral(ephemeral("echo hello; sleep 30"))
+            .start_ephemeral(ephemeral("echo hello\nsleep 30"))
             .map_err(|error| error.to_string())?;
         wait_for(&supervisor, &status.id, State::Running).await?;
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -904,7 +942,7 @@ mod tests {
     async fn a_failing_process_stops_at_max() -> Result<(), String> {
         let supervisor = Supervisor::attach();
         let status = supervisor
-            .start_ephemeral(ephemeral("echo boom; exit 1"))
+            .start_ephemeral(ephemeral("echo boom\nexit 1"))
             .map_err(|error| error.to_string())?;
         wait_for(&supervisor, &status.id, State::Failed).await?;
         let logs = supervisor
@@ -923,7 +961,7 @@ mod tests {
         let supervisor = Supervisor::attach();
         let status = supervisor
             .start_ephemeral(ephemeral(
-                "i=0; while [ \"$i\" -lt 5000 ]; do printf '0123456789abcdef\\n'; i=$((i+1)); done; echo END; sleep 30",
+                "i=0\nwhile [ \"$i\" -lt 5000 ]; do printf '0123456789abcdef\\n'; i=$((i+1)); done\necho END\nsleep 30",
             ))
             .map_err(|error| error.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -950,10 +988,10 @@ mod tests {
     async fn two_copies_receive_two_ports() -> Result<(), String> {
         let supervisor = Supervisor::attach();
         let first = supervisor
-            .start_ephemeral(ephemeral("echo ${port}; sleep 30"))
+            .start_ephemeral(ephemeral("echo \"$PORT\"\nsleep 30"))
             .map_err(|error| error.to_string())?;
         let second = supervisor
-            .start_ephemeral(ephemeral("echo ${port}; sleep 30"))
+            .start_ephemeral(ephemeral("echo \"$PORT\"\nsleep 30"))
             .map_err(|error| error.to_string())?;
         if first.port == second.port {
             return Err(format!("both copies used {}", first.port));
@@ -970,9 +1008,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_service_is_announced_while_it_is_starting() -> Result<(), String> {
+        let supervisor = Supervisor::attach();
+        let spec = slow_http("api", &script("sleep 30"));
+        supervisor
+            .reconcile(vec![spec])
+            .map_err(|error| error.to_string())?;
+        let notice = supervisor
+            .poll_notice()
+            .ok_or("a new service sent no notice")?;
+        if notice.id != "local/api" || notice.state != State::Starting {
+            return Err(format!(
+                "notice was {} {}",
+                notice.id,
+                notice.state.as_str()
+            ));
+        }
+        supervisor.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_removed_service_is_announced_before_the_process_exits() -> Result<(), String> {
+        let supervisor = Supervisor::attach();
+        let spec = slow_http("api", &script("sleep 30"));
+        supervisor
+            .reconcile(vec![spec])
+            .map_err(|error| error.to_string())?;
+        while supervisor.poll_notice().is_some() {}
+        supervisor
+            .reconcile(Vec::new())
+            .map_err(|error| error.to_string())?;
+        if supervisor.list().iter().any(|row| row.name == "api") {
+            return Err("a retired service stayed in the list".to_string());
+        }
+        let notice = supervisor
+            .poll_notice()
+            .ok_or("removing a service sent no notice")?;
+        if notice.id != "local/api" {
+            return Err(format!("notice was {}", notice.id));
+        }
+        supervisor.shutdown().await;
+        Ok(())
+    }
+
+    fn slow_http(name: &str, run: &str) -> Spec {
+        let mut draft = Draft::persistent(name, project(), run);
+        draft.health = Some(DraftHealth::Http {
+            url: "http://127.0.0.1:${port}/health".to_string(),
+            every: "30s".to_string(),
+        });
+        Spec::parse(draft).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[tokio::test]
+    async fn an_adjusted_service_is_announced_before_it_is_healthy() -> Result<(), String> {
+        let supervisor = Supervisor::attach();
+        supervisor
+            .reconcile(vec![slow_http("api", &script("sleep 30"))])
+            .map_err(|error| error.to_string())?;
+        while supervisor.poll_notice().is_some() {}
+        supervisor
+            .reconcile(vec![slow_http("api", &script("sleep 31"))])
+            .map_err(|error| error.to_string())?;
+        let mut saw_start = false;
+        while let Some(notice) = supervisor.poll_notice() {
+            if notice.id == "local/api" && notice.state == State::Starting {
+                saw_start = true;
+            }
+        }
+        if !saw_start {
+            return Err("an adjusted service sent no starting notice".to_string());
+        }
+        let rows = supervisor.list();
+        if rows.len() != 1 || rows[0].name != "api" || rows[0].state != State::Starting {
+            return Err(format!(
+                "list was {}",
+                rows.iter()
+                    .map(|row| format!("{} {}", row.name, row.state.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        supervisor.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn an_unchanged_spec_stays_up() -> Result<(), String> {
         let supervisor = Supervisor::attach();
-        let mut draft = Draft::persistent("api", project(), "echo once; sleep 30");
+        let mut draft = Draft::persistent("api", project(), &script("echo once\nsleep 30"));
         draft.backoff = Some(Duration::from_millis(20));
         let spec = Spec::parse(draft).map_err(|error| error.to_string())?;
         supervisor

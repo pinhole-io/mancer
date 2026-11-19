@@ -33,7 +33,7 @@ enum Block {
 
 /// Draw `source` as Markdown. An open fence or mark stays visible.
 pub(crate) fn view(source: &str) -> impl IntoElement {
-    let mut column = div().w_full().flex().flex_col().gap_2();
+    let mut column = div().w_full().min_w(px(0.)).flex().flex_col().gap_2();
     for block in parse(source) {
         column = column.child(draw_block(block));
     }
@@ -58,7 +58,11 @@ fn draw_block(block: Block) -> gpui::AnyElement {
 }
 
 fn draw_heading(level: u8, text: &str) -> gpui::Div {
-    let row = div().font_weight(FontWeight::BOLD).child(rich(text));
+    let row = div()
+        .w_full()
+        .min_w(px(0.))
+        .font_weight(FontWeight::BOLD)
+        .child(rich(text));
     match level {
         1 => row.text_xl(),
         2 => row.text_lg(),
@@ -67,7 +71,7 @@ fn draw_heading(level: u8, text: &str) -> gpui::Div {
 }
 
 fn lines(text: &str) -> gpui::Div {
-    let mut column = div().flex().flex_col();
+    let mut column = div().w_full().min_w(px(0.)).flex().flex_col();
     for line in text.split('\n') {
         column = column.child(rich(line));
     }
@@ -87,7 +91,7 @@ fn list(items: Vec<String>, ordered: bool) -> gpui::Div {
                 .flex()
                 .gap_2()
                 .child(div().w(px(28.)).text_color(style::muted()).child(marker))
-                .child(div().flex_1().child(rich(&item))),
+                .child(div().w_full().min_w(px(0.)).flex_1().child(rich(&item))),
         );
     }
     column
@@ -108,7 +112,12 @@ fn code_block(text: &str) -> gpui::Div {
 }
 
 fn rich(source: &str) -> impl IntoElement {
-    let mut row = div().flex().flex_wrap().items_baseline();
+    let mut row = div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_wrap()
+        .items_baseline();
     let mut any = false;
     for piece in inline(source) {
         if let Piece::Link { label, href } = piece {
@@ -118,9 +127,12 @@ fn rich(source: &str) -> impl IntoElement {
         }
         let style = piece_style(&piece);
         let text = piece_body(&piece);
-        for word in words(&text) {
-            any = true;
-            row = row.child(styled_word(&word, style));
+        if text.is_empty() {
+            continue;
+        }
+        any = true;
+        for word in wrap_words(&text) {
+            row = row.child(styled_run(&word, style.clone()));
         }
     }
     if !any {
@@ -168,26 +180,27 @@ fn web_url(href: &str) -> Option<String> {
     }
 }
 
-fn words(text: &str) -> Vec<String> {
+/// One flex child per word so a long line wraps instead of running under the pane edge.
+fn wrap_words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
-    let mut current = String::new();
+    let mut word = String::new();
     for ch in text.chars() {
-        current.push(ch);
+        word.push(ch);
         if ch.is_whitespace() {
-            words.push(std::mem::take(&mut current));
+            words.push(std::mem::take(&mut word));
         }
     }
-    if !current.is_empty() {
-        words.push(current);
+    if !word.is_empty() {
+        words.push(word);
     }
     words
 }
 
-fn styled_word(word: &str, style: Option<HighlightStyle>) -> impl IntoElement {
-    let text = word.to_string();
-    let mut view = StyledText::new(text.clone());
+fn styled_run(text: &str, style: Option<HighlightStyle>) -> impl IntoElement {
+    let owned = text.to_string();
+    let mut view = StyledText::new(owned.clone());
     if let Some(style) = style {
-        view = view.with_highlights(vec![(0..text.len(), style)]);
+        view = view.with_highlights(vec![(0..owned.len(), style)]);
     }
     view
 }
@@ -361,7 +374,7 @@ fn take_paragraph(lines: &[&str], start: usize) -> (String, usize) {
     let mut index = start;
     while index < lines.len() && !is_structural(lines[index]) {
         if !text.is_empty() {
-            text.push('\n');
+            text.push(' ');
         }
         text.push_str(lines[index].trim());
         index += 1;
@@ -592,7 +605,7 @@ fn flush(pieces: &mut Vec<Piece>, plain: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, Piece, inline, parse, web_url};
+    use super::{Block, Piece, inline, parse, web_url, wrap_words};
 
     #[test]
     fn marks_and_a_word_with_underscores() -> Result<(), String> {
@@ -642,6 +655,22 @@ mod tests {
         ];
         if pieces != expected {
             return Err(format!("pieces were {pieces:?}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_sentence_stays_one_paragraph() -> Result<(), String> {
+        let blocks = parse("This project is Mancer\n, a Rust-based chief of staff.\n");
+        let expected = vec![Block::Paragraph(
+            "This project is Mancer , a Rust-based chief of staff.".to_string(),
+        )];
+        if blocks != expected {
+            return Err(format!("blocks were {blocks:?}"));
+        }
+        let words = wrap_words("aims to coordinate ");
+        if words != ["aims ", "to ", "coordinate "] {
+            return Err(format!("words were {words:?}"));
         }
         Ok(())
     }

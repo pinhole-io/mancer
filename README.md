@@ -10,7 +10,7 @@ The client links `mancer-protocol` only. It does not link the daemon.
 | --- | --- |
 | `crates/mancer-protocol` | MIT (`LICENSE-PROTOCOL`) |
 | `crates/mancer-ui` | GPL-3.0-only (`LICENSE-CLIENT`) |
-| `crates/mancer-acp`, `crates/mancer-stub-agent`, `crates/mancer-lua`, `crates/mancer-daemon` | Proprietary (`LICENSE-DAEMON`) |
+| `crates/mancer-acp`, `crates/mancer-stub-agent`, `crates/mancer-lua`, `crates/mancer-daemon`, `crates/mancer-mcp`, `crates/mancer-schedule`, `crates/mancer-services` | Proprietary (`LICENSE-DAEMON`) |
 
 ## Requirements
 

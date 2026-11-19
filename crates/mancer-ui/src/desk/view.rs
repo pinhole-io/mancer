@@ -3,7 +3,7 @@
 use gpui::{Context, DragMoveEvent, SharedString, Window, div, prelude::*, px};
 use mancer_protocol::{Decision, ThreadRow};
 
-use crate::{guide, style};
+use crate::style;
 
 use super::pane::{
     PanelState, agent_modal, agent_start, center_row, input_panel, menu_hits, rail_width_at,
@@ -13,8 +13,8 @@ use super::rail::{JobView, RailSide, ReviewView, ServiceView, rail, resize_handl
 use super::schedule::{job_modal, runs_modal};
 use super::settings::{self, Pane};
 use super::transcript::{
-    Block, agent_board, agent_rows, describe, draw_entry, has_conversation, thinking_label,
-    tool_card, tool_menu, transcript_blocks,
+    Block, agent_board, agent_rows, awaiting_model, describe, draw_entry, has_conversation,
+    thinking_label, tool_card, tool_menu, transcript_blocks,
 };
 use super::*;
 
@@ -22,11 +22,7 @@ impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let waiting = self.thinking();
         let blocks = transcript_blocks(&self.lines);
-        let show_wait = waiting
-            && !matches!(
-                self.lines.last(),
-                Some(Entry::Reply(_) | Entry::Thinking(_) | Entry::Tool(_))
-            );
+        let show_wait = waiting && awaiting_model(&self.lines);
         let mut rows = blocks.len();
         if show_wait {
             rows += 1;
@@ -36,13 +32,15 @@ impl Render for Desk {
         }
         let needle = self.filter.to_lowercase();
         let listed: Vec<ThreadRow> = self
+            .thread
             .threads
             .iter()
             .filter(|row| needle.is_empty() || row.preview.to_lowercase().contains(&needle))
             .cloned()
             .collect();
-        let active = self.thread_id.clone();
-        let active_agent = self.agent.clone();
+        let active = self.thread.thread_id.clone();
+        let active_agent = self.thread.agent.clone();
+        let working = self.working_thread();
         let model_label: SharedString = if self.model.is_empty() {
             "model".into()
         } else {
@@ -66,17 +64,16 @@ impl Render for Desk {
             .flex()
             .flex_col()
             .child(thread_head(cx, title, self.pane));
-        if self.pane == Pane::Guide {
-            main = main.child(guide::view());
-        } else if self.pane == Pane::Settings {
+        if self.pane == Pane::Settings {
             main = main.child(settings::view(
                 cx,
                 &self.drafts,
                 self.settings_from_cli,
                 &self.settings_error,
+                self.section,
             ));
         } else {
-            let picking = !has_conversation(&self.lines) && !self.chosen;
+            let picking = !has_conversation(&self.lines) && !self.thread.chosen;
             if picking {
                 let names = self.saved_agent_names();
                 main = main.child(
@@ -89,7 +86,12 @@ impl Render for Desk {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(agent_start(cx, &names, &self.agent, &self.start_error)),
+                        .child(agent_start(
+                            cx,
+                            &names,
+                            &self.thread.agent,
+                            &self.start_error,
+                        )),
                 );
             } else {
                 let mut column = thread_column()
@@ -111,10 +113,10 @@ impl Render for Desk {
                             None => column,
                         },
                         Block::Tools { start, items } => {
-                            let fallback = if self.agent.is_empty() {
+                            let fallback = if self.thread.agent.is_empty() {
                                 "harn".to_string()
                             } else {
-                                self.agent.clone()
+                                self.thread.agent.clone()
                             };
                             let agents = agent_rows(&items, &fallback);
                             if agents.len() > 1 {
@@ -219,7 +221,7 @@ impl Render for Desk {
                     PanelState {
                         model: model_label.clone(),
                         thinking: thinking_level.clone(),
-                        folder: super::pane::folder_label(&self.folder).into(),
+                        folder: super::pane::folder_label(&self.thread.folder).into(),
                         menu: self.menu,
                         names,
                         ready,
@@ -238,22 +240,27 @@ impl Render for Desk {
                 &listed,
                 &active,
                 &active_agent,
+                working
+                    .as_ref()
+                    .map(|(agent, id, phase)| (agent.as_str(), id.as_str(), *phase)),
                 self.search.clone(),
                 self.rail_width,
                 RailSide {
                     services: ServiceView {
-                        rows: &self.services,
-                        open: self.service_id.as_deref(),
-                        logs: &self.service_logs,
+                        rows: &self.service.services,
+                        open: self.service.service_id.as_deref(),
+                        logs: &self.service.service_logs,
                         trace: self.trace_open,
                     },
                     reviews: ReviewView {
-                        rows: &self.reviews,
-                        open: self.review_id.as_deref(),
-                        diff: &self.review_diff,
-                        error: &self.review_error,
+                        rows: &self.review.reviews,
+                        open: self.review.review_id.as_deref(),
+                        diff: &self.review.review_diff,
+                        error: &self.review.review_error,
                     },
-                    jobs: JobView { rows: &self.jobs },
+                    jobs: JobView {
+                        rows: &self.schedule.jobs,
+                    },
                 },
             ))
             .child(resize_handle())
@@ -270,11 +277,11 @@ impl Render for Desk {
                 cx.notify();
             }))
             .child(body);
-        if let Some(form) = self.job_form.as_ref() {
-            root = root.child(job_modal(cx, form, &self.job_fields));
+        if let Some(form) = self.schedule.job_form.as_ref() {
+            root = root.child(job_modal(cx, form, &self.schedule.job_fields));
         }
-        if self.runs_open {
-            root = root.child(runs_modal(cx, &self.runs));
+        if self.schedule.runs_open {
+            root = root.child(runs_modal(cx, &self.schedule.runs));
         }
         if self.menu == Menu::Agents {
             let names = menu_hits(&self.saved_agent_names(), &self.menu_query);

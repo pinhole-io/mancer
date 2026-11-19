@@ -6,7 +6,9 @@
 mod client;
 mod codec;
 mod error;
+mod memory;
 mod message;
+mod schedule;
 mod socket;
 
 pub use client::Client;
@@ -18,6 +20,7 @@ pub use error::{
     CODE_INTERNAL, CODE_INVALID, CODE_METHOD, CODE_NO_PERMISSION, CODE_NO_SESSION, CODE_PARAMS,
     CODE_PARSE, CODE_SESSION_OPEN, CODE_TURN, ProtocolError,
 };
+pub use memory::{MEMORY_CLOSE, MEMORY_OPEN, is_memory_marker, strip_memory};
 pub use message::{
     AgentConfig, AgentSection, Decision, JobList, JobRun, JobSave, JobStatus, LineRole,
     MAX_AGENT_ARG_BYTES, MAX_AGENT_ARGS, MAX_AGENTS, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
@@ -31,13 +34,28 @@ pub use message::{
     ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId, ThreadList, ThreadRow,
     ToolKind, TranscriptLine, agent_name_from_program, valid_agent_name, valid_agent_word,
 };
+pub use schedule::{
+    ScheduleLabel, daily_label, every_label, hourly_label, rate_label, read_schedule_label,
+    weekdays_label,
+};
 pub use socket::{
     MAX_FRAME_BYTES, default_socket_dir, default_socket_path, mcp_socket_path, prepare_socket_dir,
+    replace_socket,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_regular_file_is_not_unlinked() {
+        let path = std::env::temp_dir().join(format!("mancer-not-sock-{}", std::process::id()));
+        std::fs::write(&path, b"keep").expect("write");
+        let error = replace_socket(&path).expect_err("file");
+        assert!(error.to_string().contains("not a socket"));
+        assert_eq!(std::fs::read(&path).expect("read"), b"keep");
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn ui_crate_does_not_name_closed_crates() -> Result<(), ProtocolError> {
@@ -48,6 +66,7 @@ mod tests {
         })?;
         let forbidden = [
             "mancer-daemon",
+            "mancer-mcp",
             "mancer-acp",
             "mancer-lua",
             "mancer-services",
@@ -65,6 +84,49 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn every_method_is_in_the_protocol_doc() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/protocol.md");
+        let text = std::fs::read_to_string(&path).expect("protocol doc");
+        let methods = [
+            METHOD_START,
+            METHOD_PROMPT,
+            METHOD_DECIDE,
+            METHOD_THREADS,
+            METHOD_OPEN,
+            METHOD_MODELS,
+            METHOD_MODEL,
+            METHOD_THINKING,
+            METHOD_PATHS,
+            METHOD_DELETE,
+            METHOD_SERVICE_LIST,
+            METHOD_SERVICE_LOGS,
+            METHOD_SERVICE_START,
+            METHOD_SERVICE_STOP,
+            METHOD_SERVICE_RESTART,
+            METHOD_SERVICE_PERSIST,
+            METHOD_REVIEW_LIST,
+            METHOD_REVIEW_DIFF,
+            METHOD_REVIEW_ACCEPT,
+            METHOD_REVIEW_TOSS,
+            METHOD_JOB_LIST,
+            METHOD_JOB_RUN,
+            METHOD_JOB_PAUSE,
+            METHOD_JOB_RESUME,
+            METHOD_JOB_SAVE,
+            METHOD_JOB_REMOVE,
+            METHOD_CONFIG_GET,
+            METHOD_CONFIG_SET,
+            METHOD_EVENT,
+        ];
+        for method in methods {
+            assert!(
+                text.contains(method),
+                "{method} is missing from the protocol doc"
+            );
+        }
     }
 
     #[test]

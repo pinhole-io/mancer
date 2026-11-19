@@ -32,6 +32,7 @@ pub(super) fn rail(
     rows: &[ThreadRow],
     active: &str,
     active_agent: &str,
+    working: Option<(&str, &str, u8)>,
     search: Entity<Composer>,
     width: f32,
     side: RailSide<'_>,
@@ -57,11 +58,14 @@ pub(super) fn rail(
         let title: SharedString = row.preview.clone().into();
         let age: SharedString = format!("{}  {}", row.agent, short_age(&row.updated_at)).into();
         let element_id = format!("{}:{}", row.agent, row.id);
+        let work = working
+            .and_then(|(agent, id, phase)| (row.agent == agent && row.id == id).then_some(phase));
         list = list.child(style::thread_row(
             &element_id,
             title,
             age,
             selected,
+            work,
             cx.listener(move |desk, _, _, cx| {
                 desk.open_thread(Some(agent.clone()), Some(id.clone()));
                 cx.notify();

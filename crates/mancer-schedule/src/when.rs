@@ -92,21 +92,15 @@ fn bound_rate(secs: u64) -> Result<u64, ScheduleError> {
 }
 
 pub fn rate_label(secs: u64) -> String {
-    if secs > 0 && secs.is_multiple_of(3_600) {
-        format!("{}h", secs / 3_600)
-    } else if secs > 0 && secs.is_multiple_of(60) {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{secs}s")
-    }
+    mancer_protocol::rate_label(secs)
 }
 
 pub fn label(schedule: &Schedule) -> String {
     match schedule {
-        Schedule::Daily { hour, minute } => format!("daily {hour:02}:{minute:02}"),
-        Schedule::Weekdays { hour, minute } => format!("weekdays {hour:02}:{minute:02}"),
-        Schedule::Hourly => "hourly".to_string(),
-        Schedule::Every { secs } => format!("every {secs}s"),
+        Schedule::Daily { hour, minute } => mancer_protocol::daily_label(*hour, *minute),
+        Schedule::Weekdays { hour, minute } => mancer_protocol::weekdays_label(*hour, *minute),
+        Schedule::Hourly => mancer_protocol::hourly_label().to_string(),
+        Schedule::Every { secs } => mancer_protocol::every_label(&format!("{secs}s")),
         Schedule::Cron { fields } => fields
             .iter()
             .map(|field| match field {

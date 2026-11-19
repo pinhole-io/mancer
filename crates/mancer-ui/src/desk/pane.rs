@@ -8,19 +8,11 @@ use crate::style;
 use super::settings::Pane;
 use super::*;
 
-/// Thread title, the style guide, settings, and the new-chat icon.
+/// Thread title and the new-chat icon. The settings gear is at the right edge.
 pub(super) fn thread_head(cx: &mut Context<Desk>, title: SharedString, pane: Pane) -> Div {
-    let guide_label: SharedString = if pane == Pane::Guide {
-        "Chat".into()
-    } else {
-        "Style".into()
-    };
-    let settings_label: SharedString = if pane == Pane::Settings {
-        "Chat".into()
-    } else {
-        "Settings".into()
-    };
+    let settings_on = pane == Pane::Settings;
     div()
+        .relative()
         .h(style::bar())
         .min_h(style::bar())
         .max_h(style::bar())
@@ -31,51 +23,27 @@ pub(super) fn thread_head(cx: &mut Context<Desk>, title: SharedString, pane: Pan
         .items_center()
         .border_b_1()
         .border_color(style::border())
-        .child(center_row(
-            thread_column()
+        .child(
+            div()
+                .w_full()
+                .px(px(40.))
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
+                .justify_center()
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_sm()
-                        .text_color(style::text())
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
+                    thread_column()
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .child(style::text_line(
-                            "style-guide".into(),
-                            guide_label,
-                            cx.listener(|desk, _, _, cx| {
-                                desk.pane = if desk.pane == Pane::Guide {
-                                    Pane::Chat
-                                } else {
-                                    Pane::Guide
-                                };
-                                cx.notify();
-                            }),
-                        ))
-                        .child(style::text_line(
-                            "settings".into(),
-                            settings_label,
-                            cx.listener(|desk, _, _, cx| {
-                                if desk.pane == Pane::Settings {
-                                    desk.pane = Pane::Chat;
-                                } else {
-                                    desk.open_settings(cx);
-                                }
-                                cx.notify();
-                            }),
-                        ))
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_sm()
+                                .text_color(style::text())
+                                .child(title),
+                        )
                         .child(style::icon_button(
                             "new-chat",
                             "+",
@@ -86,7 +54,29 @@ pub(super) fn thread_head(cx: &mut Context<Desk>, title: SharedString, pane: Pan
                             }),
                         )),
                 ),
-        ))
+        )
+        .child(
+            div()
+                .absolute()
+                .right(px(6.))
+                .top(px(0.))
+                .h_full()
+                .flex()
+                .items_center()
+                .child(style::icon_toggle(
+                    "settings",
+                    "⚙\u{FE0E}",
+                    settings_on,
+                    cx.listener(|desk, _, _, cx| {
+                        if desk.pane == Pane::Settings {
+                            desk.pane = Pane::Chat;
+                        } else {
+                            desk.open_settings(cx);
+                        }
+                        cx.notify();
+                    }),
+                )),
+        )
 }
 
 /// Row that centers the thread column in the pane.

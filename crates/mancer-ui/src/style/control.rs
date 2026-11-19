@@ -92,6 +92,37 @@ pub fn icon_button(
     bright: bool,
     on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let face = if bright {
+        IconFace::Accent
+    } else {
+        IconFace::Idle
+    };
+    icon_box(id, glyph, face, on_click)
+}
+
+/// Square icon that keeps the selected fill while it is on.
+pub fn icon_toggle(
+    id: &'static str,
+    glyph: &'static str,
+    on: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let face = if on { IconFace::On } else { IconFace::Idle };
+    icon_box(id, glyph, face, on_click)
+}
+
+enum IconFace {
+    Idle,
+    Accent,
+    On,
+}
+
+fn icon_box(
+    id: &'static str,
+    glyph: &'static str,
+    face: IconFace,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     let mut button = div()
         .id(id)
         .w(px(28.))
@@ -104,18 +135,22 @@ pub fn icon_button(
         .cursor_pointer()
         .child(glyph)
         .on_mouse_down(MouseButton::Left, on_click);
-    if bright {
-        button = button
+    button = match face {
+        IconFace::Accent => button
             .bg(accent_fill())
             .text_color(on_accent())
             .hover(|mark| mark.bg(accent_fill_hover()).text_color(on_accent()))
-            .active(|mark| mark.bg(accent_fill_pressed()).text_color(on_accent()));
-    } else {
-        button = button
+            .active(|mark| mark.bg(accent_fill_pressed()).text_color(on_accent())),
+        IconFace::On => button
+            .bg(selected())
+            .text_color(text())
+            .hover(|mark| mark.bg(selected_hover()).text_color(text()))
+            .active(|mark| mark.bg(selected_pressed()).text_color(text())),
+        IconFace::Idle => button
             .text_color(muted())
             .hover(|mark| mark.bg(chip()).text_color(text()))
-            .active(|mark| mark.bg(row_pressed()).text_color(text()));
-    }
+            .active(|mark| mark.bg(row_pressed()).text_color(text())),
+    };
     button
 }
 
@@ -150,12 +185,35 @@ pub fn tool_chip(
     )
 }
 
+/// One frame of the running-turn mark.
+pub fn work_glyph(phase: u8) -> &'static str {
+    match phase % 3 {
+        0 => "·",
+        1 => "•",
+        _ => "●",
+    }
+}
+
+fn work_mark(phase: u8) -> Div {
+    div()
+        .flex_none()
+        .w(px(12.))
+        .flex()
+        .justify_center()
+        .text_xs()
+        .text_color(focus_border())
+        .child(work_glyph(phase))
+}
+
 /// Thread title row. The title opens the thread. The mark deletes it.
+///
+/// `work` is the animation frame while that thread's turn is running.
 pub fn thread_row(
     id: &str,
     title: SharedString,
     age: SharedString,
     is_selected: bool,
+    work: Option<u8>,
     on_open: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     on_delete: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -198,6 +256,7 @@ pub fn thread_row(
                 .gap_2()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, on_open)
+                .children(work.map(work_mark))
                 .child(
                     div()
                         .flex_1()

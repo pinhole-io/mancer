@@ -29,6 +29,20 @@ pub(super) fn plain_tool(title: &str) -> Entry {
     })
 }
 
+/// The model has not written a reply, a thought, or a tool yet.
+///
+/// Memory marks and notes sit after the answer. They do not bring the wait label back.
+pub(super) fn awaiting_model(lines: &[Entry]) -> bool {
+    for entry in lines.iter().rev() {
+        match entry {
+            Entry::Memory(_) | Entry::Note(_) => continue,
+            Entry::Reply(_) | Entry::Thinking(_) | Entry::Tool(_) => return false,
+            Entry::User(_) => return true,
+        }
+    }
+    true
+}
+
 pub(super) fn has_conversation(lines: &[Entry]) -> bool {
     lines.iter().any(|entry| {
         matches!(
@@ -506,13 +520,29 @@ pub(super) fn composer_insert(
 }
 
 pub(super) fn describe(request: &PermissionRequest) -> String {
-    if let Some(command) = &request.command {
-        return format!("execute {command}");
+    let full = if let Some(command) = &request.command {
+        format!("execute {command}")
+    } else if request.title.is_empty() {
+        request.kind.as_str().to_string()
+    } else {
+        request.title.clone()
+    };
+    clip_visible(&full, 200)
+}
+
+fn clip_visible(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (index, ch) in text.chars().enumerate() {
+        if index + 1 == max && text.chars().nth(max).is_some() {
+            out.push('…');
+            break;
+        }
+        if index >= max {
+            break;
+        }
+        out.push(ch);
     }
-    if request.title.is_empty() {
-        return request.kind.as_str().to_string();
-    }
-    request.title.clone()
+    out
 }
 
 #[cfg(test)]
@@ -522,8 +552,8 @@ mod tests {
     use mancer_protocol::MemoryMarker;
 
     use super::{
-        Block, Entry, ToolFace, agent_rows, append_reply, append_thinking, describe,
-        has_conversation, memory_mark, plain_tool, tool_caption, tool_text_lines,
+        Block, Entry, ToolFace, agent_rows, append_reply, append_thinking, awaiting_model,
+        describe, has_conversation, memory_mark, plain_tool, tool_caption, tool_text_lines,
         transcript_blocks,
     };
 
@@ -533,6 +563,21 @@ mod tests {
         assert!(!has_conversation(&lines));
         assert!(has_conversation(&[Entry::User("hello".to_string())]));
         assert!(!has_conversation(&[Entry::Memory(MemoryMarker::Saved)]));
+    }
+
+    #[test]
+    fn a_saved_mark_does_not_bring_the_wait_back() {
+        let lines = vec![
+            Entry::User("hi".to_string()),
+            Entry::Memory(MemoryMarker::Injected),
+            Entry::Reply("Hi! How can I help?".to_string()),
+            Entry::Memory(MemoryMarker::Saved),
+        ];
+        assert!(!awaiting_model(&lines));
+        assert!(awaiting_model(&[
+            Entry::User("hi".to_string()),
+            Entry::Memory(MemoryMarker::Injected),
+        ]));
     }
 
     #[test]

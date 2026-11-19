@@ -40,7 +40,7 @@ pub fn run(project: &Path, op: ReviewOp) -> Result<Value, String> {
 /// Create a task worktree in the project git root.
 ///
 /// The caller does not choose the path or the branch.
-pub fn open(repo: &Path) -> Result<ReviewRow, String> {
+pub(crate) fn open(repo: &Path) -> Result<ReviewRow, String> {
     let repo = require_git_root(repo)?;
     let id = unique_id();
     let branch = branch_of(&id)?;

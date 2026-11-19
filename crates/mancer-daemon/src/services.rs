@@ -136,13 +136,14 @@ fn status_list(supervisor: &Supervisor) -> Vec<serde_json::Value> {
 }
 
 fn status_json(status: &mancer_services::Status) -> serde_json::Value {
-    serde_json::json!({
-        "id": status.id,
-        "name": status.name,
-        "state": status.state.as_str(),
-        "port": status.port,
-        "on_crash": status.on_crash.as_str(),
-    })
+    let row = mancer_protocol::ServiceStatus {
+        id: status.id.clone(),
+        name: status.name.clone(),
+        state: status.state.as_str().to_string(),
+        port: status.port,
+        on_crash: status.on_crash.as_str().to_string(),
+    };
+    serde_json::to_value(&row).unwrap_or_else(|_| serde_json::json!({}))
 }
 
 pub fn notice(notice: &mancer_services::Notice) -> mancer_protocol::ServerNotice {
@@ -167,6 +168,37 @@ pub fn pump(
         notices.push(notice(&item));
     }
     Ok(notices)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use mancer_lua::{InMemoryStore, Runtime};
+    use mancer_protocol::{ClientFrame, SessionId};
+
+    use super::{ServiceHost, ServiceOp, open, run};
+
+    #[test]
+    fn a_service_list_frame_runs_without_a_socket() {
+        let frame = ClientFrame::ServiceList {
+            id: 1,
+            session_id: SessionId::new("desk").expect("session"),
+        };
+        let ClientFrame::ServiceList { .. } = frame else {
+            panic!("service list frame");
+        };
+        let lua = Runtime::open(None, Arc::new(InMemoryStore::default())).expect("lua");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let host = ServiceHost::new(open(&lua).expect("supervisor"), None);
+            let listed = run(&host, &lua, ServiceOp::List).expect("list");
+            assert!(listed.get("services").is_some());
+        });
+    }
 }
 
 impl ServiceHost {

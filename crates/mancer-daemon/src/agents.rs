@@ -1,4 +1,4 @@
-//! Named agent processes. One process per saved agent.
+//! Named agents. Each thread gets its own process.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -15,10 +15,41 @@ pub(crate) enum Brain {
 
 pub(crate) type Decide = Arc<dyn Fn(PermissionAsk) -> Decision + Send + Sync>;
 
+const MAX_LIVE_THREADS: usize = 16;
+
+struct LiveThread {
+    id: String,
+    brain: Arc<Brain>,
+    preview: String,
+    updated_at: String,
+    folder: String,
+}
+
 struct Entry {
     spec: AgentSpec,
-    brain: Option<Arc<Brain>>,
+    threads: Vec<LiveThread>,
     error: String,
+}
+
+pub(crate) struct LiveRef {
+    pub brain: Arc<Brain>,
+    pub id: String,
+    pub preview: String,
+    pub updated_at: String,
+    pub folder: String,
+}
+
+pub(crate) enum Attach {
+    Resume(LiveRef),
+    Fresh { brain: Arc<Brain> },
+}
+
+pub(crate) struct ListedThread {
+    pub name: String,
+    pub id: String,
+    pub preview: String,
+    pub updated_at: String,
+    pub folder: String,
 }
 
 pub(crate) struct AgentView {
@@ -45,13 +76,6 @@ impl Boot {
     fn pending() -> Arc<Self> {
         Arc::new(Self {
             ready: Mutex::new(false),
-            cv: Condvar::new(),
-        })
-    }
-
-    fn done() -> Arc<Self> {
-        Arc::new(Self {
-            ready: Mutex::new(true),
             cv: Condvar::new(),
         })
     }
@@ -140,50 +164,6 @@ pub(crate) fn plan(current: &[AgentSpec], desired: &[AgentSpec]) -> Vec<AgentSte
 }
 
 impl Roster {
-    pub(crate) async fn open(
-        specs: Vec<AgentSpec>,
-        from_cli: bool,
-        config_dir: Option<PathBuf>,
-        project: PathBuf,
-        decide: Decide,
-    ) -> Result<Self, String> {
-        let fallback = specs.is_empty() && !from_cli;
-        let specs = if fallback {
-            vec![AgentSpec {
-                name: "harn".to_string(),
-                argv: Vec::new(),
-            }]
-        } else {
-            specs
-        };
-        let mut entries = Vec::new();
-        for spec in specs {
-            match launch(&spec, &project, &decide).await {
-                Ok(brain) => entries.push(Entry {
-                    spec,
-                    brain: Some(Arc::new(brain)),
-                    error: String::new(),
-                }),
-                Err(error) if fallback => return Err(error),
-                Err(error) => entries.push(Entry {
-                    spec,
-                    brain: None,
-                    error,
-                }),
-            }
-        }
-        Ok(Self {
-            entries,
-            pending: Vec::new(),
-            from_cli,
-            applying: false,
-            config_dir,
-            project,
-            decide,
-            boot: Boot::done(),
-        })
-    }
-
     /// A roster whose programs start after the socket is open.
     pub(crate) fn pending(
         specs: Vec<AgentSpec>,
@@ -214,7 +194,7 @@ impl Roster {
             .map(|entry| AgentView {
                 name: entry.spec.name.clone(),
                 argv: entry.spec.argv.clone(),
-                state: if entry.brain.is_some() {
+                state: if entry.error.is_empty() {
                     "running".to_string()
                 } else {
                     "failed".to_string()
@@ -224,16 +204,20 @@ impl Roster {
             .collect()
     }
 
-    pub(crate) fn running(&self) -> Vec<(String, Arc<Brain>)> {
-        self.entries
-            .iter()
-            .filter_map(|entry| {
-                entry
-                    .brain
-                    .clone()
-                    .map(|brain| (entry.spec.name.clone(), brain))
-            })
-            .collect()
+    pub(crate) fn thread_rows(&self) -> Vec<ListedThread> {
+        let mut rows = Vec::new();
+        for entry in &self.entries {
+            for live in &entry.threads {
+                rows.push(ListedThread {
+                    name: entry.spec.name.clone(),
+                    id: live.id.clone(),
+                    preview: live.preview.clone(),
+                    updated_at: live.updated_at.clone(),
+                    folder: live.folder.clone(),
+                });
+            }
+        }
+        rows
     }
 
     pub(crate) fn pick(&self, requested: Option<&str>) -> Result<String, String> {
@@ -241,43 +225,75 @@ impl Roster {
             return Err("agents are updating".to_string());
         }
         if let Some(name) = requested.filter(|name| !name.is_empty()) {
-            if self.entries.iter().any(|entry| entry.spec.name == name) {
-                return Ok(name.to_string());
+            let entry = self
+                .entries
+                .iter()
+                .find(|entry| entry.spec.name == name)
+                .ok_or_else(|| format!("unknown agent {name}"))?;
+            if !entry.error.is_empty() {
+                return Err(entry.error.clone());
             }
-            return Err(format!("unknown agent {name}"));
+            return Ok(name.to_string());
         }
-        self.running()
-            .into_iter()
-            .next()
-            .map(|(name, _)| name)
+        self.entries
+            .iter()
+            .find(|entry| entry.error.is_empty())
+            .map(|entry| entry.spec.name.clone())
             .ok_or_else(|| "no agent is running".to_string())
     }
 
-    pub(crate) fn brain(&self, name: &str) -> Result<Arc<Brain>, String> {
-        if self.applying {
-            return Err("agents are updating".to_string());
+    pub(crate) fn thread_brain(
+        &self,
+        requested: Option<&str>,
+        thread: &str,
+    ) -> Result<(String, Arc<Brain>), String> {
+        if thread.is_empty() {
+            return Err("open a thread first".to_string());
         }
+        let name = self.pick(requested)?;
         let entry = self
             .entries
             .iter()
             .find(|entry| entry.spec.name == name)
             .ok_or_else(|| format!("unknown agent {name}"))?;
-        entry.brain.clone().ok_or_else(|| {
-            if entry.error.is_empty() {
-                format!("{name} is not running")
-            } else {
-                entry.error.clone()
-            }
-        })
+        let live = entry
+            .threads
+            .iter()
+            .find(|live| live.id == thread)
+            .ok_or_else(|| "that thread is not running".to_string())?;
+        Ok((name, Arc::clone(&live.brain)))
     }
 
-    pub(crate) fn brain_for(
+    pub(crate) fn latest_brain(
         &self,
         requested: Option<&str>,
     ) -> Result<(String, Arc<Brain>), String> {
         let name = self.pick(requested)?;
-        let brain = self.brain(&name)?;
-        Ok((name, brain))
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.spec.name == name)
+            .ok_or_else(|| format!("unknown agent {name}"))?;
+        let live = entry
+            .threads
+            .iter()
+            .max_by(|left, right| left.updated_at.cmp(&right.updated_at))
+            .ok_or_else(|| "open a thread first".to_string())?;
+        Ok((name, Arc::clone(&live.brain)))
+    }
+
+    pub(crate) fn touch(&mut self, name: &str, id: &str) {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.spec.name == name)
+        else {
+            return;
+        };
+        let Some(live) = entry.threads.iter_mut().find(|live| live.id == id) else {
+            return;
+        };
+        live.updated_at = utc_stamp();
     }
 }
 
@@ -290,40 +306,150 @@ pub(crate) async fn launch_pending(roster: &Mutex<Roster>) {
     let boot = Arc::clone(&lock(roster).boot);
     let _notify = BootGuard(boot);
     let _clear = ApplyFlag(roster);
-    let (project, decide, specs) = {
+    let specs = {
         let mut roster = lock(roster);
+        std::mem::take(&mut roster.pending)
+    };
+    let entries = specs.into_iter().map(record).collect();
+    lock(roster).entries = entries;
+}
+
+pub(crate) async fn attach(
+    roster: &Mutex<Roster>,
+    name: &str,
+    thread_id: Option<&str>,
+    folder: &Path,
+) -> Result<Attach, String> {
+    if lock(roster).applying {
+        return Err("agents are updating".to_string());
+    }
+    if let Some(id) = thread_id.filter(|id| !id.is_empty()) {
+        let live = {
+            let roster = lock(roster);
+            let entry = roster
+                .entries
+                .iter()
+                .find(|entry| entry.spec.name == name)
+                .ok_or_else(|| format!("unknown agent {name}"))?;
+            if !entry.error.is_empty() {
+                return Err(entry.error.clone());
+            }
+            entry
+                .threads
+                .iter()
+                .find(|live| live.id == id)
+                .map(|live| LiveRef {
+                    brain: Arc::clone(&live.brain),
+                    id: live.id.clone(),
+                    preview: live.preview.clone(),
+                    updated_at: live.updated_at.clone(),
+                    folder: live.folder.clone(),
+                })
+        };
+        return match live {
+            Some(live) => Ok(Attach::Resume(live)),
+            None => Err("that thread is not running".to_string()),
+        };
+    }
+    let (spec, project, decide) = {
+        let roster = lock(roster);
+        let entry = roster
+            .entries
+            .iter()
+            .find(|entry| entry.spec.name == name)
+            .ok_or_else(|| format!("unknown agent {name}"))?;
+        if !entry.error.is_empty() {
+            return Err(entry.error.clone());
+        }
+        if entry.threads.len() >= MAX_LIVE_THREADS {
+            return Err(format!("{name} already has {MAX_LIVE_THREADS} threads"));
+        }
         (
+            entry.spec.clone(),
             roster.project.clone(),
             Arc::clone(&roster.decide),
-            std::mem::take(&mut roster.pending),
         )
     };
-    let mut joins = Vec::with_capacity(specs.len());
-    for spec in specs {
-        let project = project.clone();
-        let decide = Arc::clone(&decide);
-        joins.push(tokio::spawn(async move {
-            let result = launch(&spec, &project, &decide).await;
-            (spec, result)
-        }));
+    let brain = launch(&spec, &project, folder, &decide).await?;
+    Ok(Attach::Fresh {
+        brain: Arc::new(brain),
+    })
+}
+
+pub(crate) async fn start_fresh(
+    roster: &Mutex<Roster>,
+    requested: Option<&str>,
+    folder: &Path,
+) -> Result<(String, Arc<Brain>), String> {
+    let name = lock(roster).pick(requested)?;
+    match attach(roster, &name, None, folder).await? {
+        Attach::Fresh { brain } => Ok((name, brain)),
+        Attach::Resume(_) => Err("the thread did not open".to_string()),
     }
-    let mut entries = Vec::with_capacity(joins.len());
-    for join in joins {
-        match join.await {
-            Ok((spec, Ok(brain))) => entries.push(Entry {
-                spec,
-                brain: Some(Arc::new(brain)),
-                error: String::new(),
-            }),
-            Ok((spec, Err(error))) => entries.push(Entry {
-                spec,
-                brain: None,
-                error,
-            }),
-            Err(_) => {}
+}
+
+pub(crate) fn store_thread(
+    roster: &Mutex<Roster>,
+    name: &str,
+    id: &str,
+    brain: Arc<Brain>,
+    preview: &str,
+    updated_at: &str,
+    folder: &Path,
+) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("the thread did not open".to_string());
+    }
+    let mut roster = lock(roster);
+    let entry = roster
+        .entries
+        .iter_mut()
+        .find(|entry| entry.spec.name == name)
+        .ok_or_else(|| format!("unknown agent {name}"))?;
+    if let Some(live) = entry.threads.iter_mut().find(|live| live.id == id) {
+        if !preview.is_empty() {
+            live.preview = preview.to_string();
         }
+        if !updated_at.is_empty() {
+            live.updated_at = updated_at.to_string();
+        }
+        if live.folder.is_empty() {
+            live.folder = folder.display().to_string();
+        }
+        return Ok(());
     }
-    lock(roster).entries = entries;
+    if entry.threads.len() >= MAX_LIVE_THREADS {
+        return Err(format!("{name} already has {MAX_LIVE_THREADS} threads"));
+    }
+    entry.threads.push(LiveThread {
+        id: id.to_string(),
+        brain,
+        preview: preview.to_string(),
+        updated_at: if updated_at.is_empty() {
+            utc_stamp()
+        } else {
+            updated_at.to_string()
+        },
+        folder: folder.display().to_string(),
+    });
+    Ok(())
+}
+
+pub(crate) fn take_thread(
+    roster: &Mutex<Roster>,
+    name: &str,
+    id: &str,
+) -> Result<Option<Arc<Brain>>, String> {
+    let mut roster = lock(roster);
+    let entry = roster
+        .entries
+        .iter_mut()
+        .find(|entry| entry.spec.name == name)
+        .ok_or_else(|| format!("unknown agent {name}"))?;
+    let Some(index) = entry.threads.iter().position(|live| live.id == id) else {
+        return Ok(None);
+    };
+    Ok(Some(entry.threads.remove(index).brain))
 }
 
 pub(crate) fn install_missing(
@@ -370,7 +496,7 @@ pub(crate) async fn save(
     desired: Vec<AgentSpec>,
     install_errors: Vec<(String, String)>,
 ) -> Result<Vec<AgentView>, String> {
-    let (from_cli, config_dir, project, decide, current) = {
+    let (from_cli, config_dir, current) = {
         let roster = lock(roster);
         if roster.applying {
             return Err("agents are updating".to_string());
@@ -378,8 +504,6 @@ pub(crate) async fn save(
         (
             roster.from_cli,
             roster.config_dir.clone(),
-            roster.project.clone(),
-            Arc::clone(&roster.decide),
             roster
                 .entries
                 .iter()
@@ -432,23 +556,12 @@ pub(crate) async fn save(
         if let Some((_, error)) = install_errors.iter().find(|(name, _)| name == &spec.name) {
             fresh.push(Entry {
                 spec: spec.clone(),
-                brain: None,
+                threads: Vec::new(),
                 error: error.clone(),
             });
             continue;
         }
-        match launch(spec, &project, &decide).await {
-            Ok(brain) => fresh.push(Entry {
-                spec: spec.clone(),
-                brain: Some(Arc::new(brain)),
-                error: String::new(),
-            }),
-            Err(error) => fresh.push(Entry {
-                spec: spec.clone(),
-                brain: None,
-                error,
-            }),
-        }
+        fresh.push(record(spec.clone()));
     }
     let views = {
         let mut roster = lock(roster);
@@ -487,10 +600,24 @@ impl Drop for ApplyFlag<'_> {
     }
 }
 
-fn adapter_package(program: &str) -> Option<&'static str> {
+struct AdapterPin {
+    package: &'static str,
+    version: &'static str,
+    integrity: &'static str,
+}
+
+fn adapter_pin(program: &str) -> Option<AdapterPin> {
     match program {
-        "claude-agent-acp" => Some("@agentclientprotocol/claude-agent-acp"),
-        "codex-acp" => Some("@agentclientprotocol/codex-acp"),
+        "claude-agent-acp" => Some(AdapterPin {
+            package: "@agentclientprotocol/claude-agent-acp",
+            version: "0.108.1",
+            integrity: "sha512-Qn1EjtmqJtEhwvMLfeWPZXLv9++hfM5dkAiVOTJEp28TBcebLR7Gypm7KGWAf1g7/ei1R3w3teOlMIl9f3+j4Q==",
+        }),
+        "codex-acp" => Some(AdapterPin {
+            package: "@agentclientprotocol/codex-acp",
+            version: "2.7.0",
+            integrity: "sha512-fFFU/tV5DltBzN4cZIh5tJEWGTZFXbwHU7I5RxPkmrGraw3jhAIuvTeudYwK3wAbV311WgIi7qONl2I8uRV2jw==",
+        }),
         _ => None,
     }
 }
@@ -499,10 +626,10 @@ fn ensure_program(program: &str) -> Result<(), String> {
     if resolve_program(program).is_some() {
         return Ok(());
     }
-    let Some(package) = adapter_package(program) else {
+    let Some(pin) = adapter_pin(program) else {
         return Ok(());
     };
-    install_adapter(package)?;
+    install_adapter(&pin)?;
     if resolve_program(program).is_some() {
         Ok(())
     } else {
@@ -510,9 +637,31 @@ fn ensure_program(program: &str) -> Result<(), String> {
     }
 }
 
-fn install_adapter(package: &str) -> Result<(), String> {
-    let mut child = std::process::Command::new("npm")
-        .args(["install", "-g", package])
+fn install_adapter(pin: &AdapterPin) -> Result<(), String> {
+    let npm = resolve_program("npm").ok_or_else(|| "npm is not available".to_string())?;
+    let dir = std::env::temp_dir().join(format!("mancer-npm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("npm install {} failed: {error}", pin.package))?;
+    let spec = format!("{}@{}", pin.package, pin.version);
+    let packed = npm_output(&npm, &dir, &["pack", &spec, "--ignore-scripts"])?;
+    if !packed.status.success() {
+        return Err(format!("npm pack {spec} failed"));
+    }
+    let tarball = packed_tarball(&dir)?;
+    let digest = sha512_base64(&tarball)?;
+    let expected = pin
+        .integrity
+        .strip_prefix("sha512-")
+        .unwrap_or(pin.integrity);
+    if digest != expected {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!("npm integrity mismatch for {spec}"));
+    }
+    let mut child = npm_command(&npm)
+        .args(["install", "-g", "--ignore-scripts"])
+        .arg(&tarball)
+        .current_dir(&dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -541,15 +690,16 @@ fn install_adapter(package: &str) -> Result<(), String> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = reader.join();
-                return Err(format!("npm install {package} timed out"));
+                return Err(format!("npm install {spec} timed out"));
             }
             Err(error) => {
                 let _ = reader.join();
-                return Err(format!("npm install {package} failed: {error}"));
+                return Err(format!("npm install {spec} failed: {error}"));
             }
         }
     };
     let err = reader.join().unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
     if status.success() {
         return Ok(());
     }
@@ -560,6 +710,205 @@ fn install_adapter(package: &str) -> Result<(), String> {
         format!("npm install failed: {err}")
     };
     Err(cap(&detail))
+}
+
+fn npm_command(npm: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(npm);
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        command.env("HOME", home);
+    }
+    command
+}
+
+fn npm_output(npm: &Path, dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    npm_command(npm)
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("npm is not available: {error}"))
+}
+
+fn packed_tarball(dir: &Path) -> Result<PathBuf, String> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|error| format!("npm pack failed: {error}"))? {
+        let entry = entry.map_err(|error| format!("npm pack failed: {error}"))?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "tgz") {
+            found.push(path);
+        }
+    }
+    if found.len() == 1 {
+        Ok(found.remove(0))
+    } else {
+        Err("npm pack did not write one tarball".to_string())
+    }
+}
+
+fn sha512_base64(path: &Path) -> Result<String, String> {
+    let digest = std::process::Command::new("openssl")
+        .args(["dgst", "-sha512", "-binary"])
+        .arg(path)
+        .output()
+        .map_err(|error| format!("openssl is not available: {error}"))?;
+    if !digest.status.success() {
+        return Err("openssl could not hash the npm tarball".to_string());
+    }
+    let encoded = std::process::Command::new("base64")
+        .arg("-w0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("base64 is not available: {error}"))?;
+    use std::io::Write;
+    let mut child = encoded;
+    child
+        .stdin
+        .as_mut()
+        .ok_or_else(|| "base64 stdin closed".to_string())?
+        .write_all(&digest.stdout)
+        .map_err(|error| format!("base64 failed: {error}"))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("base64 failed: {error}"))?;
+    if !output.status.success() {
+        return Err("base64 failed".to_string());
+    }
+    String::from_utf8(output.stdout)
+        .map(|text| text.trim().to_string())
+        .map_err(|_| "base64 returned invalid text".to_string())
+}
+
+const PROCESS_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TERM",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "HARN_HOME",
+];
+
+const MODEL_ENV: &[&str] = &[
+    "SUPERGLUE_GATEWAY_KEY",
+    "SUPERGLUE_GATEWAY_URL",
+    "SUPERGLUE_GATEWAY_ORIGIN_URL",
+    "SUPERGLUE_GATEWAY_MODELS_URL",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "XAI_API_KEY",
+    "GROQ_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OPENROUTER_GATEWAY_KEY",
+    "RUNINFRA_GATEWAY_KEY",
+    "VERCEL_GATEWAY_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "BEDROCK_API_KEY",
+    "BEDROCK_BASE_URL",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "TYPESAFE_API_KEY",
+    "TYPESAFE_BASE_URL",
+];
+
+const ARGV_ENV: &[&str] = &["PATH", "HOME", "USER", "LANG", "TMPDIR"];
+
+fn launch_command(argv: &[String]) -> Vec<String> {
+    let exe = std::env::current_exe().ok();
+    let name = exe
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str());
+    let path = exe.as_ref().map(|path| path.to_string_lossy().into_owned());
+    command_argv(name, path.as_deref(), argv, |key| std::env::var(key))
+}
+
+fn command_argv(
+    exe_name: Option<&str>,
+    exe_path: Option<&str>,
+    argv: &[String],
+    lookup: fn(&str) -> Result<String, std::env::VarError>,
+) -> Vec<String> {
+    if exe_name == Some("mancerd")
+        && let Some(path) = exe_path.filter(|path| !path.is_empty())
+    {
+        let mut wrapped = Vec::with_capacity(argv.len() + 3);
+        wrapped.push(path.to_string());
+        wrapped.push("--clean-env".to_string());
+        wrapped.push("--".to_string());
+        wrapped.extend(argv.iter().cloned());
+        return wrapped;
+    }
+    let mut clean = vec!["/usr/bin/env".to_string(), "-i".to_string()];
+    for (key, value) in copied_env(ARGV_ENV, lookup) {
+        clean.push(format!("{key}={value}"));
+    }
+    clean.extend(argv.iter().cloned());
+    clean
+}
+
+pub(crate) fn exec_clean_agent_env() -> ! {
+    let mut args = std::env::args_os();
+    let _program = args.next();
+    let _flag = args.next();
+    let separator = args.next();
+    if separator.as_deref() != Some(std::ffi::OsStr::new("--")) {
+        eprintln!("mancerd: clean env needs -- before the command");
+        std::process::exit(1);
+    }
+    let Some(program) = args.next().filter(|program| !program.is_empty()) else {
+        eprintln!("mancerd: clean env needs a command");
+        std::process::exit(1);
+    };
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    command.env_clear();
+    for (key, value) in agent_environment(|key| std::env::var(key)) {
+        command.env(key, value);
+    }
+    let error = {
+        use std::os::unix::process::CommandExt;
+        command.exec()
+    };
+    eprintln!("mancerd: the agent did not start: {error}");
+    std::process::exit(1);
+}
+
+fn agent_environment(
+    lookup: fn(&str) -> Result<String, std::env::VarError>,
+) -> Vec<(String, String)> {
+    let mut names = Vec::with_capacity(PROCESS_ENV.len() + MODEL_ENV.len());
+    names.extend_from_slice(PROCESS_ENV);
+    names.extend_from_slice(MODEL_ENV);
+    copied_env(&names, lookup)
+}
+
+fn copied_env(
+    names: &[&str],
+    lookup: fn(&str) -> Result<String, std::env::VarError>,
+) -> Vec<(String, String)> {
+    names
+        .iter()
+        .filter_map(|key| {
+            let value = lookup(key).ok()?;
+            if value.is_empty() || value.contains('\0') {
+                return None;
+            }
+            Some(((*key).to_string(), value))
+        })
+        .collect()
 }
 
 fn resolve_program(program: &str) -> Option<PathBuf> {
@@ -597,9 +946,34 @@ fn npm_global_bin() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
-async fn launch(spec: &AgentSpec, project: &Path, decide: &Decide) -> Result<Brain, String> {
+fn record(spec: AgentSpec) -> Entry {
+    let error = ready_error(&spec);
+    Entry {
+        spec,
+        threads: Vec::new(),
+        error,
+    }
+}
+
+fn ready_error(spec: &AgentSpec) -> String {
+    let Some(program) = spec.argv.first() else {
+        return String::new();
+    };
+    if resolve_program(program).is_some() {
+        String::new()
+    } else {
+        format!("{program} is not installed")
+    }
+}
+
+async fn launch(
+    spec: &AgentSpec,
+    project: &Path,
+    folder: &Path,
+    decide: &Decide,
+) -> Result<Brain, String> {
     if spec.argv.is_empty() {
-        let session = Session::open(project)
+        let session = Session::open(folder)
             .await
             .map_err(|error| cap(&error.to_string()))?;
         return Ok(Brain::Harn(Box::new(session)));
@@ -610,6 +984,7 @@ async fn launch(spec: &AgentSpec, project: &Path, decide: &Decide) -> Result<Bra
         return Err(format!("{program} is not installed"));
     };
     argv[0] = path.to_string_lossy().into_owned();
+    let argv = launch_command(&argv);
     let decide = Arc::clone(decide);
     let handle = AgentHandle::launch(argv, project.to_path_buf(), move |ask| decide(ask))
         .await
@@ -618,14 +993,49 @@ async fn launch(spec: &AgentSpec, project: &Path, decide: &Decide) -> Result<Bra
 }
 
 async fn release(mut entry: Entry) {
-    let Some(brain) = entry.brain.take() else {
-        return;
-    };
+    for live in std::mem::take(&mut entry.threads) {
+        release_brain(live.brain).await;
+    }
+}
+
+pub(crate) async fn release_brain(brain: Arc<Brain>) {
     match Arc::try_unwrap(brain) {
         Ok(Brain::Harn(session)) => session.shutdown().await,
         Ok(Brain::Acp(_)) => {}
         Err(shared) => drop(shared),
     }
+}
+
+fn utc_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    format_unix(secs)
+}
+
+fn format_unix(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let hour = tod / 3_600;
+    let minute = (tod % 3_600) / 60;
+    let second = tod % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn civil_from_days(mut z: i64) -> (i32, u32, u32) {
+    z += 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year as i32, month as u32, day as u32)
 }
 
 fn write_catalog(dir: &Path, specs: &[AgentSpec]) -> Result<(), String> {
@@ -747,21 +1157,103 @@ mod tests {
     #[test]
     fn known_adapters_use_fixed_npm_packages() {
         assert_eq!(
-            adapter_package("claude-agent-acp"),
+            adapter_pin("claude-agent-acp").map(|pin| pin.package),
             Some("@agentclientprotocol/claude-agent-acp")
         );
         assert_eq!(
-            adapter_package("codex-acp"),
-            Some("@agentclientprotocol/codex-acp")
+            adapter_pin("codex-acp").map(|pin| pin.version),
+            Some("2.7.0")
         );
-        assert_eq!(adapter_package("harn"), None);
-        assert_eq!(adapter_package("agent"), None);
-        assert_eq!(adapter_package("npm install evil"), None);
+        assert!(adapter_pin("harn").is_none());
+        assert!(adapter_pin("agent").is_none());
+        assert!(adapter_pin("npm install evil").is_none());
     }
 
     #[test]
     fn a_missing_program_name_does_not_resolve() {
         assert!(resolve_program("mancer-not-a-program-xyz").is_none());
+    }
+
+    #[test]
+    fn unix_epoch_formats_as_utc() {
+        assert_eq!(format_unix(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn a_saved_agent_is_ready_before_any_thread_starts() {
+        let decide: Decide = Arc::new(|_| Decision::Deny);
+        let mut roster = Roster::pending(Vec::new(), false, None, PathBuf::from("/tmp"), decide);
+        roster.applying = false;
+        roster.entries.push(record(spec("harn", &[])));
+        roster
+            .entries
+            .push(record(spec("cursor", &["mancer-not-a-program-xyz"])));
+        let views = roster.views();
+        assert_eq!(views[0].state, "running");
+        assert!(views[0].error.is_empty());
+        assert_eq!(views[1].state, "failed");
+        assert!(views[1].error.contains("not installed"));
+        assert!(roster.thread_rows().is_empty());
+        assert_eq!(roster.pick(Some("harn")).as_deref(), Ok("harn"));
+        assert!(roster.pick(Some("cursor")).is_err());
+    }
+
+    #[test]
+    fn model_credentials_stay_out_of_the_command_line() {
+        let argv = command_argv(
+            Some("mancerd"),
+            Some("/usr/bin/mancerd"),
+            &["harn".to_string(), "acp".to_string()],
+            |_| Err(std::env::VarError::NotPresent),
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "/usr/bin/mancerd".to_string(),
+                "--clean-env".to_string(),
+                "--".to_string(),
+                "harn".to_string(),
+                "acp".to_string(),
+            ]
+        );
+        let copied = agent_environment(|key| match key {
+            "OPENAI_API_KEY" => Ok("sk-test".to_string()),
+            "SUPERGLUE_GATEWAY_KEY" => Ok("gw-test".to_string()),
+            "UNRELATED_TOKEN" => Ok("nope".to_string()),
+            "HOME" => Ok(String::new()),
+            "PATH" => Ok("a\0b".to_string()),
+            _ => Err(std::env::VarError::NotPresent),
+        });
+        assert!(
+            copied
+                .iter()
+                .any(|(key, value)| key == "OPENAI_API_KEY" && value == "sk-test")
+        );
+        assert!(
+            copied
+                .iter()
+                .any(|(key, value)| key == "SUPERGLUE_GATEWAY_KEY" && value == "gw-test")
+        );
+        assert!(
+            !copied
+                .iter()
+                .any(|(key, _)| { key == "UNRELATED_TOKEN" || key == "HOME" || key == "PATH" })
+        );
+    }
+
+    #[test]
+    fn a_test_binary_still_clears_the_environment() {
+        let argv = command_argv(
+            Some("mancer-daemon"),
+            Some("/tmp/test"),
+            &["stub".to_string()],
+            |_| Err(std::env::VarError::NotPresent),
+        );
+        assert_eq!(argv[0], "/usr/bin/env");
+        assert_eq!(argv[1], "-i");
+        assert_eq!(argv.last().map(String::as_str), Some("stub"));
+        assert!(!argv.iter().any(|arg| arg.starts_with("OPENAI_API_KEY=")));
     }
 
     #[test]

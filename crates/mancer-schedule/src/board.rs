@@ -53,6 +53,8 @@ pub struct Row {
     pub catch_up: String,
     pub overlap: String,
     pub rate: String,
+    pub prompt: String,
+    pub project: String,
 }
 
 #[derive(Clone, Debug)]
@@ -352,6 +354,8 @@ impl Board {
                 catch_up: slot.spec.catch_up.as_str().to_string(),
                 overlap: slot.spec.overlap.as_str().to_string(),
                 rate: when::rate_label(slot.spec.rate_secs),
+                prompt: slot.spec.prompt.clone(),
+                project: slot.spec.project.clone(),
             })
             .collect()
     }
@@ -463,6 +467,8 @@ fn spec(name: String, when: When, policy: Policy, origin: Origin) -> Result<Spec
         created_by: origin.created_by,
         session: origin.session,
         reason: origin.reason,
+        prompt: String::new(),
+        project: String::new(),
     })
 }
 

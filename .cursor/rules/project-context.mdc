@@ -11,17 +11,20 @@ Chief-of-staff slice at `projects/mancer/`.
 
 - `mancer-protocol` is MIT. The client and the daemon both use it.
 - `mancer-ui` is GPL-3.0-only. It depends on `mancer-protocol` and `gpui` only.
-- `mancer-acp`, `mancer-stub-agent`, `mancer-lua`, and `mancer-daemon` are closed.
+- `mancer-acp`, `mancer-stub-agent`, `mancer-lua`, `mancer-daemon`, `mancer-mcp`, `mancer-schedule`, and `mancer-services` are closed.
 - Do not add a dependency from `mancer-ui` to a closed crate.
 
 ## Runtime
 
-- `mancerd` owns the Unix socket, one session, the Lua state, and one process per saved agent.
+- `mancerd` owns the Unix socket, one client session, and the Lua state.
+- Each thread runs in its own agent process. Harn uses one session per thread.
+- That process starts when the thread opens. Switching threads does not call `session/load`.
 - The socket path is `$XDG_RUNTIME_DIR/mancer/mancerd.sock`, or `~/.mancer/mancerd.sock`.
 - Thread titles are `~/.mancer/titles.json`. A copy in the config directory moves there on startup.
 - The directory mode is `0700`. There is no TCP listener.
 - An empty agent list embeds Harn. `agents.lua` is the agent list when that file exists.
 - The agent argv is a program plus arguments. The daemon does not use a shell.
+- An agent process gets a clean environment. The daemon copies home, locale, and model credentials into that environment. Credential values are not command arguments.
 - The socket opens before external agents finish starting. A slow agent does not delay the window.
 - A missing `claude-agent-acp` or `codex-acp` is installed with `npm`. The page does not store API keys.
 - Cursor CLI runs as `agent acp`. Log in with `agent login`. Mancer does not install that program.

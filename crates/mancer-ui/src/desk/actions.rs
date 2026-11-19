@@ -26,22 +26,31 @@ impl Desk {
             search,
             menu_search,
             menu_query: String::new(),
-            job_fields,
-            job_form: None,
+            schedule: SchedulePane {
+                job_fields,
+                job_form: None,
+                jobs: Vec::new(),
+                runs: Vec::new(),
+                runs_open: false,
+            },
             link,
             scroll: ScrollHandle::new(),
             preview: "New thread".to_string(),
-            thread_id: String::new(),
-            agent: String::new(),
-            chosen: false,
-            keep_choice: false,
+            thread: ThreadPane {
+                threads: Vec::new(),
+                thread_id: String::new(),
+                agent: String::new(),
+                chosen: false,
+                keep_choice: false,
+                folder: String::new(),
+                seen: std::collections::HashMap::new(),
+            },
             picking: false,
             retargeting: false,
             queued: None,
             retire: None,
             quiet_delete: None,
             start_error: String::new(),
-            threads: Vec::new(),
             roster: Vec::new(),
             drafts: Vec::new(),
             draft_seq: 0,
@@ -52,22 +61,22 @@ impl Desk {
             filter: String::new(),
             model: String::new(),
             thinking: String::new(),
-            folder: String::new(),
             models: Vec::new(),
             levels: Vec::new(),
             menu: Menu::Closed,
             rail_width: 240.,
             paths: Vec::new(),
-            services: Vec::new(),
-            service_id: None,
-            service_logs: String::new(),
-            reviews: Vec::new(),
-            jobs: Vec::new(),
-            runs: Vec::new(),
-            runs_open: false,
-            review_id: None,
-            review_diff: String::new(),
-            review_error: String::new(),
+            service: ServicePane {
+                services: Vec::new(),
+                service_id: None,
+                service_logs: String::new(),
+            },
+            review: ReviewPane {
+                reviews: Vec::new(),
+                review_id: None,
+                review_diff: String::new(),
+                review_error: String::new(),
+            },
             trace_open: false,
             path_query: None,
             mention: None,
@@ -79,14 +88,18 @@ impl Desk {
             pending: None,
             held: String::new(),
             run: None,
-            seen: std::collections::HashMap::new(),
             opening: false,
             follow: false,
             deciding: false,
             sending: false,
             phase: 0,
+            section: if std::env::var_os("MANCER_STYLEGUIDE").is_some() {
+                Section::Style
+            } else {
+                Section::Agents
+            },
             pane: if std::env::var_os("MANCER_STYLEGUIDE").is_some() {
-                Pane::Guide
+                Pane::Settings
             } else {
                 Pane::Chat
             },
@@ -101,12 +114,33 @@ impl Desk {
         self.viewing_run() && self.pending.is_none()
     }
 
+    pub(super) fn generating(&self) -> bool {
+        self.thinking() || self.working_thread().is_some()
+    }
+
+    pub(super) fn working_thread(&self) -> Option<(String, String, u8)> {
+        let (agent, thread, parked_waiting) = {
+            let run = self.run.as_ref()?;
+            (run.agent.clone(), run.thread.clone(), run.pending.is_some())
+        };
+        let waiting = if self.viewing_run() {
+            self.pending.is_some()
+        } else {
+            parked_waiting
+        };
+        if turn_is_running(Some((&agent, &thread)), waiting, &agent, &thread) {
+            Some((agent, thread, self.phase))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn viewing_run(&self) -> bool {
         match &self.run {
             Some(run) if run.thread.is_empty() => {
-                self.thread_id.is_empty() && run.agent == self.agent
+                self.thread.thread_id.is_empty() && run.agent == self.thread.agent
             }
-            Some(run) => run.agent == self.agent && run.thread == self.thread_id,
+            Some(run) => run.agent == self.thread.agent && run.thread == self.thread.thread_id,
             None => self.sending,
         }
     }
@@ -128,13 +162,14 @@ impl Desk {
         self.mention = None;
         self.paths.clear();
         self.lines.push(Entry::User(text.clone()));
-        self.chosen = true;
+        self.thread.chosen = true;
         if self.preview == "New thread" {
             self.preview = clip_preview(&text);
             if let Some(row) = self
+                .thread
                 .threads
                 .iter_mut()
-                .find(|row| row.id == self.thread_id && row.agent == self.agent)
+                .find(|row| row.id == self.thread.thread_id && row.agent == self.thread.agent)
             {
                 row.preview = self.preview.clone();
             }
@@ -142,14 +177,14 @@ impl Desk {
         self.trim_lines();
         self.menu = Menu::Closed;
         if self.opening
-            || self.thread_id.is_empty()
+            || self.thread.thread_id.is_empty()
             || self.retargeting
             || self.run.is_some()
             || self.follow
         {
             self.queued = Some(HeldPrompt {
-                agent: self.agent.clone(),
-                thread: self.thread_id.clone(),
+                agent: self.thread.agent.clone(),
+                thread: self.thread.thread_id.clone(),
                 ticket: self.open_ticket,
                 text,
             });
@@ -163,8 +198,8 @@ impl Desk {
     fn begin_prompt(&mut self, text: String) {
         self.sending = true;
         self.run = Some(RunHold {
-            agent: self.agent.clone(),
-            thread: self.thread_id.clone(),
+            agent: self.thread.agent.clone(),
+            thread: self.thread.thread_id.clone(),
             preview: self.preview.clone(),
             lines: Vec::new(),
             tools: ToolFace::new(),
@@ -183,17 +218,17 @@ impl Desk {
             && queued.thread.is_empty()
             && queued.ticket == ticket
         {
-            queued.agent = self.agent.clone();
-            queued.thread = self.thread_id.clone();
+            queued.agent = self.thread.agent.clone();
+            queued.thread = self.thread.thread_id.clone();
         }
-        if self.follow && self.run.is_none() && !self.thread_id.is_empty() {
+        if self.follow && self.run.is_none() && !self.thread.thread_id.is_empty() {
             self.follow = false;
             self.opening = true;
             self.open_ticket = self.open_ticket.wrapping_add(1).max(1);
             self.link.open(
-                Some(self.agent.clone()),
-                Some(self.thread_id.clone()),
-                self.folder.clone(),
+                Some(self.thread.agent.clone()),
+                Some(self.thread.thread_id.clone()),
+                self.thread.folder.clone(),
                 self.open_ticket,
             );
             return;
@@ -202,13 +237,13 @@ impl Desk {
     }
 
     fn flush_queued(&mut self) {
-        if self.opening || self.follow || self.run.is_some() || self.thread_id.is_empty() {
+        if self.opening || self.follow || self.run.is_some() || self.thread.thread_id.is_empty() {
             return;
         }
         let Some(queued) = self.queued.as_ref() else {
             return;
         };
-        if queued.agent != self.agent || queued.thread != self.thread_id {
+        if queued.agent != self.thread.agent || queued.thread != self.thread.thread_id {
             return;
         }
         let text = self.queued.take().map(|queued| queued.text);
@@ -273,7 +308,7 @@ impl Desk {
         response: String,
         done: bool,
     ) {
-        self.runs_open = false;
+        self.schedule.runs_open = false;
         if !thread.is_empty() {
             self.open_thread(None, Some(thread));
             return;
@@ -283,7 +318,7 @@ impl Desk {
         self.tool_open = None;
         self.held.clear();
         self.preview = name;
-        self.thread_id.clear();
+        self.thread.thread_id.clear();
         if !prompt.is_empty() {
             self.lines.push(Entry::User(prompt));
         }
@@ -297,7 +332,7 @@ impl Desk {
     }
 
     pub(super) fn open_thread(&mut self, agent: Option<String>, id: Option<String>) {
-        let agent = agent.unwrap_or_else(|| self.agent.clone());
+        let agent = agent.unwrap_or_else(|| self.thread.agent.clone());
         let on_run = self
             .run
             .as_ref()
@@ -320,15 +355,19 @@ impl Desk {
         self.follow = self.run.is_some();
         self.opening = true;
         self.open_ticket = self.open_ticket.wrapping_add(1).max(1);
-        self.link
-            .open(Some(agent), id, self.folder.clone(), self.open_ticket);
+        self.link.open(
+            Some(agent),
+            id,
+            self.thread.folder.clone(),
+            self.open_ticket,
+        );
     }
 
     fn park_run(&mut self) {
         let Some(mut run) = self.run.take() else {
             return;
         };
-        if run.agent != self.agent || run.thread != self.thread_id {
+        if run.agent != self.thread.agent || run.thread != self.thread.thread_id {
             self.run = Some(run);
             return;
         }
@@ -349,8 +388,8 @@ impl Desk {
         };
         self.menu = Menu::Closed;
         self.pane = Pane::Chat;
-        self.agent = run.agent.clone();
-        self.thread_id = run.thread.clone();
+        self.thread.agent = run.agent.clone();
+        self.thread.thread_id = run.thread.clone();
         self.preview = run.preview.clone();
         self.lines = std::mem::take(&mut run.lines);
         self.tools = std::mem::replace(&mut run.tools, ToolFace::new());
@@ -359,73 +398,84 @@ impl Desk {
         self.tool_open = run.tool_open.take();
         self.open_tool = run.open_tool.take();
         self.sending = true;
-        self.chosen = true;
+        self.thread.chosen = true;
         self.opening = false;
         self.run = Some(run);
     }
 
     fn remember_view(&mut self) {
-        if self.thread_id.is_empty() {
+        if self.thread.thread_id.is_empty() {
             return;
         }
-        if self
-            .run
-            .as_ref()
-            .is_some_and(|run| run.agent == self.agent && run.thread == self.thread_id)
-        {
+        if self.run.as_ref().is_some_and(|run| {
+            run.agent == self.thread.agent && run.thread == self.thread.thread_id
+        }) {
             return;
         }
-        self.seen.insert(
-            (self.agent.clone(), self.thread_id.clone()),
+        self.thread.seen.insert(
+            (self.thread.agent.clone(), self.thread.thread_id.clone()),
             SeenThread {
                 preview: self.preview.clone(),
                 model: self.model.clone(),
                 thinking: self.thinking.clone(),
-                folder: self.folder.clone(),
-                lines: self.lines.clone(),
+                folder: self.thread.folder.clone(),
+                lines: capped_lines(&self.lines),
             },
         );
+        while self.thread.seen.len() > 8 {
+            let extra = self
+                .thread
+                .seen
+                .keys()
+                .find(|key| key.1 != self.thread.thread_id)
+                .cloned();
+            let Some(extra) = extra else {
+                break;
+            };
+            self.thread.seen.remove(&extra);
+        }
     }
 
     fn show_known(&mut self, agent: &str, id: Option<&str>) {
         let Some(id) = id else {
-            self.agent = agent.to_string();
-            self.thread_id.clear();
+            self.thread.agent = agent.to_string();
+            self.thread.thread_id.clear();
             self.lines.clear();
             self.tools.clear();
             self.pending = None;
             self.held.clear();
             self.sending = false;
             self.preview = "New thread".to_string();
-            self.chosen = true;
+            self.thread.chosen = true;
             return;
         };
         let key = (agent.to_string(), id.to_string());
-        self.agent = key.0.clone();
-        self.thread_id = key.1.clone();
+        self.thread.agent = key.0.clone();
+        self.thread.thread_id = key.1.clone();
         self.tools.clear();
         self.pending = None;
         self.held.clear();
         self.tool_open = None;
         self.open_tool = None;
         self.sending = false;
-        self.chosen = true;
-        if let Some(seen) = self.seen.get(&key) {
+        self.thread.chosen = true;
+        if let Some(seen) = self.thread.seen.get(&key) {
             self.preview = seen.preview.clone();
             self.model = seen.model.clone();
             self.thinking = seen.thinking.clone();
-            self.folder = seen.folder.clone();
+            self.thread.folder = seen.folder.clone();
             self.lines = seen.lines.clone();
             return;
         }
         if let Some(row) = self
+            .thread
             .threads
             .iter()
-            .find(|row| row.agent == self.agent && row.id == self.thread_id)
+            .find(|row| row.agent == self.thread.agent && row.id == self.thread.thread_id)
         {
             self.preview = row.preview.clone();
             if !row.folder.is_empty() {
-                self.folder = row.folder.clone();
+                self.thread.folder = row.folder.clone();
             }
         } else {
             self.preview = "New thread".to_string();
@@ -457,9 +507,9 @@ impl Desk {
             };
             let text = path.to_string_lossy().into_owned();
             let _ = desk.update(cx, |desk, cx| {
-                desk.folder = text;
-                if !desk.thread_id.is_empty() {
-                    let agent = desk.agent.clone();
+                desk.thread.folder = text;
+                if !desk.thread.thread_id.is_empty() {
+                    let agent = desk.thread.agent.clone();
                     desk.open_thread(Some(agent), None);
                 }
                 cx.notify();
@@ -493,17 +543,18 @@ impl Desk {
             return;
         }
         match agent_choice(
-            &self.agent,
-            &self.thread_id,
+            &self.thread.agent,
+            &self.thread.thread_id,
             has_conversation(&self.lines),
             &name,
         ) {
-            AgentChoice::Stay => self.chosen = true,
+            AgentChoice::Stay => self.thread.chosen = true,
             AgentChoice::Retarget { retire } => {
-                self.chosen = true;
+                self.thread.chosen = true;
                 self.start_error.clear();
                 if let Some((agent, id)) = retire.as_ref() {
                     if let Some(row) = self
+                        .thread
                         .threads
                         .iter_mut()
                         .find(|row| row.agent == *agent && row.id == *id)
@@ -511,7 +562,7 @@ impl Desk {
                         row.agent = name.clone();
                     }
                 }
-                self.agent = name.clone();
+                self.thread.agent = name.clone();
                 self.picking = true;
                 self.retargeting = true;
                 self.retire = retire;
@@ -520,7 +571,7 @@ impl Desk {
             AgentChoice::Fresh => {
                 self.picking = true;
                 self.retargeting = false;
-                self.keep_choice = true;
+                self.thread.keep_choice = true;
                 self.open_thread(Some(name), None);
             }
         }
@@ -589,15 +640,15 @@ impl Desk {
     }
 
     pub(super) fn show_service(&mut self, id: String) {
-        if self.service_id.as_deref() == Some(id.as_str()) {
-            self.service_id = None;
-            self.service_logs.clear();
+        if self.service.service_id.as_deref() == Some(id.as_str()) {
+            self.service.service_id = None;
+            self.service.service_logs.clear();
             self.trace_open = false;
             return;
         }
-        self.service_logs.clear();
+        self.service.service_logs.clear();
         self.trace_open = false;
-        self.service_id = Some(id.clone());
+        self.service.service_id = Some(id.clone());
         self.link.service_logs(id);
     }
 
@@ -610,15 +661,15 @@ impl Desk {
     }
 
     pub(super) fn show_review(&mut self, id: String) {
-        if self.review_id.as_deref() == Some(id.as_str()) {
-            self.review_id = None;
-            self.review_diff.clear();
-            self.review_error.clear();
+        if self.review.review_id.as_deref() == Some(id.as_str()) {
+            self.review.review_id = None;
+            self.review.review_diff.clear();
+            self.review.review_error.clear();
             return;
         }
-        self.review_id = Some(id.clone());
-        self.review_diff.clear();
-        self.review_error.clear();
+        self.review.review_id = Some(id.clone());
+        self.review.review_diff.clear();
+        self.review.review_error.clear();
         self.link.review_diff(id);
     }
 
@@ -631,17 +682,17 @@ impl Desk {
     }
 
     pub(super) fn show_jobs(&mut self, list: JobList) {
-        self.jobs = list.jobs;
-        self.runs = list.runs;
+        self.schedule.jobs = list.jobs;
+        self.schedule.runs = list.runs;
     }
 
     pub(super) fn open_runs(&mut self) {
-        self.job_form = None;
-        self.runs_open = true;
+        self.schedule.job_form = None;
+        self.schedule.runs_open = true;
     }
 
     pub(super) fn close_runs(&mut self) {
-        self.runs_open = false;
+        self.schedule.runs_open = false;
     }
 
     pub(super) fn run_job(&mut self, id: String) {
@@ -662,7 +713,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.runs_open = false;
+        self.schedule.runs_open = false;
         let previous = job.map(|job| job.id.clone()).unwrap_or_default();
         let clock = clock_from(job.map(|job| job.when.as_str()).unwrap_or("daily 08:00"));
         let catch_up = job
@@ -677,18 +728,18 @@ impl Desk {
             .map(|job| job.rate.clone())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "1m".to_string());
-        fill_field(&self.job_fields.name, previous.clone(), cx);
+        fill_field(&self.schedule.job_fields.name, previous.clone(), cx);
         fill_field(
-            &self.job_fields.project,
+            &self.schedule.job_fields.project,
             job.map(|job| job.project.clone()).unwrap_or_default(),
             cx,
         );
         fill_field(
-            &self.job_fields.prompt,
+            &self.schedule.job_fields.prompt,
             job.map(|job| job.prompt.clone()).unwrap_or_default(),
             cx,
         );
-        self.job_form = Some(JobForm {
+        self.schedule.job_form = Some(JobForm {
             previous,
             kind: clock.kind,
             hour: clock.hour,
@@ -699,16 +750,16 @@ impl Desk {
             overlap,
             menu: JobMenu::Closed,
         });
-        self.job_fields.name.read(cx).focus(window);
+        self.schedule.job_fields.name.read(cx).focus(window);
     }
 
     pub(super) fn close_job_form(&mut self) {
-        self.job_form = None;
+        self.schedule.job_form = None;
     }
 
     pub(super) fn toggle_job_menu(&mut self, menu: JobMenu) {
         let opened = {
-            let Some(form) = self.job_form.as_mut() else {
+            let Some(form) = self.schedule.job_form.as_mut() else {
                 return;
             };
             form.menu = if form.menu == menu {
@@ -723,13 +774,16 @@ impl Desk {
             }
         };
         if let Some((hour, minute)) = opened {
-            self.job_fields.hour_scroll.scroll_to_item(hour);
-            self.job_fields.minute_scroll.scroll_to_item(minute);
+            self.schedule.job_fields.hour_scroll.scroll_to_item(hour);
+            self.schedule
+                .job_fields
+                .minute_scroll
+                .scroll_to_item(minute);
         }
     }
 
     pub(super) fn pick_menu(&mut self, menu: JobMenu, value: String) {
-        let Some(form) = self.job_form.as_mut() else {
+        let Some(form) = self.schedule.job_form.as_mut() else {
             return;
         };
         match menu {
@@ -744,7 +798,7 @@ impl Desk {
     }
 
     pub(super) fn set_clock(&mut self, hour: bool, value: u8) {
-        let Some(form) = self.job_form.as_mut() else {
+        let Some(form) = self.schedule.job_form.as_mut() else {
             return;
         };
         if hour {
@@ -755,17 +809,38 @@ impl Desk {
     }
 
     pub(super) fn save_job(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = self.job_form.clone() else {
+        let Some(form) = self.schedule.job_form.clone() else {
             return;
         };
         let draft = JobSave {
-            name: self.job_fields.name.read(cx).text().trim().to_string(),
+            name: self
+                .schedule
+                .job_fields
+                .name
+                .read(cx)
+                .text()
+                .trim()
+                .to_string(),
             when: when_text(&form),
             catch_up: form.catch_up,
             overlap: form.overlap,
             rate: form.rate,
-            prompt: self.job_fields.prompt.read(cx).text().trim().to_string(),
-            project: self.job_fields.project.read(cx).text().trim().to_string(),
+            prompt: self
+                .schedule
+                .job_fields
+                .prompt
+                .read(cx)
+                .text()
+                .trim()
+                .to_string(),
+            project: self
+                .schedule
+                .job_fields
+                .project
+                .read(cx)
+                .text()
+                .trim()
+                .to_string(),
             previous: form.previous,
         };
         self.link.save_job(draft);
@@ -778,6 +853,21 @@ impl Desk {
     pub(super) fn toggle_trace(&mut self) {
         self.trace_open = !self.trace_open;
     }
+}
+
+pub(super) fn turn_is_running(
+    run: Option<(&str, &str)>,
+    waiting: bool,
+    agent: &str,
+    thread: &str,
+) -> bool {
+    if waiting {
+        return false;
+    }
+    let Some((run_agent, run_thread)) = run else {
+        return false;
+    };
+    !run_thread.is_empty() && run_agent == agent && run_thread == thread
 }
 
 pub(super) fn saved_agent_names(roster: &[AgentConfig]) -> Vec<String> {
@@ -824,9 +914,64 @@ impl Desk {
     }
 }
 
+fn capped_lines(lines: &[Entry]) -> Vec<Entry> {
+    const MAX: usize = 256 * 1024;
+    let mut total = 0usize;
+    let mut start = 0usize;
+    for (index, line) in lines.iter().enumerate().rev() {
+        total = total.saturating_add(entry_bytes(line));
+        if total > MAX {
+            start = index.saturating_add(1);
+            break;
+        }
+        start = index;
+    }
+    lines[start.min(lines.len())..].to_vec()
+}
+
+fn entry_bytes(line: &Entry) -> usize {
+    match line {
+        Entry::User(text) | Entry::Reply(text) | Entry::Thinking(text) => text.len(),
+        Entry::Note(text) => text.len(),
+        Entry::Tool(_) | Entry::Memory(_) => 64,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_turn_marks_only_that_thread() {
+        assert!(turn_is_running(
+            Some(("cursor", "asd")),
+            false,
+            "cursor",
+            "asd"
+        ));
+        assert!(!turn_is_running(
+            Some(("cursor", "asd")),
+            false,
+            "cursor",
+            "other"
+        ));
+        assert!(!turn_is_running(
+            Some(("cursor", "asd")),
+            true,
+            "cursor",
+            "asd"
+        ));
+        assert!(!turn_is_running(Some(("cursor", "")), false, "cursor", ""));
+        assert!(!turn_is_running(None, false, "cursor", "asd"));
+    }
+
+    #[test]
+    fn the_work_mark_steps_through_three_frames() {
+        assert_eq!(crate::style::work_glyph(0), "·");
+        assert_eq!(crate::style::work_glyph(1), "•");
+        assert_eq!(crate::style::work_glyph(2), "●");
+        assert_eq!(crate::style::work_glyph(3), "·");
+    }
 
     fn row(name: &str, state: &str) -> AgentConfig {
         AgentConfig {

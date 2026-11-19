@@ -97,11 +97,13 @@ Result:
   "model": "...",
   "thinking": "none",
   "levels": ["none", "low", "medium", "high"],
+  "models": ["..."],
+  "folder": "/home/user/work",
   "lines": [ { "role": "user", "text": "..." } ]
 }
 ```
 
-`role` is `user`, `assistant`, `thinking`, or `tool`. `thinking` is the model reasoning. `tool` is one tool call, result, or block. The lines are the visible transcript, newest last. A long transcript keeps the newest lines. Older lines stay in Harn.
+`role` is `user`, `assistant`, `thinking`, or `tool`. `thinking` is the model reasoning. `tool` is one tool call, result, or block. `models` lists the models the agent offers. `folder` is the thread directory. The lines are the visible transcript, newest last. A long transcript keeps the newest lines. Older lines stay in Harn.
 
 A thread switch is rejected while a turn or a permission is open. The error is `-32004`.
 
@@ -357,6 +359,40 @@ The daemon writes `agents.lua`. It starts a new name, stops a removed name, and 
 
 A name is 1–32 characters from `a-z`, `0-9`, and `-`. The list holds 1–16 agents. `argv` holds 1–32 strings. Each string is at most 256 bytes and has no NUL or newline. The daemon starts that program with that argument vector. It does not use a shell.
 
+### `job/list`
+
+Params: `{ "session_id": "..." }`
+
+Result: `{ "jobs": [ ... ], "runs": [ ... ] }`
+
+A job has `id`, `name`, `when`, `next`, `last_result`, `paused`, `owner`, `created_by`, `session`, `kind`, `catch_up`, `overlap`, `rate`, `prompt`, `project`, and `managed`. `kind` is `schedule` or `event`. A run has `name`, `at`, `message`, `response`, `thread`, and `done`.
+
+### `job/run`, `job/pause`, `job/resume`, `job/remove`
+
+Params: `{ "session_id": "...", "id": "..." }`
+
+Result: the same object as `job/list`.
+
+### `job/save`
+
+Params:
+
+```json
+{
+  "session_id": "...",
+  "name": "watch",
+  "when": "daily 08:00",
+  "catch_up": "skip",
+  "overlap": "skip",
+  "rate": "15m",
+  "prompt": "...",
+  "project": "/home/user/work",
+  "previous": ""
+}
+```
+
+`catch_up` is `skip`, `once`, or `all`. `overlap` is `skip`, `queue`, or `parallel`. `previous` renames a managed job. Result: the same object as `job/list`.
+
 ## Events
 
 Method: `session/event`
@@ -367,12 +403,13 @@ The params object has a `type` field.
 | --- | --- |
 | `assistant` | `text` |
 | `thinking` | `text` |
-| `tool` | `text` |
+| `tool` | `id`, `text`, `input`, `output` |
 | `permission_requested` | `request` (`id`, `kind`, `title`, optional `command`, optional `path`) |
 | `memory` | `marker` (`injected` or `saved`), `text` |
 | `turn_ended` | none |
 | `error` | `message` |
 | `service` | `id`, `name`, `state`, `on_crash` |
+| `job` | `id` |
 
 `kind` is `read`, `edit`, `execute`, or `fetch`.
 
@@ -388,3 +425,4 @@ The params object has a `type` field.
 | `-32002` | The session id does not match |
 | `-32003` | No permission is waiting |
 | `-32004` | A turn is already running, or the turn failed |
+| `-32005` | The daemon hit an internal failure |

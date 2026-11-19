@@ -70,6 +70,13 @@ pub(crate) fn view() -> impl gpui::IntoElement {
                                 .gap_2()
                                 .child(style::icon_button("g-icon", "+", false, noop()))
                                 .child(style::icon_button("g-send", "▶", true, noop()))
+                                .child(style::icon_toggle("g-gear", "⚙\u{FE0E}", false, noop()))
+                                .child(style::icon_toggle(
+                                    "g-gear-on",
+                                    "⚙\u{FE0E}",
+                                    true,
+                                    noop(),
+                                ))
                                 .child(style::tool_chip("g-chip", "composer".into(), false, noop()))
                                 .child(style::tool_chip(
                                     "g-chip-on",
@@ -97,6 +104,7 @@ pub(crate) fn view() -> impl gpui::IntoElement {
                                     "Idle thread".into(),
                                     "2m".into(),
                                     false,
+                                    None,
                                     noop(),
                                     noop(),
                                 ))
@@ -105,6 +113,16 @@ pub(crate) fn view() -> impl gpui::IntoElement {
                                     "Selected thread".into(),
                                     "1h".into(),
                                     true,
+                                    None,
+                                    noop(),
+                                    noop(),
+                                ))
+                                .child(style::thread_row(
+                                    "g-work",
+                                    "Working thread".into(),
+                                    "now".into(),
+                                    false,
+                                    Some(1),
                                     noop(),
                                     noop(),
                                 ))

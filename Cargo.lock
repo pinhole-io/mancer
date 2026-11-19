@@ -4280,6 +4280,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mancer-mcp"
+version = "0.1.0"
+dependencies = [
+ "mancer-protocol",
+]
+
+[[package]]
 name = "mancer-protocol"
 version = "0.1.0"
 dependencies = [
@@ -4292,6 +4299,7 @@ dependencies = [
 name = "mancer-schedule"
 version = "0.1.0"
 dependencies = [
+ "mancer-protocol",
  "serde",
  "thiserror 2.0.21",
 ]

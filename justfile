@@ -1,9 +1,8 @@
-config := env_var_or_default("MANCER_CONFIG", "examples/config")
-
 # Start mancerd, wait until the socket listens, then open the window.
 default *args:
     #!/usr/bin/env bash
     set -euo pipefail
+    export MANCER_CONFIG="${MANCER_CONFIG:-examples/config}"
     umask 077
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
         bin_dir="${CARGO_TARGET_DIR}/debug"
@@ -23,7 +22,7 @@ default *args:
     : >"$log"
     chmod 600 "$log"
     cargo build -p mancer-stub-agent -p mancer-daemon -p mancer-ui
-    "${bin_dir}/mancerd" --config "{{config}}" --socket "$MANCER_SOCKET" {{args}} >>"$log" 2>&1 &
+    "${bin_dir}/mancerd" --config "$MANCER_CONFIG" --socket "$MANCER_SOCKET" {{args}} >>"$log" 2>&1 &
     daemon_pid=$!
     trap 'kill "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" 2>/dev/null || true' EXIT INT TERM
     while ! ss -lxn | grep -F -q -- "$MANCER_SOCKET"; do
@@ -39,6 +38,7 @@ default *args:
 daemon *args:
     #!/usr/bin/env bash
     set -euo pipefail
+    export MANCER_CONFIG="${MANCER_CONFIG:-examples/config}"
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
         bin_dir="${CARGO_TARGET_DIR}/debug"
     else
@@ -46,7 +46,7 @@ daemon *args:
     fi
     export PATH="${bin_dir}:${PATH}"
     cargo build -p mancer-stub-agent -p mancer-daemon
-    exec "${bin_dir}/mancerd" --config "{{config}}" {{args}}
+    exec "${bin_dir}/mancerd" --config "$MANCER_CONFIG" {{args}}
 
 # Open the window.
 ui:

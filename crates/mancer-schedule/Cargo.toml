@@ -8,6 +8,7 @@ license = "LicenseRef-Mancer-Proprietary"
 description = "Schedules and event triggers for Mancer jobs"
 
 [dependencies]
+mancer-protocol.workspace = true
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 

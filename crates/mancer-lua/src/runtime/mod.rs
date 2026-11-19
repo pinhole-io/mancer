@@ -1,27 +1,24 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use mlua::{
-    Function, HookTriggers, Lua, LuaOptions, StdLib, Table, UserData, UserDataFields,
-    UserDataMethods, Value, VmState,
-};
+use mlua::{Function, Lua, LuaOptions, StdLib, Table, Value, VmState};
 
-use mancer_protocol::{
-    Decision, ToolKind, agent_name_from_program, valid_agent_name, valid_agent_word,
-};
+use mancer_protocol::{Decision, ToolKind};
 use mancer_schedule::Spec as JobSpec;
 use mancer_services::Spec;
 
 use crate::error::LuaError;
 use crate::jobs::{self, FireReport, is_user_automation};
 use crate::memory::MemoryStore;
-use crate::permissions::{self, Outcome, Permissions, Query, RawRule};
+use crate::permissions::{Outcome, Permissions, Query};
 use crate::services::{self, is_service_source};
 use crate::{PROMPT_BUDGET, TURN_BUDGET, UPDATE_BUDGET};
+
+mod host;
+mod load;
 
 /// One configured agent. An empty `argv` is not stored here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +64,8 @@ pub struct UpdateEffect {
 pub struct Runtime {
     tx: Mutex<Option<Sender<Job>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    config_dir: Option<PathBuf>,
+    memory: Arc<dyn MemoryStore>,
 }
 
 impl Runtime {
@@ -77,6 +76,8 @@ impl Runtime {
         let (tx, rx) = mpsc::channel();
         let ready_tx = tx.clone();
         drop(tx);
+        let kept_dir = config_dir.clone();
+        let kept_memory = Arc::clone(&memory);
         let thread = std::thread::Builder::new()
             .name("mancer-lua".to_string())
             .spawn(move || thread_main(rx, config_dir, memory))
@@ -87,6 +88,8 @@ impl Runtime {
         let runtime = Self {
             tx: Mutex::new(Some(ready_tx)),
             thread: Mutex::new(Some(thread)),
+            config_dir: kept_dir,
+            memory: kept_memory,
         };
         runtime.call(JobKind::Ping)?;
         Ok(runtime)
@@ -194,13 +197,13 @@ impl Runtime {
         &self,
         kind: ToolKind,
         command: Option<&str>,
-        path: Option<&Path>,
+        paths: &[PathBuf],
         project: &Path,
     ) -> Result<Outcome, LuaError> {
         match self.call(JobKind::Decide {
             kind,
             command: command.map(str::to_string),
-            path: path.map(Path::to_path_buf),
+            paths: paths.to_vec(),
             project: project.to_path_buf(),
         })? {
             JobReply::Decide(outcome) => Ok(outcome),
@@ -228,7 +231,46 @@ impl Runtime {
         })
         .map_err(|_| LuaError::Stopped)?;
         drop(guard);
-        reply_rx.recv().map_err(|_| LuaError::Stopped)?
+        match reply_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.restart()?;
+                Err(LuaError::Message(
+                    "the hook exceeded its time budget".to_string(),
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(LuaError::Stopped),
+        }
+    }
+
+    fn restart(&self) -> Result<(), LuaError> {
+        {
+            let mut guard = self.tx.lock().unwrap_or_else(|poison| poison.into_inner());
+            guard.take();
+        }
+        {
+            let mut thread = self
+                .thread
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            drop(thread.take());
+        }
+        let (tx, rx) = mpsc::channel();
+        let config_dir = self.config_dir.clone();
+        let memory = Arc::clone(&self.memory);
+        let thread = std::thread::Builder::new()
+            .name("mancer-lua".to_string())
+            .spawn(move || thread_main(rx, config_dir, memory))
+            .map_err(|source| LuaError::Io {
+                path: PathBuf::from("mancer-lua"),
+                source,
+            })?;
+        *self.tx.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(tx);
+        *self
+            .thread
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(thread);
+        Ok(())
     }
 }
 
@@ -273,7 +315,7 @@ enum JobKind {
     Decide {
         kind: ToolKind,
         command: Option<String>,
-        path: Option<PathBuf>,
+        paths: Vec<PathBuf>,
         project: PathBuf,
     },
     Agents,
@@ -396,14 +438,15 @@ impl Engine {
             JobKind::Decide {
                 kind,
                 command,
-                path,
+                paths,
                 project,
             } => {
                 let outcome = self.loaded.permissions.decide(&Query {
                     kind,
                     command: command.as_deref(),
-                    path: path.as_deref(),
+                    paths: &paths,
                     project: &project,
+                    config: self.config_dir.as_deref(),
                 });
                 Ok(JobReply::Decide(outcome))
             }
@@ -415,21 +458,26 @@ impl Engine {
     }
 
     fn reload(&mut self) -> Reload {
-        let fresh = match Loaded::open(self.config_dir.as_deref(), Arc::clone(&self.memory)) {
-            Ok(loaded) => loaded,
+        let files = match load::read_files(self.config_dir.as_deref()) {
+            Ok(files) => files,
             Err(error) => return Reload::Failed(error.to_string()),
         };
-        if fresh.files == self.loaded.files {
+        if files == self.loaded.files {
             return Reload::Same;
         }
-        self.loaded = fresh;
-        Reload::Applied
+        match Loaded::open(self.config_dir.as_deref(), Arc::clone(&self.memory)) {
+            Ok(loaded) => {
+                self.loaded = loaded;
+                Reload::Applied
+            }
+            Err(error) => Reload::Failed(error.to_string()),
+        }
     }
 }
 
 impl Loaded {
     fn open(config_dir: Option<&Path>, memory: Arc<dyn MemoryStore>) -> Result<Self, LuaError> {
-        let files = read_files(config_dir)?;
+        let files = load::read_files(config_dir)?;
         let libs = StdLib::COROUTINE | StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH;
         let lua = Lua::new_with(libs, LuaOptions::default()).map_err(lua_message)?;
         let budget = Arc::new(Mutex::new(None));
@@ -438,11 +486,11 @@ impl Loaded {
         let agents_slot: Arc<Mutex<Vec<AgentSpec>>> = Arc::new(Mutex::new(Vec::new()));
         let services_slot: Arc<Mutex<Vec<Spec>>> = Arc::new(Mutex::new(Vec::new()));
         let jobs_slot: Arc<Mutex<Vec<JobSpec>>> = Arc::new(Mutex::new(Vec::new()));
-        install_host(
+        host::install_host(
             &lua,
             Arc::clone(&memory),
             Arc::clone(&active_session),
-            HostSlots {
+            host::HostSlots {
                 permissions: Arc::clone(&permissions_slot),
                 agents: Arc::clone(&agents_slot),
                 services: Arc::clone(&services_slot),
@@ -478,10 +526,15 @@ impl Loaded {
             .filter(|(path, _)| is_service_source(path) || is_user_automation(path))
         {
             jobs::apply_origin(&lua, path, text).map_err(lua_message)?;
+            let loaded = jobs_slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .len();
             lua.load(text)
                 .set_name(path.display().to_string())
                 .exec()
                 .map_err(lua_message)?;
+            jobs::fill_loaded(&jobs_slot, text, loaded);
         }
         let service_specs = services::finish(&services_slot).map_err(lua_message)?;
         let job_specs = jobs::finish(&jobs_slot).map_err(lua_message)?;
@@ -545,7 +598,7 @@ impl Loaded {
             .map_err(lua_message)?;
         for value in list.sequence_values::<Table>() {
             let spec = value.map_err(lua_message)?;
-            if !applies(&spec, agent)? {
+            if !host::applies(&spec, agent)? {
                 continue;
             }
             let Some(function) = spec
@@ -554,16 +607,16 @@ impl Loaded {
             else {
                 continue;
             };
-            let fail_closed = fail_closed(&spec)?;
-            let ctx = context(&self.lua, session, agent, native_memory)?;
-            let prompt = Prompt {
+            let fail_closed = host::fail_closed(&spec)?;
+            let ctx = host::context(&self.lua, session, agent, native_memory)?;
+            let prompt = host::Prompt {
                 text: current.clone(),
             };
             let result = with_budget(&self.budget, PROMPT_BUDGET, || {
                 function.call::<Value>((ctx, prompt)).map_err(lua_message)
             });
             match result {
-                Ok(value) => current = prompt_text(value)?,
+                Ok(value) => current = host::prompt_text(value)?,
                 Err(error) if !fail_closed => notes.push(HookNote {
                     message: cap(&error.to_string()),
                 }),
@@ -589,7 +642,7 @@ impl Loaded {
         text: &str,
     ) -> Result<UpdateEffect, LuaError> {
         self.run_hook(session, agent, UPDATE_BUDGET, |spec, lua| {
-            if !subscribed(spec, kind)? {
+            if !host::subscribed(spec, kind)? {
                 return Ok(());
             }
             let Some(function) = spec
@@ -598,7 +651,7 @@ impl Loaded {
             else {
                 return Ok(());
             };
-            let ctx = context(lua, session, agent, false)?;
+            let ctx = host::context(lua, session, agent, false)?;
             let update = lua.create_table().map_err(lua_message)?;
             update.set("type", kind).map_err(lua_message)?;
             update.set("text", text).map_err(lua_message)?;
@@ -620,7 +673,7 @@ impl Loaded {
             else {
                 return Ok(());
             };
-            let ctx = context(lua, session, agent, native_memory)?;
+            let ctx = host::context(lua, session, agent, native_memory)?;
             function.call::<()>((ctx, transcript)).map_err(lua_message)
         })
     }
@@ -641,10 +694,10 @@ impl Loaded {
             .map_err(lua_message)?;
         for value in list.sequence_values::<Table>() {
             let spec = value.map_err(lua_message)?;
-            if !applies(&spec, agent)? {
+            if !host::applies(&spec, agent)? {
                 continue;
             }
-            let fail_closed = fail_closed(&spec)?;
+            let fail_closed = host::fail_closed(&spec)?;
             let result = with_budget(&self.budget, budget, || hook(&spec, &self.lua));
             match result {
                 Ok(()) => {}
@@ -679,438 +732,14 @@ fn with_budget<T>(
     result
 }
 
-struct HostSlots {
-    permissions: Arc<Mutex<Option<Permissions>>>,
-    agents: Arc<Mutex<Vec<AgentSpec>>>,
-    services: Arc<Mutex<Vec<Spec>>>,
-    jobs: Arc<Mutex<Vec<JobSpec>>>,
-}
-
-fn install_host(
-    lua: &Lua,
-    memory: Arc<dyn MemoryStore>,
-    active_session: Arc<Mutex<String>>,
-    slots: HostSlots,
-    budget: Arc<Mutex<Option<Instant>>>,
-) -> Result<(), LuaError> {
-    let HostSlots {
-        permissions: permissions_slot,
-        agents: agents_slot,
-        services: services_slot,
-        jobs: jobs_slot,
-    } = slots;
-    lua.set_hook(
-        HookTriggers::new().every_nth_instruction(1_000),
-        move |_lua, _debug| {
-            let deadline = budget.lock().unwrap_or_else(|poison| poison.into_inner());
-            if let Some(deadline) = *deadline
-                && Instant::now() >= deadline
-            {
-                return Err(mlua::Error::external("the hook exceeded its time budget"));
-            }
-            Ok(VmState::Continue)
-        },
-    );
-    let kv = lua.create_table().map_err(lua_message)?;
-    lua.set_named_registry_value("mancer_kv", kv)
-        .map_err(lua_message)?;
-    let job_fns = lua.create_table().map_err(lua_message)?;
-    lua.set_named_registry_value("mancer_job_fns", job_fns)
-        .map_err(lua_message)?;
-    let mancer = lua.create_table().map_err(lua_message)?;
-
-    let recall_memory = Arc::clone(&memory);
-    let recall_session = Arc::clone(&active_session);
-    mancer
-        .set("memory", memory_table(lua, recall_memory, recall_session)?)
-        .map_err(lua_message)?;
-    mancer
-        .set(
-            "log",
-            lua.create_function(|_, message: String| {
-                tracing::info!(target: "mancer_lua", "{}", cap(&message));
-                Ok(())
-            })
-            .map_err(lua_message)?,
-        )
-        .map_err(lua_message)?;
-    mancer.set("kv", kv_table(lua)?).map_err(lua_message)?;
-    let permissions_fn = lua
-        .create_function(move |_lua, spec: Table| store_permissions(&spec, &permissions_slot))
-        .map_err(lua_message)?;
-    mancer
-        .set("permissions", permissions_fn)
-        .map_err(lua_message)?;
-    let agent_fn = lua
-        .create_function(move |_lua, spec: Table| store_agent(&spec, &agents_slot))
-        .map_err(lua_message)?;
-    mancer.set("agent", agent_fn).map_err(lua_message)?;
-    let service_fn = lua
-        .create_function(move |_lua, spec: Table| services::store_service(&spec, &services_slot))
-        .map_err(lua_message)?;
-    mancer.set("service", service_fn).map_err(lua_message)?;
-    let every_slot = Arc::clone(&jobs_slot);
-    let every_fn = lua
-        .create_function(move |lua, (expr, opts, func): (String, Table, Function)| {
-            jobs::store_every(lua, &expr, &opts, func, &every_slot)
-        })
-        .map_err(lua_message)?;
-    mancer.set("every", every_fn).map_err(lua_message)?;
-    let on_slot = Arc::clone(&jobs_slot);
-    let on_fn = lua
-        .create_function(
-            move |lua, (event, second, third): (String, Value, Option<Function>)| {
-                jobs::store_on(lua, &event, second, third, &on_slot)
-            },
-        )
-        .map_err(lua_message)?;
-    mancer.set("on", on_fn).map_err(lua_message)?;
-    let notify = lua.create_table().map_err(lua_message)?;
-    notify
-        .set(
-            "whatsapp",
-            lua.create_function(|lua, text: String| jobs::note_whatsapp(lua, &text))
-                .map_err(lua_message)?,
-        )
-        .map_err(lua_message)?;
-    mancer.set("notify", notify).map_err(lua_message)?;
-    mancer
-        .set(
-            "emit",
-            lua.create_function(|lua, event: String| jobs::note_emit(lua, &event))
-                .map_err(lua_message)?,
-        )
-        .map_err(lua_message)?;
-    let middleware_fn = lua
-        .create_function(|_, spec: Table| Ok(spec))
-        .map_err(lua_message)?;
-    mancer
-        .set("middleware", middleware_fn)
-        .map_err(lua_message)?;
-    lua.globals().set("mancer", mancer).map_err(lua_message)?;
-    Ok(())
-}
-
-fn memory_table(
-    lua: &Lua,
-    memory: Arc<dyn MemoryStore>,
-    active_session: Arc<Mutex<String>>,
-) -> Result<Table, LuaError> {
-    let table = lua.create_table().map_err(lua_message)?;
-    let recall_memory = Arc::clone(&memory);
-    let recall_session = Arc::clone(&active_session);
-    table
-        .set(
-            "recall",
-            lua.create_function(move |_, (session, text): (String, String)| {
-                same_session(&recall_session, &session)?;
-                Ok(recall_memory.recall(&session, &text))
-            })
-            .map_err(lua_message)?,
-        )
-        .map_err(lua_message)?;
-    table
-        .set(
-            "ingest",
-            lua.create_function(move |_, (session, transcript): (String, String)| {
-                same_session(&active_session, &session)?;
-                memory.ingest(&session, &transcript);
-                Ok(())
-            })
-            .map_err(lua_message)?,
-        )
-        .map_err(lua_message)?;
-    Ok(table)
-}
-
-fn kv_table(lua: &Lua) -> Result<Table, LuaError> {
-    let table = lua.create_table().map_err(lua_message)?;
-    table
-        .set(
-            "set",
-            lua.create_function(|lua, (key, value): (String, String)| {
-                if key.len() > 256 || value.len() > 4096 {
-                    return Err(mlua::Error::external("kv entry is too large"));
-                }
-                let kv: Table = lua.named_registry_value("mancer_kv")?;
-                if kv.raw_len() >= 128 && kv.get::<Option<String>>(key.as_str())?.is_none() {
-                    return Err(mlua::Error::external("kv is full"));
-                }
-                kv.set(key, value)?;
-                Ok(())
-            })
-            .map_err(lua_message)?,
-        )
-        .map_err(lua_message)?;
-    table
-        .set(
-            "get",
-            lua.create_function(|lua, key: String| {
-                let kv: Table = lua.named_registry_value("mancer_kv")?;
-                let value: Option<String> = kv.get(key)?;
-                Ok(value.unwrap_or_default())
-            })
-            .map_err(lua_message)?,
-        )
-        .map_err(lua_message)?;
-    Ok(table)
-}
-
-fn store_permissions(spec: &Table, slot: &Mutex<Option<Permissions>>) -> mlua::Result<()> {
-    let preset: Option<String> = spec.get("preset")?;
-    let fallback: Option<String> = spec.get("fallback")?;
-    let timeout: Option<String> = spec.get("timeout")?;
-    let unanswered: Option<String> = spec.get("unanswered")?;
-    let mut rules = Vec::new();
-    if let Some(list) = spec.get::<Option<Table>>("rules")? {
-        for value in list.sequence_values::<Table>() {
-            let rule = value?;
-            rules.push(RawRule {
-                kind: rule.get("kind")?,
-                command: rule.get("command")?,
-                inside: rule.get("inside")?,
-                outside: rule.get("outside")?,
-                decide: rule.get("decide")?,
-            });
-        }
+fn budget_hook(budget: &Mutex<Option<Instant>>) -> mlua::Result<VmState> {
+    let deadline = budget.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(deadline) = *deadline
+        && Instant::now() >= deadline
+    {
+        return Err(mlua::Error::external("the hook exceeded its time budget"));
     }
-    let parsed = permissions::parse_spec(
-        preset.as_deref(),
-        fallback.as_deref(),
-        timeout.as_deref(),
-        unanswered.as_deref(),
-        rules,
-    )
-    .map_err(|error| mlua::Error::external(error.to_string()))?;
-    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(parsed);
-    Ok(())
-}
-
-fn store_agent(spec: &Table, slot: &Mutex<Vec<AgentSpec>>) -> mlua::Result<()> {
-    let list: Table = spec.get("argv")?;
-    let mut argv = Vec::new();
-    for value in list.sequence_values::<String>() {
-        let word = value?;
-        if !valid_agent_word(&word) {
-            return Err(mlua::Error::external("invalid agent argument"));
-        }
-        argv.push(word);
-    }
-    if argv.is_empty() {
-        return Err(mlua::Error::external("agent argv is empty"));
-    }
-    let given: Option<String> = spec.get("name")?;
-    let name = match given.filter(|name| !name.is_empty()) {
-        Some(name) => name,
-        None => agent_name_from_program(&argv[0])
-            .ok_or_else(|| mlua::Error::external("agent name is missing"))?,
-    };
-    if !valid_agent_name(&name) {
-        return Err(mlua::Error::external("invalid agent name"));
-    }
-    let mut agents = slot.lock().unwrap_or_else(|poison| poison.into_inner());
-    if agents.iter().any(|agent| agent.name == name) {
-        return Err(mlua::Error::external("duplicate agent name"));
-    }
-    agents.push(AgentSpec { name, argv });
-    Ok(())
-}
-
-fn same_session(active: &Mutex<String>, session: &str) -> mlua::Result<()> {
-    let current = active.lock().unwrap_or_else(|poison| poison.into_inner());
-    if current.as_str() != session {
-        return Err(mlua::Error::external(
-            "the session does not match this turn",
-        ));
-    }
-    Ok(())
-}
-
-fn context(lua: &Lua, session: &str, agent: &str, native_memory: bool) -> Result<Table, LuaError> {
-    let meta = lua.create_table().map_err(lua_message)?;
-    meta.set("nativeMemory", native_memory)
-        .map_err(lua_message)?;
-    let agent_table = lua.create_table().map_err(lua_message)?;
-    agent_table.set("name", agent).map_err(lua_message)?;
-    agent_table.set("meta", meta).map_err(lua_message)?;
-    let ctx = lua.create_table().map_err(lua_message)?;
-    ctx.set("session", session).map_err(lua_message)?;
-    ctx.set("agent", agent_table).map_err(lua_message)?;
-    Ok(ctx)
-}
-
-fn applies(spec: &Table, agent: &str) -> Result<bool, LuaError> {
-    let Some(list) = spec.get::<Option<Table>>("agents").map_err(lua_message)? else {
-        return Ok(true);
-    };
-    for value in list.sequence_values::<String>() {
-        if value.map_err(lua_message)? == agent {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn subscribed(spec: &Table, kind: &str) -> Result<bool, LuaError> {
-    let Some(list) = spec
-        .get::<Option<Table>>("subscribe")
-        .map_err(lua_message)?
-    else {
-        return Ok(false);
-    };
-    for value in list.sequence_values::<String>() {
-        if value.map_err(lua_message)? == kind {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn fail_closed(spec: &Table) -> Result<bool, LuaError> {
-    let fail: String = spec.get("fail").map_err(lua_message)?;
-    match fail.as_str() {
-        "open" => Ok(false),
-        "closed" => Ok(true),
-        other => Err(LuaError::Message(format!(
-            "fail must be open or closed, got {other}"
-        ))),
-    }
-}
-
-fn prompt_text(value: Value) -> Result<String, LuaError> {
-    match value {
-        Value::String(text) => Ok(text.to_str().map_err(lua_message)?.to_string()),
-        Value::UserData(data) => {
-            let prompt = data.borrow::<Prompt>().map_err(lua_message)?;
-            Ok(prompt.text.clone())
-        }
-        _ => Err(LuaError::Message(
-            "on_prompt must return a prompt or a string".to_string(),
-        )),
-    }
-}
-
-struct Prompt {
-    text: String,
-}
-
-impl UserData for Prompt {
-    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("prepend_context", |_lua, this, recalled: String| {
-            let text = if recalled.is_empty() {
-                this.text.clone()
-            } else {
-                format!("{recalled}\n\n{}", this.text)
-            };
-            Ok(Prompt { text })
-        });
-    }
-
-    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("text", |_lua, this| Ok(this.text.clone()));
-    }
-}
-
-fn read_files(config_dir: Option<&Path>) -> Result<Vec<(PathBuf, String)>, LuaError> {
-    let Some(dir) = config_dir else {
-        return Ok(Vec::new());
-    };
-    if !dir.is_dir() {
-        return Err(LuaError::Message(format!(
-            "{} is not a config directory",
-            dir.display()
-        )));
-    }
-    let mut files = Vec::new();
-    let config = dir.join("config.lua");
-    if config.is_file() {
-        files.push(read_source(&config)?);
-    }
-    let catalog = dir.join("agents.lua");
-    if catalog.is_file() {
-        files.push(read_source(&catalog)?);
-    }
-    let middleware = dir.join("middleware");
-    if middleware.is_dir() {
-        let mut paths = Vec::new();
-        for entry in fs::read_dir(&middleware).map_err(|source| LuaError::Io {
-            path: middleware.clone(),
-            source,
-        })? {
-            let entry = entry.map_err(|source| LuaError::Io {
-                path: middleware.clone(),
-                source,
-            })?;
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "lua") {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-        for path in paths {
-            files.push(read_source(&path)?);
-        }
-    }
-    let automations = dir.join("automations");
-    if automations.is_dir() {
-        let mut paths = Vec::new();
-        for entry in fs::read_dir(&automations).map_err(|source| LuaError::Io {
-            path: automations.clone(),
-            source,
-        })? {
-            let entry = entry.map_err(|source| LuaError::Io {
-                path: automations.clone(),
-                source,
-            })?;
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "lua") {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-        for path in paths {
-            files.push(read_source(&path)?);
-        }
-    }
-    for relative in ["services", "automations/agent"] {
-        let dir = dir.join(relative);
-        if !dir.is_dir() {
-            continue;
-        }
-        let mut paths = Vec::new();
-        for entry in fs::read_dir(&dir).map_err(|source| LuaError::Io {
-            path: dir.clone(),
-            source,
-        })? {
-            let entry = entry.map_err(|source| LuaError::Io {
-                path: dir.clone(),
-                source,
-            })?;
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "lua") {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-        for path in paths {
-            files.push(read_source(&path)?);
-        }
-    }
-    Ok(files)
-}
-
-fn read_source(path: &Path) -> Result<(PathBuf, String), LuaError> {
-    let text = fs::read_to_string(path).map_err(|source| LuaError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if text.len() > 64 * 1024 {
-        return Err(LuaError::Message(format!(
-            "{} is larger than 64 KiB",
-            path.display()
-        )));
-    }
-    Ok((path.to_path_buf(), text))
+    Ok(VmState::Continue)
 }
 
 fn lua_message(error: mlua::Error) -> LuaError {
@@ -1133,6 +762,7 @@ fn cap(message: &str) -> String {
 mod tests {
     use super::*;
     use crate::memory::InMemoryStore;
+    use std::fs;
     use std::time::Instant;
 
     fn write_config(dir: &Path, config: &str, middleware: &str) -> Result<(), LuaError> {
@@ -1161,7 +791,7 @@ mod tests {
         write_config(
             &dir,
             "mancer.permissions({ preset = \"strict\", fallback = \"me\" })\n",
-            include_str!("../../../examples/config/middleware/memory.lua"),
+            include_str!("../../../../examples/config/middleware/memory.lua"),
         )?;
         let store = Arc::new(InMemoryStore::default());
         store.ingest("s", "invoice export is broken");
@@ -1231,6 +861,36 @@ return mancer.middleware({
         assert_eq!(effect.text, "keep me");
         assert!(effect.aborted.is_none());
         assert!(!effect.notes.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn loadfile_is_nil_and_a_coroutine_loop_does_not_own_the_next_call() -> Result<(), LuaError> {
+        let dir = std::env::temp_dir().join(format!("mancer-lua-seal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_config(
+            &dir,
+            "assert(loadfile == nil)\nassert(load == nil)\nassert(dofile == nil)\nmancer.permissions({ preset = \"strict\" })\n",
+            r#"
+return mancer.middleware({
+  name = "spin",
+  fail = "open",
+  on_prompt = function()
+    coroutine.wrap(function()
+      while true do end
+    end)()
+  end,
+})
+"#,
+        )?;
+        let runtime = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        let started = Instant::now();
+        let effect = runtime.prepare_prompt("s", "first", "stub", false)?;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(effect.aborted.is_none());
+        let next = runtime.prepare_prompt("s", "second", "stub", false)?;
+        assert_eq!(next.text, "second");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

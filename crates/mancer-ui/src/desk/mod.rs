@@ -29,7 +29,7 @@ use crate::composer::{
 };
 use crate::mention::Mention;
 use crate::session::Link;
-use settings::{AgentDraft, Pane};
+use settings::{AgentDraft, Pane, Section};
 use transcript::{Entry, ToolFace};
 
 pub(super) struct RunHold {
@@ -121,27 +121,53 @@ pub(super) struct JobForm {
     menu: JobMenu,
 }
 
+pub(super) struct ThreadPane {
+    pub(super) threads: Vec<ThreadRow>,
+    pub(super) thread_id: String,
+    pub(super) agent: String,
+    pub(super) chosen: bool,
+    pub(super) keep_choice: bool,
+    pub(super) folder: String,
+    pub(super) seen: HashMap<(String, String), SeenThread>,
+}
+
+pub(super) struct SchedulePane {
+    pub(super) job_fields: JobFields,
+    pub(super) job_form: Option<JobForm>,
+    pub(super) jobs: Vec<JobStatus>,
+    pub(super) runs: Vec<JobRun>,
+    pub(super) runs_open: bool,
+}
+
+pub(super) struct ServicePane {
+    pub(super) services: Vec<ServiceStatus>,
+    pub(super) service_id: Option<String>,
+    pub(super) service_logs: String,
+}
+
+pub(super) struct ReviewPane {
+    pub(super) reviews: Vec<ReviewRow>,
+    pub(super) review_id: Option<String>,
+    pub(super) review_diff: String,
+    pub(super) review_error: String,
+}
+
 pub(super) struct Desk {
     composer: Entity<Composer>,
     search: Entity<Composer>,
     menu_search: Entity<Composer>,
     menu_query: String,
-    job_fields: JobFields,
-    job_form: Option<JobForm>,
+    schedule: SchedulePane,
     link: Link,
     scroll: ScrollHandle,
     preview: String,
-    thread_id: String,
-    agent: String,
-    chosen: bool,
-    keep_choice: bool,
+    thread: ThreadPane,
     picking: bool,
     retargeting: bool,
     queued: Option<HeldPrompt>,
     retire: Option<(String, String)>,
     quiet_delete: Option<(String, String)>,
     start_error: String,
-    threads: Vec<ThreadRow>,
     roster: Vec<AgentConfig>,
     drafts: Vec<AgentDraft>,
     draft_seq: u64,
@@ -152,22 +178,13 @@ pub(super) struct Desk {
     filter: String,
     model: String,
     thinking: String,
-    folder: String,
     models: Vec<String>,
     levels: Vec<String>,
     menu: Menu,
     rail_width: f32,
     paths: Vec<String>,
-    services: Vec<ServiceStatus>,
-    service_id: Option<String>,
-    service_logs: String,
-    reviews: Vec<ReviewRow>,
-    jobs: Vec<JobStatus>,
-    runs: Vec<JobRun>,
-    runs_open: bool,
-    review_id: Option<String>,
-    review_diff: String,
-    review_error: String,
+    service: ServicePane,
+    review: ReviewPane,
     trace_open: bool,
     path_query: Option<String>,
     mention: Option<Mention>,
@@ -179,12 +196,12 @@ pub(super) struct Desk {
     pending: Option<PermissionRequest>,
     held: String,
     run: Option<RunHold>,
-    seen: HashMap<(String, String), SeenThread>,
     opening: bool,
     follow: bool,
     deciding: bool,
     sending: bool,
     phase: u8,
+    section: Section,
     pane: Pane,
 }
 
@@ -302,7 +319,7 @@ pub(crate) fn launch() {
                             desk.apply(batch, cx);
                         }
                         let settled = tool_tick && desk.tick_tools();
-                        if pulse && desk.thinking() {
+                        if pulse && desk.generating() {
                             desk.pulse();
                             cx.notify();
                         } else if fresh || settled {

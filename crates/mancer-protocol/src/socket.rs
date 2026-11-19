@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::ProtocolError;
@@ -27,6 +28,27 @@ pub fn mcp_socket_path(session_socket: &Path) -> PathBuf {
         .parent()
         .filter(|path| !path.as_os_str().is_empty());
     parent.unwrap_or_else(|| Path::new(".")).join("mcp.sock")
+}
+
+/// Remove a leftover socket. A regular file or a symlink stays in place.
+pub fn replace_socket(path: &Path) -> Result<(), ProtocolError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            fs::remove_file(path).map_err(|source| ProtocolError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
+        Ok(_) => Err(ProtocolError::Message(format!(
+            "{} is not a socket",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(ProtocolError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 pub fn prepare_socket_dir(dir: &Path) -> Result<(), ProtocolError> {

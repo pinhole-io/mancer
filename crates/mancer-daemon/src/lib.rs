@@ -9,8 +9,6 @@ mod server;
 mod services;
 mod titles;
 
-pub use review::open;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,6 +108,14 @@ impl Drop for Daemon {
             let _ = thread.join();
         }
     }
+}
+
+/// Replace this process with the agent after `--clean-env --`.
+///
+/// The child keeps home, locale, and model credentials. Other variables are dropped.
+/// Credential values stay in the environment. They are not command arguments.
+pub fn exec_clean_agent_env() -> ! {
+    agents::exec_clean_agent_env()
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, DaemonError> {

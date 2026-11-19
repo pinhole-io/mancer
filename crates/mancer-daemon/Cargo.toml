@@ -26,9 +26,5 @@ uuid = { version = "1", features = ["v5"] }
 name = "mancerd"
 path = "src/main.rs"
 
-[[bin]]
-name = "mancer-mcp"
-path = "src/bin/mancer-mcp.rs"
-
 [lints]
 workspace = true

@@ -70,6 +70,14 @@ pub(crate) struct Link {
     pub(super) commands: Sender<Command>,
 }
 
+#[cfg(test)]
+impl Link {
+    pub(crate) fn pair() -> (Self, std::sync::mpsc::Receiver<Command>) {
+        let (commands, rx) = std::sync::mpsc::channel();
+        (Self { commands }, rx)
+    }
+}
+
 pub(crate) enum Command {
     Prompt(String),
     Decide(mancer_protocol::RequestId, Decision),

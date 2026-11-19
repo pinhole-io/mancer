@@ -5,7 +5,7 @@ use mancer_protocol::{
     Decision, LineRole, MemoryMarker, OpenedThread, ServerNotice, ServiceStatus, ThreadRow,
 };
 
-use crate::session::{Loaded, Note};
+use crate::session::{Link, Loaded, Note};
 
 use super::transcript::{
     ToolCard, append_reply, append_thinking, has_conversation, plain_tool, tool_group_start,
@@ -38,7 +38,7 @@ impl Desk {
                 }
                 Note::Loaded(loaded) => self.load(loaded),
                 Note::Threads(rows) => {
-                    self.threads = keep_titles(&self.threads, rows);
+                    self.thread.threads = keep_titles(&self.thread.threads, rows);
                     self.align_open_title();
                 }
                 Note::Opened { opened, ticket } => {
@@ -77,40 +77,41 @@ impl Desk {
                 Note::CallFailed(message) => self.fail_call(message),
                 Note::Deleted { agent, id, opened } => self.deleted(agent, id, opened),
                 Note::Agents(section) => self.show_agents(section, cx),
-                Note::Services(rows) => self.services = rows,
+                Note::Services(rows) => replace_services(&mut self.service, rows),
                 Note::Jobs(list) => self.show_jobs(list),
                 Note::JobSaved(list) => {
                     self.show_jobs(list);
-                    self.job_form = None;
+                    self.schedule.job_form = None;
                 }
                 Note::Reviews(rows) => {
                     if self
+                        .review
                         .review_id
                         .as_ref()
                         .is_some_and(|id| !rows.iter().any(|row| &row.id == id))
                     {
-                        self.review_id = None;
-                        self.review_diff.clear();
+                        self.review.review_id = None;
+                        self.review.review_diff.clear();
                     }
-                    if self.review_id.is_none() {
-                        self.review_error.clear();
+                    if self.review.review_id.is_none() {
+                        self.review.review_error.clear();
                     }
-                    self.reviews = rows;
+                    self.review.reviews = rows;
                 }
                 Note::ReviewDiff { id, text } => {
-                    if self.review_id.as_deref() == Some(id.as_str()) {
-                        self.review_diff = text;
-                        self.review_error.clear();
+                    if self.review.review_id.as_deref() == Some(id.as_str()) {
+                        self.review.review_diff = text;
+                        self.review.review_error.clear();
                     }
                 }
                 Note::ReviewFailed { id, message } => {
-                    if id.is_empty() || self.review_id.as_deref() == Some(id.as_str()) {
-                        self.review_error = message;
+                    if id.is_empty() || self.review.review_id.as_deref() == Some(id.as_str()) {
+                        self.review.review_error = message;
                     }
                 }
                 Note::ServiceLogs { id, text } => {
-                    if self.service_id.as_deref() == Some(id.as_str()) {
-                        self.service_logs = text;
+                    if self.service.service_id.as_deref() == Some(id.as_str()) {
+                        self.service.service_logs = text;
                     }
                 }
             }
@@ -183,15 +184,16 @@ impl Desk {
                 self.tools.settle();
                 self.link.refresh();
                 if let Some(run) = run {
-                    let drifted = self.agent != run.agent || self.thread_id != run.thread;
-                    if (drifted || run.switched) && !self.thread_id.is_empty() {
+                    let drifted =
+                        self.thread.agent != run.agent || self.thread.thread_id != run.thread;
+                    if (drifted || run.switched) && !self.thread.thread_id.is_empty() {
                         self.follow = false;
                         self.opening = true;
                         self.open_ticket = self.open_ticket.wrapping_add(1).max(1);
                         self.link.open(
-                            Some(self.agent.clone()),
-                            Some(self.thread_id.clone()),
-                            self.folder.clone(),
+                            Some(self.thread.agent.clone()),
+                            Some(self.thread.thread_id.clone()),
+                            self.thread.folder.clone(),
                             self.open_ticket,
                         );
                     }
@@ -203,25 +205,7 @@ impl Desk {
                 name,
                 state,
                 on_crash,
-            } => {
-                if let Some(row) = self.services.iter_mut().find(|row| row.id == id) {
-                    row.name = name;
-                    row.state = state;
-                    row.on_crash = on_crash;
-                } else {
-                    self.services.push(ServiceStatus {
-                        id: id.clone(),
-                        name,
-                        state,
-                        port: 0,
-                        on_crash,
-                    });
-                    self.link.services();
-                }
-                if self.service_id.as_deref() == Some(id.as_str()) {
-                    self.link.service_logs(id);
-                }
-            }
+            } => apply_service(&mut self.service, &self.link, id, name, state, on_crash),
         }
     }
 
@@ -230,9 +214,9 @@ impl Desk {
             return false;
         };
         if run.thread.is_empty() {
-            return !self.thread_id.is_empty() || run.agent != self.agent;
+            return !self.thread.thread_id.is_empty() || run.agent != self.thread.agent;
         }
-        run.agent != self.agent || run.thread != self.thread_id
+        run.agent != self.thread.agent || run.thread != self.thread.thread_id
     }
 
     fn hold_reply(&mut self, text: &str) {
@@ -304,14 +288,14 @@ impl Desk {
             self.sending = false;
             self.queued = None;
             if let Some((agent, id)) = self.retire.take() {
-                if let Some(row) = self.threads.iter_mut().find(|row| row.id == id) {
+                if let Some(row) = self.thread.threads.iter_mut().find(|row| row.id == id) {
                     row.agent = agent.clone();
                 }
-                self.agent = agent;
-                self.thread_id = id;
+                self.thread.agent = agent;
+                self.thread.thread_id = id;
             }
-            self.chosen = false;
-            self.keep_choice = false;
+            self.thread.chosen = false;
+            self.thread.keep_choice = false;
         }
         if self.expect_roster {
             self.settings_error = message;
@@ -324,7 +308,7 @@ impl Desk {
     }
 
     pub(super) fn load(&mut self, loaded: Loaded) {
-        self.threads = keep_titles(&self.threads, loaded.threads);
+        self.thread.threads = keep_titles(&self.thread.threads, loaded.threads);
         if self.open_ticket == 0 {
             if let Some(opened) = loaded.opened {
                 match opened {
@@ -355,22 +339,23 @@ impl Desk {
             .quiet_delete
             .as_ref()
             .is_some_and(|(quiet_agent, quiet_id)| quiet_agent == &agent && quiet_id == &id);
-        self.threads
+        self.thread
+            .threads
             .retain(|row| !(row.agent == agent && row.id == id));
         if quiet {
             self.quiet_delete = None;
         }
-        if quiet || self.thread_id != id || self.agent != agent {
+        if quiet || self.thread.thread_id != id || self.thread.agent != agent {
             return;
         }
         if let Some(opened) = opened {
             self.show_thread(opened);
             return;
         }
-        if self.thread_id == id && self.agent == agent {
-            self.thread_id.clear();
-            self.agent.clear();
-            self.chosen = false;
+        if self.thread.thread_id == id && self.thread.agent == agent {
+            self.thread.thread_id.clear();
+            self.thread.agent.clear();
+            self.thread.chosen = false;
             self.preview = "New thread".to_string();
             self.lines.clear();
             self.held.clear();
@@ -381,10 +366,10 @@ impl Desk {
         self.picking = false;
         self.retargeting = false;
         let retire = self.retire.take();
-        let previous_id = self.thread_id.clone();
-        self.agent = opened.agent.clone();
-        self.thread_id = opened.id.clone();
-        self.chosen = true;
+        let previous_id = self.thread.thread_id.clone();
+        self.thread.agent = opened.agent.clone();
+        self.thread.thread_id = opened.id.clone();
+        self.thread.chosen = true;
         if !opened.model.is_empty() {
             self.model = opened.model;
         }
@@ -394,40 +379,42 @@ impl Desk {
         self.levels = opened.levels;
         self.models = opened.models;
         if !opened.folder.is_empty() {
-            self.folder = opened.folder.clone();
+            self.thread.folder = opened.folder.clone();
         }
         let updated_at = opened.updated_at;
         if let Some(row) = self
+            .thread
             .threads
             .iter_mut()
             .find(|row| !previous_id.is_empty() && row.id == previous_id)
         {
-            row.id = self.thread_id.clone();
-            row.agent = self.agent.clone();
+            row.id = self.thread.thread_id.clone();
+            row.agent = self.thread.agent.clone();
             row.updated_at = updated_at;
         } else if let Some(row) = self
+            .thread
             .threads
             .iter_mut()
-            .find(|row| row.id == self.thread_id && row.agent == self.agent)
+            .find(|row| row.id == self.thread.thread_id && row.agent == self.thread.agent)
         {
             row.updated_at = updated_at;
-            if !self.folder.is_empty() {
-                row.folder = self.folder.clone();
+            if !self.thread.folder.is_empty() {
+                row.folder = self.thread.folder.clone();
             }
-        } else if !self.thread_id.is_empty() {
-            self.threads.insert(
+        } else if !self.thread.thread_id.is_empty() {
+            self.thread.threads.insert(
                 0,
                 ThreadRow {
-                    id: self.thread_id.clone(),
-                    agent: self.agent.clone(),
+                    id: self.thread.thread_id.clone(),
+                    agent: self.thread.agent.clone(),
                     preview: self.preview.clone(),
                     updated_at,
-                    folder: self.folder.clone(),
+                    folder: self.thread.folder.clone(),
                 },
             );
         }
         if let Some((agent, id)) = retire {
-            if agent != self.agent || id != self.thread_id {
+            if agent != self.thread.agent || id != self.thread.thread_id {
                 self.quiet_delete = Some((agent.clone(), id.clone()));
                 self.link.delete(agent, id);
             }
@@ -438,11 +425,11 @@ impl Desk {
         self.picking = false;
         let retire = self.retire.take();
         self.start_error.clear();
-        let pending = self.thread_id.is_empty()
-            || (self.agent == opened.agent && self.thread_id == opened.id);
+        let pending = self.thread.thread_id.is_empty()
+            || (self.thread.agent == opened.agent && self.thread.thread_id == opened.id);
         let keep_title = pending && real_title(&self.preview) && !real_title(&opened.preview);
-        self.agent = opened.agent.clone();
-        self.thread_id = opened.id;
+        self.thread.agent = opened.agent.clone();
+        self.thread.thread_id = opened.id;
         if !keep_title {
             self.preview = if real_title(&opened.preview) {
                 opened.preview
@@ -461,13 +448,15 @@ impl Desk {
         self.levels = opened.levels.clone();
         self.models = opened.models.clone();
         if !opened.folder.is_empty() {
-            self.folder = opened.folder.clone();
+            self.thread.folder = opened.folder.clone();
         }
-        let keep_lines = self.queued.as_ref().is_some_and(|queued| {
-            !self.lines.is_empty()
-                && ((queued.thread.is_empty() && queued.ticket == self.open_ticket)
-                    || (queued.agent == self.agent && queued.thread == self.thread_id))
-        });
+        let keep_lines = (pending && opened.lines.is_empty() && !self.lines.is_empty())
+            || self.queued.as_ref().is_some_and(|queued| {
+                !self.lines.is_empty()
+                    && ((queued.thread.is_empty() && queued.ticket == self.open_ticket)
+                        || (queued.agent == self.thread.agent
+                            && queued.thread == self.thread.thread_id))
+            });
         if !keep_lines {
             self.lines = opened
                 .lines
@@ -486,45 +475,46 @@ impl Desk {
         }
         let updated_at = opened.updated_at;
         if let Some(row) = self
+            .thread
             .threads
             .iter_mut()
-            .find(|row| row.id == self.thread_id && row.agent == self.agent)
+            .find(|row| row.id == self.thread.thread_id && row.agent == self.thread.agent)
         {
             row.preview = self.preview.clone();
             row.updated_at = updated_at;
-            if !self.folder.is_empty() {
-                row.folder = self.folder.clone();
+            if !self.thread.folder.is_empty() {
+                row.folder = self.thread.folder.clone();
             }
-        } else if !self.thread_id.is_empty() {
-            self.threads.insert(
+        } else if !self.thread.thread_id.is_empty() {
+            self.thread.threads.insert(
                 0,
                 ThreadRow {
-                    id: self.thread_id.clone(),
-                    agent: self.agent.clone(),
+                    id: self.thread.thread_id.clone(),
+                    agent: self.thread.agent.clone(),
                     preview: self.preview.clone(),
                     updated_at,
-                    folder: self.folder.clone(),
+                    folder: self.thread.folder.clone(),
                 },
             );
         }
-        let keep = self.keep_choice;
-        self.keep_choice = false;
-        self.chosen = self.chosen || keep || has_conversation(&self.lines);
+        let keep = self.thread.keep_choice;
+        self.thread.keep_choice = false;
+        self.thread.chosen = self.thread.chosen || keep || has_conversation(&self.lines);
         self.align_open_title();
-        if !self.thread_id.is_empty() {
-            self.seen.insert(
-                (self.agent.clone(), self.thread_id.clone()),
+        if !self.thread.thread_id.is_empty() {
+            self.thread.seen.insert(
+                (self.thread.agent.clone(), self.thread.thread_id.clone()),
                 SeenThread {
                     preview: self.preview.clone(),
                     model: self.model.clone(),
                     thinking: self.thinking.clone(),
-                    folder: self.folder.clone(),
+                    folder: self.thread.folder.clone(),
                     lines: self.lines.clone(),
                 },
             );
         }
         if let Some((agent, id)) = retire {
-            if agent != self.agent || id != self.thread_id {
+            if agent != self.thread.agent || id != self.thread.thread_id {
                 self.quiet_delete = Some((agent.clone(), id.clone()));
                 self.link.delete(agent, id);
             }
@@ -533,20 +523,21 @@ impl Desk {
 
     fn align_open_title(&mut self) {
         let Some(index) = self
+            .thread
             .threads
             .iter()
-            .position(|row| row.id == self.thread_id && row.agent == self.agent)
+            .position(|row| row.id == self.thread.thread_id && row.agent == self.thread.agent)
         else {
             return;
         };
-        let row_title = self.threads[index].preview.clone();
+        let row_title = self.thread.threads[index].preview.clone();
         if real_title(&row_title) {
             self.preview = row_title;
         } else if real_title(&self.preview) {
-            self.threads[index].preview = self.preview.clone();
+            self.thread.threads[index].preview = self.preview.clone();
         }
-        let key = (self.agent.clone(), self.thread_id.clone());
-        if let Some(seen) = self.seen.get_mut(&key) {
+        let key = (self.thread.agent.clone(), self.thread.thread_id.clone());
+        if let Some(seen) = self.thread.seen.get_mut(&key) {
             seen.preview = self.preview.clone();
         }
     }
@@ -684,7 +675,9 @@ fn keep_titles(current: &[ThreadRow], incoming: Vec<ThreadRow>) -> Vec<ThreadRow
         {
             continue;
         }
-        held.push(old.clone());
+        if old.updated_at.is_empty() {
+            held.push(old.clone());
+        }
     }
     held.extend(rows);
     held
@@ -696,13 +689,98 @@ fn real_title(preview: &str) -> bool {
 }
 
 fn is_marker(preview: &str) -> bool {
-    preview.trim_start().starts_with("<!-- mancer-memory")
+    mancer_protocol::is_memory_marker(preview)
+}
+
+fn apply_service(
+    pane: &mut ServicePane,
+    link: &Link,
+    id: String,
+    name: String,
+    state: String,
+    on_crash: String,
+) {
+    if let Some(row) = pane.services.iter_mut().find(|row| row.id == id) {
+        row.name = name;
+        row.state = state;
+        row.on_crash = on_crash;
+    } else {
+        pane.services.push(ServiceStatus {
+            id: id.clone(),
+            name,
+            state,
+            port: 0,
+            on_crash,
+        });
+    }
+    link.services();
+    if pane.service_id.as_deref() == Some(id.as_str()) {
+        link.service_logs(id);
+    }
+}
+
+fn replace_services(pane: &mut ServicePane, rows: Vec<ServiceStatus>) {
+    if pane
+        .service_id
+        .as_ref()
+        .is_some_and(|id| !rows.iter().any(|row| &row.id == id))
+    {
+        pane.service_id = None;
+        pane.service_logs.clear();
+    }
+    pane.services = rows;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_marker, keep_titles, real_title};
-    use mancer_protocol::ThreadRow;
+    use mancer_protocol::{ServiceStatus, ThreadRow};
+
+    use super::{apply_service, is_marker, keep_titles, real_title, replace_services};
+    use crate::session::{Command, Link};
+
+    #[test]
+    fn a_service_notice_reloads_the_list_for_an_existing_row() {
+        let (link, rx) = Link::pair();
+        let mut pane = super::super::ServicePane {
+            services: vec![ServiceStatus {
+                id: "local/api".into(),
+                name: "api".into(),
+                state: "running".into(),
+                port: 41000,
+                on_crash: "report".into(),
+            }],
+            service_id: Some("local/api".into()),
+            service_logs: "old".into(),
+        };
+        apply_service(
+            &mut pane,
+            &link,
+            "local/api".into(),
+            "api".into(),
+            "starting".into(),
+            "report".into(),
+        );
+        let commands: Vec<Command> = rx.try_iter().collect();
+        if !commands
+            .iter()
+            .any(|command| matches!(command, Command::Services))
+        {
+            panic!("the desk kept the old service list");
+        }
+        if !commands
+            .iter()
+            .any(|command| matches!(command, Command::ServiceLogs(id) if id == "local/api"))
+        {
+            panic!("open logs were not refreshed");
+        }
+        if pane.services[0].state != "starting" {
+            panic!("the row stayed {}", pane.services[0].state);
+        }
+        replace_services(&mut pane, Vec::new());
+        if pane.service_id.is_some() || !pane.service_logs.is_empty() || !pane.services.is_empty() {
+            panic!("a removed service stayed open");
+        }
+    }
 
     #[test]
     fn a_memory_marker_does_not_replace_a_title() {

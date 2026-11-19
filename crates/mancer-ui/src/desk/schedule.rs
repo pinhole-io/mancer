@@ -411,64 +411,46 @@ pub(super) struct ClockPick {
 }
 
 pub(super) fn clock_from(when: &str) -> ClockPick {
-    let when = when.trim();
-    if let Some(clock) = when.strip_prefix("daily ") {
-        let (hour, minute) = split_clock(clock);
-        return ClockPick {
+    match mancer_protocol::read_schedule_label(when) {
+        mancer_protocol::ScheduleLabel::Daily { hour, minute } => ClockPick {
             kind: JobKind::Daily,
             hour,
             minute,
             every: "900s".to_string(),
-        };
-    }
-    if let Some(clock) = when.strip_prefix("weekdays ") {
-        let (hour, minute) = split_clock(clock);
-        return ClockPick {
+        },
+        mancer_protocol::ScheduleLabel::Weekdays { hour, minute } => ClockPick {
             kind: JobKind::Weekdays,
             hour,
             minute,
             every: "900s".to_string(),
-        };
-    }
-    if when == "hourly" {
-        return ClockPick {
+        },
+        mancer_protocol::ScheduleLabel::Hourly => ClockPick {
             kind: JobKind::Hourly,
             hour: 8,
             minute: 0,
             every: "900s".to_string(),
-        };
-    }
-    if let Some(rest) = when.strip_prefix("every ") {
-        return ClockPick {
+        },
+        mancer_protocol::ScheduleLabel::Every { every } => ClockPick {
             kind: JobKind::Every,
             hour: 8,
             minute: 0,
-            every: rest.to_string(),
-        };
+            every,
+        },
+        mancer_protocol::ScheduleLabel::Other => ClockPick {
+            kind: JobKind::Daily,
+            hour: 8,
+            minute: 0,
+            every: "900s".to_string(),
+        },
     }
-    ClockPick {
-        kind: JobKind::Daily,
-        hour: 8,
-        minute: 0,
-        every: "900s".to_string(),
-    }
-}
-
-pub(super) fn split_clock(text: &str) -> (u8, u8) {
-    let Some((hour, minute)) = text.split_once(':') else {
-        return (8, 0);
-    };
-    let hour = hour.parse::<u8>().unwrap_or(8).min(23);
-    let minute = minute.parse::<u8>().unwrap_or(0).min(59);
-    (hour, minute)
 }
 
 pub(super) fn when_text(form: &JobForm) -> String {
     match form.kind {
-        JobKind::Daily => format!("daily {:02}:{:02}", form.hour, form.minute),
-        JobKind::Weekdays => format!("weekdays {:02}:{:02}", form.hour, form.minute),
-        JobKind::Hourly => "hourly".to_string(),
-        JobKind::Every => format!("every {}", form.every),
+        JobKind::Daily => mancer_protocol::daily_label(form.hour, form.minute),
+        JobKind::Weekdays => mancer_protocol::weekdays_label(form.hour, form.minute),
+        JobKind::Hourly => mancer_protocol::hourly_label().to_string(),
+        JobKind::Every => mancer_protocol::every_label(&form.every),
     }
 }
 

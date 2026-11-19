@@ -7,6 +7,7 @@ members = [
     "crates/mancer-services",
     "crates/mancer-schedule",
     "crates/mancer-daemon",
+    "crates/mancer-mcp",
     "crates/mancer-ui",
 ]
 resolver = "2"
@@ -23,6 +24,7 @@ clap = { version = "4", features = ["derive"] }
 mlua = { version = "0.10", features = ["lua54", "vendored"] }
 mancer-acp = { path = "crates/mancer-acp" }
 mancer-daemon = { path = "crates/mancer-daemon" }
+mancer-mcp = { path = "crates/mancer-mcp" }
 mancer-lua = { path = "crates/mancer-lua" }
 mancer-protocol = { path = "crates/mancer-protocol" }
 mancer-services = { path = "crates/mancer-services" }

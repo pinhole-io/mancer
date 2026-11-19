@@ -318,7 +318,7 @@ impl JobHost {
             let old = job_path(dir, &draft.previous)?;
             let backup = fs::read(&old)
                 .map_err(|error| format!("failed to read {}: {error}", old.display()))?;
-            if read_managed(&old)?.is_none() {
+            if !is_managed(&old)? {
                 return Err("the previous job file is custom".to_string());
             }
             if path.exists() {
@@ -334,7 +334,7 @@ impl JobHost {
             }
         } else {
             let backup = fs::read(&path).ok();
-            if backup.is_some() && read_managed(&path)?.is_none() {
+            if backup.is_some() && !is_managed(&path)? {
                 return Err("this job file is custom".to_string());
             }
             write_job(&path, &body)?;
@@ -356,7 +356,7 @@ impl JobHost {
         if !path.is_file() {
             return Err("job file is missing".to_string());
         }
-        if read_managed(&path)?.is_none() {
+        if !is_managed(&path)? {
             return Err("this job file is custom".to_string());
         }
         let backup = fs::read(&path)
@@ -406,11 +406,26 @@ impl JobHost {
     }
 
     pub fn answer(&self, run: u64, response: &str) -> Result<(), String> {
-        self.board
+        let found = self
+            .board
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .answer(run, response);
-        self.store()
+        if !found {
+            return Err("the run is missing".to_string());
+        }
+        match self.store() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let failed = format!("failed: {error}");
+                let _ = self
+                    .board
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .answer(run, &failed);
+                Err(failed)
+            }
+        }
     }
 
     fn enqueue(&self, ask: JobAsk) {
@@ -564,49 +579,43 @@ fn run_rows(board: &Board) -> Vec<serde_json::Value> {
         .runs()
         .iter()
         .map(|run| {
-            serde_json::json!({
-                "name": run.name,
-                "at": format_unix(run.unix),
-                "message": run.message,
-                "response": run.response,
-                "thread": run.thread,
-                "done": run.done,
-            })
+            let row = mancer_protocol::JobRun {
+                name: run.name.clone(),
+                at: format_unix(run.unix),
+                message: run.message.clone(),
+                response: run.response.clone(),
+                thread: run.thread.clone(),
+                done: run.done,
+            };
+            serde_json::to_value(&row).unwrap_or_else(|_| serde_json::json!({}))
         })
         .collect()
 }
 
-fn row_json(dir: Option<&Path>, row: Row) -> serde_json::Value {
-    let managed = dir
-        .and_then(|dir| job_path(dir, &row.name).ok())
-        .and_then(|path| read_managed(&path).ok().flatten());
-    let (project, prompt, managed) = match managed {
-        Some(body) if row.schedule && row.owner == "user" => (body.project, body.prompt, true),
-        _ => (String::new(), String::new(), false),
+fn row_json(_dir: Option<&Path>, row: Row) -> serde_json::Value {
+    let status = mancer_protocol::JobStatus {
+        id: row.name.clone(),
+        name: row.name.clone(),
+        when: row.when.clone(),
+        next: row.next.clone(),
+        last_result: row.last_result.clone(),
+        paused: row.paused,
+        owner: row.owner.clone(),
+        created_by: row.created_by.clone(),
+        session: row.session.clone(),
+        kind: if row.schedule {
+            "schedule".to_string()
+        } else {
+            "event".to_string()
+        },
+        catch_up: row.catch_up.clone(),
+        overlap: row.overlap.clone(),
+        rate: row.rate.clone(),
+        prompt: row.prompt.clone(),
+        project: row.project.clone(),
+        managed: row.schedule && row.owner == "user" && !row.prompt.is_empty(),
     };
-    serde_json::json!({
-        "id": row.name,
-        "name": row.name,
-        "when": row.when,
-        "next": row.next,
-        "last_result": row.last_result,
-        "paused": row.paused,
-        "owner": row.owner,
-        "created_by": row.created_by,
-        "session": row.session,
-        "kind": if row.schedule { "schedule" } else { "event" },
-        "catch_up": row.catch_up,
-        "overlap": row.overlap,
-        "rate": row.rate,
-        "prompt": prompt,
-        "project": project,
-        "managed": managed,
-    })
-}
-
-struct ManagedBody {
-    project: String,
-    prompt: String,
+    serde_json::to_value(&status).unwrap_or_else(|_| serde_json::json!({}))
 }
 
 fn render_job(draft: &JobDraft) -> Result<String, String> {
@@ -794,44 +803,13 @@ fn job_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(dir.join("automations").join(format!("{name}.lua")))
 }
 
-fn read_managed(path: &Path) -> Result<Option<ManagedBody>, String> {
+fn is_managed(path: &Path) -> Result<bool, String> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
     };
-    let Some(rest) = text.strip_prefix("-- @mancer managed\n") else {
-        return Ok(None);
-    };
-    let project = quoted_after(rest, "project = ").unwrap_or_default();
-    let prompt = quoted_after(rest, "prompt = ").unwrap_or_default();
-    if !rest.contains("project = ") || !rest.contains("prompt = ") {
-        return Ok(None);
-    }
-    Ok(Some(ManagedBody { project, prompt }))
-}
-
-fn quoted_after(text: &str, key: &str) -> Option<String> {
-    let rest = text.get(text.find(key)? + key.len()..)?;
-    let mut chars = rest.strip_prefix('"')?.chars();
-    let mut out = String::new();
-    while let Some(ch) = chars.next() {
-        if ch == '"' {
-            return Some(out);
-        }
-        if ch == '\\' {
-            match chars.next()? {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                '\\' => out.push('\\'),
-                '"' => out.push('"'),
-                _ => return None,
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    None
+    Ok(text.starts_with("-- @mancer managed\n"))
 }
 
 fn write_job(path: &Path, body: &str) -> Result<(), String> {
@@ -1067,5 +1045,21 @@ mod tests {
         assert!(host.save_agent(&lua, &agent_draft("extra")).is_err());
         assert!(host.save_agent(&lua, &agent_draft("../x")).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_job_list_frame_runs_without_a_socket() {
+        let frame = mancer_protocol::ClientFrame::JobList {
+            id: 1,
+            session_id: mancer_protocol::SessionId::new("desk").expect("session"),
+        };
+        let mancer_protocol::ClientFrame::JobList { .. } = frame else {
+            panic!("job list frame");
+        };
+        let lua = Runtime::open(None, Arc::new(InMemoryStore::default())).expect("lua");
+        let host = JobHost::open(&lua, None).expect("host");
+        let listed = host.run(&lua, JobOp::List).expect("list");
+        assert!(listed.get("jobs").is_some());
+        assert!(listed.get("runs").is_some());
     }
 }

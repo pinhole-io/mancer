@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use mancer_lua::Runtime;
-use mancer_protocol::{chmod_socket, prepare_socket_dir};
+use mancer_lua::{Outcome, Runtime};
+use mancer_protocol::{ToolKind, chmod_socket, prepare_socket_dir, replace_socket};
 use serde_json::{Map, Value};
 use superglue::mcp::{ToolDef, ToolServer};
 
@@ -70,6 +70,23 @@ pub(crate) struct McpParts {
     pub services: Arc<ServiceHost>,
     pub lua: Arc<Runtime>,
     pub sessions: Arc<dyn SessionDesk>,
+    pub project: PathBuf,
+}
+
+pub(crate) fn require_allow(
+    lua: &Runtime,
+    project: &std::path::Path,
+    kind: ToolKind,
+    command: Option<&str>,
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    match lua
+        .decide(kind, command, paths, project)
+        .map_err(|error| error.to_string())?
+    {
+        Outcome::Allow => Ok(()),
+        Outcome::Deny | Outcome::Ask => Err("permission required".to_string()),
+    }
 }
 
 pub(crate) fn start(
@@ -105,12 +122,7 @@ fn bind_mcp(path: &std::path::Path) -> Result<UnixListener, DaemonError> {
         };
         prepare_socket_dir(parent)?;
     }
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|source| DaemonError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    }
+    replace_socket(path)?;
     let listener = UnixListener::bind(path).map_err(|source| DaemonError::Io {
         path: path.to_path_buf(),
         source,
@@ -204,14 +216,23 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
         }
         "services.start" => {
             let service = text(args, "name")?;
+            let project = text(args, "project")?;
+            let run = text(args, "run")?;
+            require_allow(
+                &parts.lua,
+                std::path::Path::new(&project),
+                ToolKind::Execute,
+                Some(&run),
+                &[],
+            )?;
             let result = services::run(
                 &parts.services,
                 &parts.lua,
                 ServiceOp::Start {
                     session_id: "mcp".to_string(),
                     name: service.clone(),
-                    project: text(args, "project")?,
-                    run: text(args, "run")?,
+                    project,
+                    run,
                 },
             );
             wrote(parts, "services.start", &service, result)
@@ -227,6 +248,13 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
         }
         "services.restart" => {
             let id = text(args, "id")?;
+            require_allow(
+                &parts.lua,
+                &parts.project,
+                ToolKind::Execute,
+                Some("services.restart"),
+                &[],
+            )?;
             wrote(
                 parts,
                 "services.restart",
@@ -236,6 +264,13 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
         }
         "services.persist" => {
             let id = text(args, "id")?;
+            require_allow(
+                &parts.lua,
+                &parts.project,
+                ToolKind::Execute,
+                Some("services.persist"),
+                &[],
+            )?;
             wrote(
                 parts,
                 "services.persist",
@@ -244,6 +279,13 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
             )
         }
         "automations.save" => {
+            require_allow(
+                &parts.lua,
+                &parts.project,
+                ToolKind::Execute,
+                Some("automations.save"),
+                &[],
+            )?;
             parts.jobs.save_agent(
                 &parts.lua,
                 &AgentDraft {
@@ -259,6 +301,13 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
             Ok(serde_json::json!({}))
         }
         "automations.remove" => {
+            require_allow(
+                &parts.lua,
+                &parts.project,
+                ToolKind::Execute,
+                Some("automations.remove"),
+                &[],
+            )?;
             let name = text(args, "name")?;
             parts
                 .jobs
@@ -267,16 +316,34 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
         }
         "sessions.list" => parts.sessions.list_threads(),
         "sessions.open" => parts.sessions.open_thread(Some(text(args, "id")?)),
-        "sessions.prompt" => noted(
-            parts,
-            "sessions.prompt",
-            parts.sessions.prompt(&body(args, "text")?, false),
-        ),
-        "sessions.delegate" => noted(
-            parts,
-            "sessions.delegate",
-            parts.sessions.prompt(&body(args, "prompt")?, true),
-        ),
+        "sessions.prompt" => {
+            require_allow(
+                &parts.lua,
+                &parts.project,
+                ToolKind::Execute,
+                Some("sessions.prompt"),
+                &[],
+            )?;
+            noted(
+                parts,
+                "sessions.prompt",
+                parts.sessions.prompt(&body(args, "text")?, false),
+            )
+        }
+        "sessions.delegate" => {
+            require_allow(
+                &parts.lua,
+                &parts.project,
+                ToolKind::Execute,
+                Some("sessions.delegate"),
+                &[],
+            )?;
+            noted(
+                parts,
+                "sessions.delegate",
+                parts.sessions.prompt(&body(args, "prompt")?, true),
+            )
+        }
         "guard.pause" => {
             parts.jobs.pause_all();
             parts.jobs.audit("guard.pause", "all", true)?;
@@ -316,6 +383,33 @@ fn text(args: &Value, key: &str) -> Result<String, String> {
         return Err(format!("invalid {key}"));
     }
     Ok(value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use mancer_lua::InMemoryStore;
+    use mancer_protocol::ToolKind;
+
+    use super::require_allow;
+
+    #[test]
+    fn services_start_and_sessions_prompt_ask() {
+        let runtime =
+            mancer_lua::Runtime::open(None, Arc::new(InMemoryStore::default())).expect("lua");
+        let project = std::env::temp_dir();
+        let start = require_allow(&runtime, &project, ToolKind::Execute, Some("sleep 1"), &[]);
+        assert!(start.is_err());
+        let prompt = require_allow(
+            &runtime,
+            &project,
+            ToolKind::Execute,
+            Some("sessions.prompt"),
+            &[],
+        );
+        assert!(prompt.is_err());
+    }
 }
 
 fn body(args: &Value, key: &str) -> Result<String, String> {

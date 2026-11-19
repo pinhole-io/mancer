@@ -1,6 +1,6 @@
-//! Settings pane. Agents is the first section.
+//! Settings pane. Agents is the first section. Style is the second.
 
-use gpui::{Context, Entity, SharedString, div, prelude::*, px};
+use gpui::{Context, Entity, MouseButton, SharedString, div, prelude::*, px};
 use mancer_protocol::{
     AgentConfig, MAX_AGENT_ARGS, MAX_AGENTS, valid_agent_name, valid_agent_word,
 };
@@ -14,8 +14,14 @@ use super::{Desk, Menu};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pane {
     Chat,
-    Guide,
     Settings,
+}
+
+/// Which list is open inside Settings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Section {
+    Agents,
+    Style,
 }
 
 /// One agent row on the settings page.
@@ -46,11 +52,16 @@ pub(crate) fn view(
     drafts: &[AgentDraft],
     from_cli: bool,
     error: &str,
+    section: Section,
 ) -> impl gpui::IntoElement {
     let names = drafts
         .iter()
         .map(|draft| draft.name.read(cx).text().trim().to_string())
         .collect::<Vec<_>>();
+    let body = match section {
+        Section::Agents => agents(cx, drafts, &names, from_cli, error).into_any_element(),
+        Section::Style => style_page().into_any_element(),
+    };
     div()
         .flex_1()
         .min_h(px(0.))
@@ -58,11 +69,11 @@ pub(crate) fn view(
         .w_full()
         .flex()
         .flex_row()
-        .child(sections())
-        .child(agents(cx, drafts, &names, from_cli, error))
+        .child(sections(cx, section))
+        .child(body)
 }
 
-fn sections() -> impl gpui::IntoElement {
+fn sections(cx: &mut Context<Desk>, current: Section) -> impl gpui::IntoElement {
     div()
         .w(px(160.))
         .flex_shrink_0()
@@ -70,15 +81,68 @@ fn sections() -> impl gpui::IntoElement {
         .border_r_1()
         .border_color(style::border())
         .p_2()
-        .child(
-            div()
-                .px_2()
-                .py_1()
-                .rounded(px(6.))
-                .bg(style::selected())
-                .text_sm()
-                .child("Agents"),
-        )
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(section_row(
+            cx,
+            "section-agents",
+            "Agents",
+            Section::Agents,
+            current,
+        ))
+        .child(section_row(
+            cx,
+            "section-style",
+            "Style",
+            Section::Style,
+            current,
+        ))
+}
+
+fn section_row(
+    cx: &mut Context<Desk>,
+    id: &'static str,
+    label: &'static str,
+    section: Section,
+    current: Section,
+) -> impl gpui::IntoElement {
+    let on = section == current;
+    let mut row = div()
+        .id(id)
+        .w_full()
+        .px_2()
+        .py_1()
+        .rounded(px(6.))
+        .text_sm()
+        .cursor_pointer()
+        .child(label);
+    if on {
+        row = row.bg(style::selected()).text_color(style::text());
+    } else {
+        row = row
+            .text_color(style::muted())
+            .hover(|mark| mark.bg(style::row_hover()).text_color(style::text()))
+            .active(|mark| mark.bg(style::row_pressed()).text_color(style::text()));
+    }
+    row.on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |desk, _, _, cx| {
+            desk.section = section;
+            cx.notify();
+        }),
+    )
+}
+
+fn style_page() -> impl gpui::IntoElement {
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .h_full()
+        .flex()
+        .flex_col()
+        .child(crate::guide::view())
 }
 
 fn agents(
@@ -122,9 +186,11 @@ fn agents(
     if !error.is_empty() {
         body = body.child(style::alarm(error.to_string()));
     }
+    let mut rows = div().flex().flex_col().gap_2();
     for (index, draft) in drafts.iter().enumerate() {
-        body = body.child(agent_row(cx, index, draft, from_cli));
+        rows = rows.child(agent_row(cx, index, draft, from_cli));
     }
+    body = body.child(rows);
     if !from_cli {
         body = body.child(preset_row(cx, names));
         body = body.child(style::button(
@@ -181,25 +247,22 @@ fn agent_row(
     draft: &AgentDraft,
     from_cli: bool,
 ) -> impl gpui::IntoElement {
-    let mut column = div()
+    let mut line = div()
+        .w_full()
+        .min_w(px(0.))
         .flex()
-        .flex_col()
+        .items_center()
         .gap_2()
-        .pb_3()
-        .border_b_1()
-        .border_color(style::border())
-        .child(style::meta("Name"))
-        .child(draft.name.clone())
-        .child(style::meta("Program"))
-        .child(draft.program.clone());
+        .child(field_slot(draft.name.clone()))
+        .child(field_slot(draft.program.clone()));
     for (arg_index, field) in draft.args.iter().enumerate() {
-        column = column.child(style::meta("Argument"));
-        column = column.child(field.clone());
+        line = line.child(field_slot(field.clone()));
         if !from_cli {
             let row = index;
-            column = column.child(style::text_line(
+            line = line.child(style::mark_button(
                 SharedString::from(format!("drop-arg-{index}-{arg_index}")),
-                "Remove argument".into(),
+                "−",
+                false,
                 cx.listener(move |desk, _, _, cx| {
                     desk.remove_argument(row, arg_index);
                     cx.notify();
@@ -208,36 +271,50 @@ fn agent_row(
         }
     }
     if !draft.state.is_empty() {
-        column = column.child(style::meta(draft.state.clone()));
-    }
-    if !draft.error.is_empty() {
-        column = column.child(style::alarm(draft.error.clone()));
+        line = line.child(
+            style::meta(draft.state.clone())
+                .flex_none()
+                .max_w(px(88.))
+                .truncate(),
+        );
     }
     if !from_cli {
         let row = index;
-        column = column.child(
-            div()
-                .flex()
-                .gap_3()
-                .child(style::text_line(
-                    SharedString::from(format!("add-arg-{index}")),
-                    "Add argument".into(),
-                    cx.listener(move |desk, _, _, cx| {
-                        desk.add_argument(row, cx);
-                        cx.notify();
-                    }),
-                ))
-                .child(style::text_line(
-                    SharedString::from(format!("drop-agent-{index}")),
-                    "Remove".into(),
-                    cx.listener(move |desk, _, _, cx| {
-                        desk.remove_draft(row);
-                        cx.notify();
-                    }),
-                )),
-        );
+        line = line
+            .child(style::mark_button(
+                SharedString::from(format!("add-arg-{index}")),
+                "+",
+                false,
+                cx.listener(move |desk, _, _, cx| {
+                    desk.add_argument(row, cx);
+                    cx.notify();
+                }),
+            ))
+            .child(style::mark_button(
+                SharedString::from(format!("drop-agent-{index}")),
+                "×",
+                true,
+                cx.listener(move |desk, _, _, cx| {
+                    desk.remove_draft(row);
+                    cx.notify();
+                }),
+            ));
     }
-    column
+    let mut block = div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(line);
+    if !draft.error.is_empty() {
+        block = block.child(style::alarm(draft.error.clone()));
+    }
+    block
+}
+
+fn field_slot(field: Entity<Composer>) -> gpui::Div {
+    div().flex_1().min_w(px(0.)).child(field)
 }
 
 impl Desk {

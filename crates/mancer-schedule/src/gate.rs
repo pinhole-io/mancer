@@ -47,6 +47,8 @@ pub struct Spec {
     pub created_by: String,
     pub session: String,
     pub reason: String,
+    pub prompt: String,
+    pub project: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

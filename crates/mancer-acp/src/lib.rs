@@ -39,7 +39,7 @@ pub struct PermissionAsk {
     pub title: String,
     pub kind: ToolKind,
     pub command: Option<String>,
-    pub path: Option<String>,
+    pub paths: Vec<String>,
     pub allow_id: String,
     pub deny_id: String,
 }
@@ -107,6 +107,23 @@ enum Work {
 #[derive(Clone)]
 pub struct AgentHandle {
     jobs: async_mpsc::Sender<Work>,
+    task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl Drop for AgentHandle {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.task) != 1 {
+            return;
+        }
+        if let Some(task) = self
+            .task
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
 }
 
 impl AgentHandle {
@@ -133,7 +150,10 @@ impl AgentHandle {
         });
         let started = tokio::time::timeout(std::time::Duration::from_secs(30), ready_rx).await;
         match started {
-            Ok(Ok(Ok(()))) => Ok(Self { jobs: jobs_tx }),
+            Ok(Ok(Ok(()))) => Ok(Self {
+                jobs: jobs_tx,
+                task: Arc::new(Mutex::new(Some(task))),
+            }),
             Ok(Ok(Err(error))) => {
                 task.abort();
                 Err(error)
@@ -456,7 +476,7 @@ async fn desk_op(
             Ok(desk::DeskOut::Levels)
         }
         desk::DeskOp::Delete(id) => {
-            let opened = delete_thread(connection, cwd, feed, open, &id).await?;
+            let opened = delete_thread(connection, open, &id).await?;
             Ok(desk::DeskOut::MaybeOpened(opened))
         }
     }
@@ -583,8 +603,6 @@ async fn set_option(
 
 async fn delete_thread(
     connection: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
-    cwd: &Path,
-    feed: &Mutex<FeedBox>,
     open: &mut OpenSession,
     id: &str,
 ) -> Result<Option<AcpOpened>, AcpError> {
@@ -606,21 +624,11 @@ async fn delete_thread(
         return Ok(forget_thread(open, id, active));
     }
     open.dropped.insert(id.to_string());
-    if !active {
-        return Ok(None);
+    if active {
+        open.id = None;
+        open.options.clear();
     }
-    open.id = None;
-    open.options.clear();
-    let sessions = list_sessions(connection, cwd).await?;
-    let next = sessions.into_iter().find(|session| {
-        let session_id = session.session_id.0.as_ref();
-        session_id != id && !open.dropped.contains(session_id)
-    });
-    let Some(session) = next else {
-        return Ok(None);
-    };
-    let opened = load_thread(connection, cwd, feed, open, session.session_id.0.as_ref()).await?;
-    Ok(Some(opened))
+    Ok(None)
 }
 
 async fn answer_permission<F, P>(
@@ -635,7 +643,9 @@ where
     let ask = permission_ask(&request);
     let allow_id = ask.allow_id.clone();
     let deny_id = ask.deny_id.clone();
-    let decision = on_permission(ask);
+    let decision = tokio::task::spawn_blocking(move || on_permission(ask))
+        .await
+        .unwrap_or(Decision::Deny);
     let option_id = match decision {
         Decision::Allow => allow_id,
         Decision::Deny => deny_id,
@@ -664,11 +674,16 @@ fn permission_ask(request: &RequestPermissionRequest) -> PermissionAsk {
             .unwrap_or_else(|| "permission".to_string()),
         kind: map_kind(fields.kind),
         command: command_text(fields.raw_input.as_ref()),
-        path: fields.locations.as_ref().and_then(|locations| {
-            locations
-                .first()
-                .map(|location| location.path.display().to_string())
-        }),
+        paths: fields
+            .locations
+            .as_ref()
+            .map(|locations| {
+                locations
+                    .iter()
+                    .map(|location| location.path.display().to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
         allow_id: option_id(
             &request.options,
             &[
