@@ -2,13 +2,11 @@
 //!
 //! A tree is `<repo>/.mancer/worktrees/<id>` on branch `mancer/<id>`.
 //! The base commit is `<repo>/.mancer/worktrees/<id>.base`.
-//! The id is generated here. A caller cannot pass a path or a branch.
+//! A caller cannot pass a path or a branch.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use mancer_protocol::ReviewRow;
 use serde_json::{Value, json};
@@ -40,6 +38,8 @@ pub fn run(project: &Path, op: ReviewOp) -> Result<Value, String> {
 /// Create a task worktree in the project git root.
 ///
 /// The caller does not choose the path or the branch.
+/// Tests use this. The running daemon lists, diffs, accepts, and tosses.
+#[cfg(test)]
 pub(crate) fn open(repo: &Path) -> Result<ReviewRow, String> {
     let repo = require_git_root(repo)?;
     let id = unique_id();
@@ -276,6 +276,7 @@ fn read_base(repo: &Path, id: &str) -> String {
     .to_string()
 }
 
+#[cfg(test)]
 fn write_base(repo: &Path, id: &str, sha: &str) -> Result<(), String> {
     fs::write(
         repo.join(".mancer")
@@ -286,6 +287,7 @@ fn write_base(repo: &Path, id: &str, sha: &str) -> Result<(), String> {
     .map_err(|_| "worktree base cannot be saved".to_string())
 }
 
+#[cfg(test)]
 fn head_sha(repo: &Path) -> Result<String, String> {
     let text = git_text(repo, &["rev-parse", "HEAD"])?;
     if text.is_empty() {
@@ -316,7 +318,11 @@ fn host_git(repo: &Path) -> Command {
     command
 }
 
+#[cfg(test)]
 fn unique_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let tick = SystemTime::now()
         .duration_since(UNIX_EPOCH)

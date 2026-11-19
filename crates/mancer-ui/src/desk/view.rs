@@ -6,8 +6,8 @@ use mancer_protocol::{Decision, ThreadRow};
 use crate::style;
 
 use super::pane::{
-    PanelState, agent_modal, agent_start, center_row, input_panel, menu_hits, rail_width_at,
-    shown_levels, thread_column, thread_head,
+    PanelState, agent_start, center_row, input_panel, menu_hits, rail_width_at, shown_levels,
+    thread_column, thread_head,
 };
 use super::rail::{JobView, RailSide, ReviewView, ServiceView, rail, resize_handle};
 use super::schedule::{job_modal, runs_modal};
@@ -56,6 +56,8 @@ impl Render for Desk {
         } else {
             self.preview.clone().into()
         };
+        let agents = (self.menu == Menu::Agents)
+            .then(|| menu_hits(&self.saved_agent_names(), &self.menu_query));
         let mut main = style::pane()
             .relative()
             .flex_1()
@@ -63,7 +65,7 @@ impl Render for Desk {
             .h_full()
             .flex()
             .flex_col()
-            .child(thread_head(cx, title, self.pane));
+            .child(thread_head(cx, title, self.pane, agents));
         if self.pane == Pane::Settings {
             main = main.child(settings::view(
                 cx,
@@ -282,10 +284,6 @@ impl Render for Desk {
         }
         if self.schedule.runs_open {
             root = root.child(runs_modal(cx, &self.schedule.runs));
-        }
-        if self.menu == Menu::Agents {
-            let names = menu_hits(&self.saved_agent_names(), &self.menu_query);
-            root = root.child(agent_modal(cx, names, self.menu_search.clone()));
         }
         root
     }

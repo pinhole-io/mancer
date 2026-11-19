@@ -71,12 +71,7 @@ pub(crate) fn view() -> impl gpui::IntoElement {
                                 .child(style::icon_button("g-icon", "+", false, noop()))
                                 .child(style::icon_button("g-send", "▶", true, noop()))
                                 .child(style::icon_toggle("g-gear", "⚙\u{FE0E}", false, noop()))
-                                .child(style::icon_toggle(
-                                    "g-gear-on",
-                                    "⚙\u{FE0E}",
-                                    true,
-                                    noop(),
-                                ))
+                                .child(style::icon_toggle("g-gear-on", "⚙\u{FE0E}", true, noop()))
                                 .child(style::tool_chip("g-chip", "composer".into(), false, noop()))
                                 .child(style::tool_chip(
                                     "g-chip-on",

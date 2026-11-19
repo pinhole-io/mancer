@@ -8,8 +8,15 @@ use crate::style;
 use super::settings::Pane;
 use super::*;
 
-/// Thread title and the new-chat icon. The settings gear is at the right edge.
-pub(super) fn thread_head(cx: &mut Context<Desk>, title: SharedString, pane: Pane) -> Div {
+/// Thread title and the new-thread control. The settings gear sits at the right edge.
+///
+/// `agents` is the open menu under the new-thread control.
+pub(super) fn thread_head(
+    cx: &mut Context<Desk>,
+    title: SharedString,
+    pane: Pane,
+    agents: Option<Vec<String>>,
+) -> Div {
     let settings_on = pane == Pane::Settings;
     div()
         .relative()
@@ -18,42 +25,27 @@ pub(super) fn thread_head(cx: &mut Context<Desk>, title: SharedString, pane: Pan
         .max_h(style::bar())
         .w_full()
         .flex_shrink_0()
-        .overflow_hidden()
         .flex()
         .items_center()
         .border_b_1()
         .border_color(style::border())
         .child(
-            div()
-                .w_full()
-                .px(px(40.))
-                .flex()
-                .justify_center()
-                .child(
-                    thread_column()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_sm()
-                                .text_color(style::text())
-                                .child(title),
-                        )
-                        .child(style::icon_button(
-                            "new-chat",
-                            "+",
-                            false,
-                            cx.listener(|desk, _, window, cx| {
-                                desk.start_thread(window, cx);
-                                cx.notify();
-                            }),
-                        )),
-                ),
+            div().w_full().px(px(40.)).flex().justify_center().child(
+                thread_column()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        style::line_ink(title)
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_sm()
+                            .text_color(style::text()),
+                    )
+                    .child(new_thread_control(cx, agents)),
+            ),
         )
         .child(
             div()
@@ -89,25 +81,44 @@ pub(super) fn thread_column() -> Div {
     div().w(style::column()).max_w_full().min_w(px(0.))
 }
 
-/// Agent list for a new thread. A click on the dimmer closes it.
-pub(super) fn agent_modal(
-    cx: &mut Context<Desk>,
-    names: Vec<String>,
-    query: Entity<Composer>,
-) -> impl IntoElement {
+/// New-thread control. The agent menu hangs under the button while `agents` is set.
+fn new_thread_control(cx: &mut Context<Desk>, agents: Option<Vec<String>>) -> Div {
+    let open = agents.is_some();
+    let mut control = div().relative().child(style::icon_toggle(
+        "new-chat",
+        "+",
+        open,
+        cx.listener(|desk, _, window, cx| {
+            desk.start_thread(window, cx);
+            cx.notify();
+        }),
+    ));
+    if let Some(names) = agents {
+        control = control.child(agent_menu(cx, names));
+    }
+    control
+}
+
+/// Short agent menu under the new-thread control.
+fn agent_menu(cx: &mut Context<Desk>, names: Vec<String>) -> impl IntoElement {
     let mut list = div()
-        .id("agent-modal-list")
+        .id("agent-menu-list")
         .w_full()
-        .max_h(px(280.))
+        .max_h(px(220.))
         .overflow_y_scroll()
         .flex()
         .flex_col();
     if names.is_empty() {
-        list = list.child(div().px_2().py_1().child(style::meta("No matches.")));
+        list = list.child(
+            div()
+                .px_2()
+                .py_1()
+                .child(style::meta("No agents are saved.")),
+        );
     }
     for name in names {
         let picked = name.clone();
-        let row_id: SharedString = format!("agent-modal-{name}").into();
+        let row_id: SharedString = format!("agent-menu-{name}").into();
         list = list.child(style::menu_row(
             row_id,
             name.into(),
@@ -119,36 +130,28 @@ pub(super) fn agent_modal(
             }),
         ));
     }
-    style::scrim("agent-modal")
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|desk, _, window, cx| {
+    deferred(
+        style::popover()
+            .id("agent-menu")
+            .occlude()
+            .absolute()
+            .top_full()
+            .right(px(0.))
+            .mt_1()
+            .w(px(200.))
+            .flex()
+            .flex_col()
+            .p_1()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|desk, _, window, cx| {
                 desk.menu = Menu::Closed;
                 desk.clear_menu_query(cx);
                 desk.composer.read(cx).focus(window);
+                cx.stop_propagation();
                 cx.notify();
-            }),
-        )
-        .child(
-            style::dialog("agent-modal-card")
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(style::title("New thread"))
-                .child(
-                    div()
-                        .h(style::bar())
-                        .min_h(style::bar())
-                        .max_h(style::bar())
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(style::border())
-                        .child(style::search_mark())
-                        .child(div().flex_1().min_w(px(0.)).h_full().child(query)),
-                )
-                .child(list),
-        )
+            }))
+            .child(list),
+    )
 }
 
 /// Agent choices for a session that has no messages yet.

@@ -146,6 +146,19 @@ pub fn bar() -> Pixels {
     px(36.)
 }
 
+/// Move a single line down so its ink sits on the center.
+///
+/// The line box includes the font descent. A bar label has no descenders,
+/// so the ink sits high until it moves down by this amount.
+pub fn ink_drop() -> Pixels {
+    px(1.)
+}
+
+/// One line of text, shifted onto the optical center of its line box.
+pub fn line_ink(label: impl Into<SharedString>) -> Div {
+    div().relative().top(ink_drop()).child(label.into())
+}
+
 /// Square pane. It fills one side of the window.
 pub fn pane() -> Div {
     div().overflow_hidden().bg(canvas())
@@ -201,26 +214,28 @@ pub enum Tone {
 
 /// Section title in a dialog or the style guide.
 pub fn title(label: impl Into<SharedString>) -> Div {
-    div()
+    line_ink(label)
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(text())
-        .child(label.into())
 }
 
 /// Quiet label. Section names, field names, and empty lines use it.
 pub fn meta(text: impl Into<SharedString>) -> Div {
-    div().text_xs().text_color(muted()).child(text.into())
+    line_ink(text).text_xs().text_color(muted())
 }
 
 /// Short danger line.
 pub fn alarm(text: impl Into<SharedString>) -> Div {
-    div().text_xs().text_color(danger()).child(text.into())
+    line_ink(text).text_xs().text_color(danger())
 }
 
 /// Search mark for a query row.
 pub fn search_mark() -> Div {
-    div().text_sm().text_color(placeholder()).child("⌕")
+    div()
+        .flex_none()
+        .text_color(placeholder())
+        .child(mark::icon("⌕"))
 }
 
 /// Lower rail block. The caller sets the max height.
@@ -398,6 +413,7 @@ pub fn bubble() -> Div {
 
 /// Closed or open select face.
 mod control;
+mod mark;
 
 pub use control::*;
 

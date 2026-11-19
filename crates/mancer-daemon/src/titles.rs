@@ -30,6 +30,8 @@ pub(crate) struct Titles {
 }
 
 impl Titles {
+    /// Empty title store for tests. The daemon uses [`Titles::open_home`].
+    #[cfg(test)]
     pub(crate) fn open(dir: Option<&Path>) -> Self {
         let path = dir.map(|dir| dir.join("titles.json"));
         let names = path

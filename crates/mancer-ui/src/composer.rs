@@ -134,6 +134,15 @@ impl Composer {
         self.selected.end
     }
 
+    /// Bar labels sit high inside the line box. A compact field drops by the same amount.
+    fn ink_offset(&self) -> Pixels {
+        if self.compact {
+            style::ink_drop()
+        } else {
+            px(0.)
+        }
+    }
+
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         let text = self.text.trim().to_string();
         if text.is_empty() {
@@ -230,6 +239,9 @@ impl Render for Composer {
             .w_full()
             .cursor(CursorStyle::IBeam)
             .text_color(style::input_text());
+        if self.compact {
+            field = field.text_sm();
+        }
         if self.compact && self.boxed {
             let border = if focused {
                 style::focus_border()
@@ -384,7 +396,7 @@ impl EntityInputHandler for Composer {
             return Some(bounds);
         };
         let x = laid.line.x_for_index(column.min(laid.line.len()));
-        let top = origin.top() + self.line_height * row;
+        let top = origin.top() + self.line_height * row + self.ink_offset();
         Some(Bounds::from_corners(
             point(origin.left() + x, top),
             point(origin.left() + x + px(1.), top + self.line_height),
@@ -421,6 +433,7 @@ struct FieldPaint {
     rows: Vec<LaidRow>,
     cursor: Option<PaintQuad>,
     line_height: Pixels,
+    ink_offset: Pixels,
 }
 
 impl IntoElement for FieldElement {
@@ -471,6 +484,7 @@ impl Element for FieldElement {
     ) -> Self::PrepaintState {
         let composer = self.composer.read(cx);
         let cursor = composer.cursor();
+        let ink_offset = composer.ink_offset();
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
@@ -512,7 +526,10 @@ impl Element for FieldElement {
                 .unwrap_or(px(0.));
             Some(fill(
                 Bounds::new(
-                    point(bounds.left() + x, bounds.top() + line_height * row),
+                    point(
+                        bounds.left() + x,
+                        bounds.top() + line_height * row + ink_offset,
+                    ),
                     size(px(1.5), line_height),
                 ),
                 style::input_text(),
@@ -524,6 +541,7 @@ impl Element for FieldElement {
             rows,
             cursor: caret,
             line_height,
+            ink_offset,
         }
     }
 
@@ -547,8 +565,12 @@ impl Element for FieldElement {
             window.paint_quad(cursor);
         }
         let line_height = prepaint.line_height;
+        let ink_offset = prepaint.ink_offset;
         for (index, row) in prepaint.rows.iter().enumerate() {
-            let origin = point(bounds.left(), bounds.top() + line_height * index);
+            let origin = point(
+                bounds.left(),
+                bounds.top() + line_height * index + ink_offset,
+            );
             let _ = row.line.paint(origin, line_height, window, cx);
         }
         let rows = std::mem::take(&mut prepaint.rows);

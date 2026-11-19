@@ -428,16 +428,6 @@ pub(super) fn tool_text_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn tool_caption(text: &str, count: usize) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut caption: String = flat.chars().take(96).collect();
-    if count > 1 {
-        caption.push_str("  ·  ");
-        caption.push_str(&count.to_string());
-    }
-    caption
-}
-
 pub(super) fn draw_entry(entry: &Entry) -> AnyElement {
     match entry {
         Entry::User(text) => div()
@@ -553,8 +543,7 @@ mod tests {
 
     use super::{
         Block, Entry, ToolFace, agent_rows, append_reply, append_thinking, awaiting_model,
-        describe, has_conversation, memory_mark, plain_tool, tool_caption, tool_text_lines,
-        transcript_blocks,
+        describe, has_conversation, memory_mark, plain_tool, tool_text_lines, transcript_blocks,
     };
 
     #[test]
@@ -661,9 +650,6 @@ mod tests {
         }
         if !face.tick() || face.label_at(1, 2) != 1 {
             return Err("the label did not move to the latest tool".to_string());
-        }
-        if tool_caption("shell   call", 3) != "shell call  ·  3" {
-            return Err("the caption was wrong".to_string());
         }
         Ok(())
     }

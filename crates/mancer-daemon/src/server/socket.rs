@@ -50,13 +50,31 @@ pub(super) async fn listen(
     stop: Arc<AtomicBool>,
     ready: &mut Option<Sender<Result<(), DaemonError>>>,
 ) -> Result<(), DaemonError> {
+    // Bind before Porque. A slow database must not keep the window from opening.
+    let listener = match bind_socket(&settings.socket) {
+        Ok(listener) => listener,
+        Err(error) => return Err(error),
+    };
     let memory = Arc::new(InMemoryStore::default());
     let porque = crate::porque::open().await;
-    let lua = Arc::new(Runtime::open(
+    let lua = match Runtime::open(
         settings.config_dir.clone(),
         Arc::clone(&memory) as Arc<dyn MemoryStore>,
-    )?);
-    let (specs, from_cli) = agents::resolve_specs(&settings.agent, lua.agents()?);
+    ) {
+        Ok(runtime) => Arc::new(runtime),
+        Err(error) => {
+            let _ = std::fs::remove_file(&settings.socket);
+            return Err(error.into());
+        }
+    };
+    let loaded = match lua.agents() {
+        Ok(agents) => agents,
+        Err(error) => {
+            let _ = std::fs::remove_file(&settings.socket);
+            return Err(error.into());
+        }
+    };
+    let (specs, from_cli) = agents::resolve_specs(&settings.agent, loaded);
     let project = settings.project.clone();
     let titles = Arc::new(crate::titles::Titles::open_home(
         settings.config_dir.as_deref(),
@@ -84,10 +102,6 @@ pub(super) async fn listen(
         project.clone(),
         on_permission,
     )));
-    let listener = match bind_socket(&settings.socket) {
-        Ok(listener) => listener,
-        Err(error) => return Err(error),
-    };
     let launching = Arc::clone(&roster);
     tokio::spawn(async move {
         agents::launch_pending(&launching).await;

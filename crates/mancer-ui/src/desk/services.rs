@@ -72,29 +72,6 @@ pub(super) fn service_pane(cx: &mut Context<Desk>, services: ServiceView<'_>) ->
     pane
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StatusKind {
-    Running,
-    Starting,
-    Stopped,
-    Unhealthy,
-    BackingOff,
-    Failed,
-    Unknown,
-}
-
-pub(super) fn status_kind(state: &str) -> StatusKind {
-    match state {
-        "running" => StatusKind::Running,
-        "starting" => StatusKind::Starting,
-        "stopped" => StatusKind::Stopped,
-        "unhealthy" => StatusKind::Unhealthy,
-        "backing_off" => StatusKind::BackingOff,
-        "failed" => StatusKind::Failed,
-        _ => StatusKind::Unknown,
-    }
-}
-
 pub(super) struct Fault {
     pub(super) summary: String,
     pub(super) body: String,
@@ -227,7 +204,9 @@ pub(super) fn fault_row(cx: &mut Context<Desk>, id: &str, logs: &str, open: bool
 
 #[cfg(test)]
 mod tests {
-    use super::{StatusKind, fault_from, status_kind};
+    use crate::style::{StatusKind, status_kind};
+
+    use super::fault_from;
 
     #[test]
     fn a_service_log_keeps_the_exception_and_the_trace() -> Result<(), String> {

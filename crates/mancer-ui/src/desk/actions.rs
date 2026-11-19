@@ -588,7 +588,7 @@ impl Desk {
             menu
         };
         self.clear_menu_query(cx);
-        if self.menu == Menu::Closed {
+        if self.menu == Menu::Closed || self.menu == Menu::Agents {
             self.composer.read(cx).focus(window);
             return;
         }

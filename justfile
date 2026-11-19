@@ -10,6 +10,10 @@ default *args:
         bin_dir="${PWD}/target/debug"
     fi
     export PATH="${bin_dir}:${PATH}"
+    # The socket file appears at bind. ss can omit that path.
+    socket_listening() {
+        [[ -S "$MANCER_SOCKET" ]]
+    }
     if [[ -z "${MANCER_SOCKET:-}" ]]; then
         if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
             export MANCER_SOCKET="${XDG_RUNTIME_DIR}/mancer/mancerd.sock"
@@ -21,17 +25,19 @@ default *args:
     mkdir -p "$(dirname "$log")"
     : >"$log"
     chmod 600 "$log"
+    echo "starting mancerd; log: $log" >&2
     cargo build -p mancer-stub-agent -p mancer-daemon -p mancer-ui
     "${bin_dir}/mancerd" --config "$MANCER_CONFIG" --socket "$MANCER_SOCKET" {{args}} >>"$log" 2>&1 &
     daemon_pid=$!
     trap 'kill "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" 2>/dev/null || true' EXIT INT TERM
-    while ! ss -lxn | grep -F -q -- "$MANCER_SOCKET"; do
+    while ! socket_listening; do
         if ! kill -0 "$daemon_pid" 2>/dev/null; then
             echo "mancerd exited before the socket was ready; see $log" >&2
             exit 1
         fi
         sleep 0.2
     done
+    echo "opening the window" >&2
     "${bin_dir}/mancer-ui"
 
 # Start the daemon. An empty agent argv runs the Harn turn loop.

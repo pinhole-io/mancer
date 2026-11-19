@@ -1,6 +1,7 @@
 //! Ask Porque which context belongs on the next prompt.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use porque::app::AppState;
 use porque::config::PorqueConfig;
@@ -9,11 +10,15 @@ use uuid::Uuid;
 
 const MANCER_PORQUE_NAMESPACE: Uuid = Uuid::from_u128(0x6d61_6e63_6572_4d45_8d4f_5259_0000_0001);
 
+/// A missing database must not stall the desk. The daemon runs without memory.
+const OPEN_WAIT: Duration = Duration::from_secs(2);
+
 pub(crate) async fn open() -> Option<Arc<TurnEngine>> {
     let config = PorqueConfig::from_env_for_external_agent().ok()?;
-    match AppState::build(config).await {
-        Ok(state) => Some(state.turn_engine),
-        Err(_) => None,
+    let opened = tokio::time::timeout(OPEN_WAIT, AppState::build(config)).await;
+    match opened {
+        Ok(Ok(state)) => Some(state.turn_engine),
+        _ => None,
     }
 }
 

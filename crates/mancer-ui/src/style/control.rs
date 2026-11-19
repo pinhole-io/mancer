@@ -30,8 +30,8 @@ pub fn select_face(
         .text_sm()
         .cursor_pointer()
         .hover(|mark| mark.border_color(border_hover()))
-        .child(div().flex_1().min_w(px(0.)).truncate().child(label))
-        .child(div().text_xs().text_color(muted()).child("▾"))
+        .child(line_ink(label).flex_1().min_w(px(0.)).truncate())
+        .child(super::mark::at("▾", 12.))
         .on_mouse_down(MouseButton::Left, on_click)
 }
 
@@ -54,7 +54,7 @@ pub fn option_row(
         .py_1()
         .rounded(control_radius())
         .text_sm()
-        .child(label.into());
+        .child(line_ink(label));
     if on {
         row = row.bg(selected());
     }
@@ -77,7 +77,7 @@ pub fn button(
             .bg(rest)
             .text_sm()
             .text_color(color)
-            .child(label.into()),
+            .child(line_ink(label)),
         id,
         hover,
         pressed,
@@ -131,9 +131,8 @@ fn icon_box(
         .items_center()
         .justify_center()
         .rounded(control_radius())
-        .text_sm()
         .cursor_pointer()
-        .child(glyph)
+        .child(super::mark::icon(glyph))
         .on_mouse_down(MouseButton::Left, on_click);
     button = match face {
         IconFace::Accent => button
@@ -167,17 +166,20 @@ pub fn tool_chip(
     } else {
         chip_pressed()
     };
-    let caption: SharedString = format!("{label} ▾").into();
     clickable(
         div()
             .max_w(px(220.))
             .px_2()
             .py(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
             .rounded_full()
             .bg(if open { selected() } else { chip() })
             .text_xs()
             .text_color(if open { text() } else { muted() })
-            .child(div().truncate().child(caption)),
+            .child(line_ink(label).min_w(px(0.)).truncate())
+            .child(super::mark::at("▾", 10.)),
         id,
         hover,
         pressed,
@@ -257,15 +259,8 @@ pub fn thread_row(
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, on_open)
                 .children(work.map(work_mark))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_sm()
-                        .truncate()
-                        .child(title),
-                )
-                .child(div().flex_none().text_xs().text_color(muted()).child(age)),
+                .child(line_ink(title).flex_1().min_w(px(0.)).text_sm().truncate())
+                .child(meta(age).flex_none()),
         )
         .child(quiet_delete(delete_id, on_delete))
 }
@@ -298,7 +293,7 @@ pub fn start_choice(
             .rounded(control_radius())
             .bg(rest)
             .text_base()
-            .child(label),
+            .child(line_ink(label)),
         id,
         hover,
         pressed,
@@ -318,7 +313,7 @@ pub fn menu_row(
             .py_1()
             .rounded(control_radius())
             .text_sm()
-            .child(label),
+            .child(line_ink(label)),
         id,
         menu_hover(),
         menu_pressed(),
@@ -339,7 +334,7 @@ pub fn text_line(
             .rounded(control_radius())
             .text_xs()
             .text_color(text())
-            .child(label),
+            .child(line_ink(label)),
         id,
         row_hover(),
         row_pressed(),
@@ -369,6 +364,7 @@ pub fn mark_button(
     hot: bool,
     on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let glyph = glyph.into();
     let rest = if hot { danger() } else { muted() };
     let hover_text = if hot { danger() } else { text() };
     let hover_fill = if hot { danger_hover() } else { row_hover() };
@@ -382,12 +378,11 @@ pub fn mark_button(
         .items_center()
         .justify_center()
         .rounded(control_radius())
-        .text_xs()
         .text_color(rest)
         .cursor_pointer()
         .hover(move |mark| mark.bg(hover_fill).text_color(hover_text))
         .active(move |mark| mark.bg(pressed_fill).text_color(hover_text))
-        .child(glyph.into())
+        .child(super::mark::dense(&glyph))
         .on_mouse_down(MouseButton::Left, on_click)
 }
 
@@ -404,7 +399,7 @@ pub fn badge(
             .rounded_full()
             .text_xs()
             .text_color(danger())
-            .child(label.into()),
+            .child(line_ink(label)),
         id,
         row_hover(),
         row_pressed(),
@@ -412,20 +407,43 @@ pub fn badge(
     )
 }
 
+/// Service state. The icon and the service tests share this map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusKind {
+    Running,
+    Starting,
+    Stopped,
+    Unhealthy,
+    BackingOff,
+    Failed,
+    Unknown,
+}
+
+pub fn status_kind(state: &str) -> StatusKind {
+    match state {
+        "running" => StatusKind::Running,
+        "starting" => StatusKind::Starting,
+        "stopped" => StatusKind::Stopped,
+        "unhealthy" => StatusKind::Unhealthy,
+        "backing_off" => StatusKind::BackingOff,
+        "failed" => StatusKind::Failed,
+        _ => StatusKind::Unknown,
+    }
+}
+
 /// Service state mark.
 pub fn status_icon(state: &str) -> AnyElement {
-    let mark = match state {
-        "running" => dot(allow(), true),
-        "starting" => dot(focus_border(), false),
-        "stopped" => square(muted()),
-        "unhealthy" => dot(danger(), false),
-        "backing_off" => wait_dots(),
-        "failed" => div()
-            .text_xs()
+    let mark = match status_kind(state) {
+        StatusKind::Running => dot(allow(), true),
+        StatusKind::Starting => dot(focus_border(), false),
+        StatusKind::Stopped => square(muted()),
+        StatusKind::Unhealthy => dot(danger(), false),
+        StatusKind::BackingOff => wait_dots(),
+        StatusKind::Failed => div()
             .text_color(danger())
-            .child("×")
+            .child(super::mark::at("×", 9.))
             .into_any_element(),
-        _ => dot(muted(), false),
+        StatusKind::Unknown => dot(muted(), false),
     };
     div()
         .w(px(12.))
@@ -493,12 +511,11 @@ fn quiet_delete(
         .items_center()
         .justify_center()
         .rounded(control_radius())
-        .text_xs()
         .text_color(muted())
         .cursor_pointer()
         .hover(|mark| mark.bg(danger_hover()).text_color(danger()))
         .active(|mark| mark.bg(danger_pressed()).text_color(danger()))
-        .child("×")
+        .child(super::mark::dense("×"))
         .on_mouse_down(MouseButton::Left, on_click)
 }
 
