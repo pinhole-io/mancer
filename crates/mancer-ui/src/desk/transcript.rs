@@ -351,7 +351,7 @@ pub(super) fn tool_card(cx: &mut Context<Desk>, card: &ToolCard, open: bool) -> 
     };
     column = column.child(
         style::quiet_line(SharedString::from(format!("tool-card-{id}")))
-            .child(style::disclosure_line(open, card.title.clone()).whitespace_normal())
+            .child(style::disclosure_line(open, card.title.clone()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |desk, _, _, cx| {
@@ -452,7 +452,7 @@ pub(super) fn draw_entry(entry: &Entry) -> AnyElement {
             .child(style::disclosure_line(false, card.title.clone()))
             .into_any_element(),
         Entry::Memory(marker) => div()
-            .text_xs()
+            .text_sm()
             .text_color(style::muted())
             .child(memory_mark(*marker))
             .into_any_element(),

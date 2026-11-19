@@ -108,7 +108,7 @@ fn list_marker(ordered: bool, index: usize) -> gpui::Div {
 }
 
 fn code_block(text: &str) -> gpui::Div {
-    let mut column = style::code_well().text_sm();
+    let mut column = style::code_well().text_xs();
     let body = if text.is_empty() { " " } else { text };
     for line in body.split('\n') {
         let shown: SharedString = if line.is_empty() {

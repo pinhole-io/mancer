@@ -9,7 +9,8 @@ use gpui::{
 };
 
 const ICON: f32 = 15.;
-const DENSE: f32 = 14.;
+/// Half the ink, in unit space. Every mark scales to this reach.
+const INK: f32 = 0.38;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -42,9 +43,9 @@ pub(super) fn icon(glyph: &str) -> AnyElement {
     at(glyph, ICON)
 }
 
-/// Icon for a 22px hit target.
+/// Same ink as [`icon`], for a 22px hit target.
 pub(super) fn dense(glyph: &str) -> AnyElement {
-    at(glyph, DENSE)
+    icon(glyph)
 }
 
 /// Icon at an explicit size, in pixels.
@@ -132,9 +133,8 @@ fn placed(kind: Kind) -> Vec<Shape> {
     translate(&mut shapes, dx, dy);
     let (x0, y0, x1, y1) = span(&shapes);
     let reach = (0.5 - x0).max(x1 - 0.5).max(0.5 - y0).max(y1 - 0.5);
-    let limit = 0.47;
-    if reach > limit {
-        scale_about(&mut shapes, 0.5, 0.5, limit / reach);
+    if reach > 0.001 {
+        scale_about(&mut shapes, 0.5, 0.5, INK / reach);
     }
     shapes
 }
@@ -357,7 +357,7 @@ fn average(shapes: &[Shape]) -> (f32, f32, f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Anchor, Kind, average, build_shape, kind_for, placed, span};
+    use super::{Anchor, INK, Kind, average, build_shape, kind_for, placed, span};
     use gpui::{point, px};
 
     fn build_ok(shapes: &[super::Shape]) -> bool {
@@ -408,6 +408,8 @@ mod tests {
                 x0 >= -0.01 && y0 >= -0.01 && x1 <= 1.01 && y1 <= 1.01,
                 "{kind:?} left the box at {x0},{y0},{x1},{y1}"
             );
+            let reach = (0.5 - x0).max(x1 - 0.5).max(0.5 - y0).max(y1 - 0.5);
+            assert!((reach - INK).abs() <= 0.001, "{kind:?} ink reach {reach}");
             let (dx, dy) = super::shift(&shapes, Anchor::Bounds);
             let box_error = dx.abs().max(dy.abs());
             assert!(build_ok(&shapes), "{kind:?} did not build");

@@ -5,7 +5,7 @@
 
 use gpui::{
     AnyElement, Div, ElementId, FontWeight, Pixels, Rgba, SharedString, Stateful, div, prelude::*,
-    px, rgb, rgba,
+    px, rems, rgb, rgba,
 };
 
 const CONTROL: f32 = 8.;
@@ -235,16 +235,28 @@ pub fn disclosure(open: bool) -> AnyElement {
     mark::at(if open { "▾" } else { "▸" }, 12.)
 }
 
-/// A disclosure mark and one label on the same center line.
+/// A disclosure mark and a label.
+///
+/// The mark stays on the first line. A long label wraps beside the mark.
 pub fn disclosure_line(open: bool, label: impl Into<SharedString>) -> Div {
+    // `text_sm` is 0.875rem. The default line height is phi.
+    // The mark box is one line, so a wrapped label does not pull the mark down.
     div()
         .w_full()
         .min_w(px(0.))
         .flex()
-        .items_center()
+        .items_start()
         .gap(px(6.))
-        .child(disclosure(open))
-        .child(line_ink(label).min_w(px(0.)))
+        .text_sm()
+        .child(
+            div()
+                .flex_none()
+                .h(rems(0.875 * 1.618_034))
+                .flex()
+                .items_center()
+                .child(disclosure(open)),
+        )
+        .child(line_ink(label).flex_1().min_w(px(0.)).whitespace_normal())
 }
 
 /// Search mark for a query row.

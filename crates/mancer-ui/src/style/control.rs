@@ -178,7 +178,7 @@ pub fn tool_chip(
             .gap(px(4.))
             .rounded_full()
             .bg(if open { selected() } else { chip() })
-            .text_xs()
+            .text_sm()
             .text_color(if open { text() } else { muted() })
             .child(line_ink(label).min_w(px(0.)).truncate())
             .child(super::mark::at("▾", 12.)),
@@ -450,7 +450,8 @@ pub fn status_icon(state: &str) -> AnyElement {
         StatusKind::BackingOff => wait_dots(),
         StatusKind::Failed => div()
             .text_color(danger())
-            .child(super::mark::at("×", 7.))
+            // A 9px box at the shared ink ratio matches the 7px status dot.
+            .child(super::mark::at("×", 9.))
             .into_any_element(),
         StatusKind::Unknown => dot(muted(), false),
     };

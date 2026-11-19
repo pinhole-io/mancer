@@ -838,6 +838,30 @@ mod tests {
     }
 
     #[test]
+    fn the_example_config_registers_the_hello_service() -> Result<(), LuaError> {
+        let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/config");
+        let runtime = Runtime::open(Some(config), Arc::new(InMemoryStore::default()))?;
+        let specs = runtime.services()?;
+        let Some(hello) = specs.iter().find(|spec| spec.name == "hello") else {
+            return Err(LuaError::Message(
+                "the hello service is missing".to_string(),
+            ));
+        };
+        if !hello.run.contains("examples/hello/server.py") {
+            return Err(LuaError::Message(hello.run.clone()));
+        }
+        let mancer_services::Health::Http { url, .. } = &hello.health else {
+            return Err(LuaError::Message(
+                "the hello health check is not http".to_string(),
+            ));
+        };
+        if !url.contains("${port}") {
+            return Err(LuaError::Message(url.clone()));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_closed_hook_aborts_and_an_open_loop_keeps_the_prompt() -> Result<(), LuaError> {
         let dir = std::env::temp_dir().join(format!("mancer-lua-loop-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
