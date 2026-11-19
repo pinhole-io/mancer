@@ -71,8 +71,10 @@ pub fn button(
     let (rest, hover, pressed, color) = tone_colors(tone);
     clickable(
         div()
+            .h(px(28.))
             .px_3()
-            .py_1()
+            .flex()
+            .items_center()
             .rounded(control_radius())
             .bg(rest)
             .text_sm()
@@ -168,9 +170,9 @@ pub fn tool_chip(
     };
     clickable(
         div()
+            .h(px(28.))
             .max_w(px(220.))
             .px_2()
-            .py(px(4.))
             .flex()
             .items_center()
             .gap(px(4.))
@@ -448,7 +450,7 @@ pub fn status_icon(state: &str) -> AnyElement {
         StatusKind::BackingOff => wait_dots(),
         StatusKind::Failed => div()
             .text_color(danger())
-            .child(super::mark::at("×", 9.))
+            .child(super::mark::at("×", 7.))
             .into_any_element(),
         StatusKind::Unknown => dot(muted(), false),
     };
@@ -553,8 +555,8 @@ fn dot(color: Rgba, filled: bool) -> AnyElement {
 
 fn square(color: Rgba) -> AnyElement {
     div()
-        .w(px(6.))
-        .h(px(6.))
+        .w(px(7.))
+        .h(px(7.))
         .rounded(px(1.))
         .bg(color)
         .into_any_element()

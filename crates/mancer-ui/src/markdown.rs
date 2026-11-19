@@ -81,20 +81,30 @@ fn lines(text: &str) -> gpui::Div {
 fn list(items: Vec<String>, ordered: bool) -> gpui::Div {
     let mut column = div().flex().flex_col().gap_1();
     for (index, item) in items.into_iter().enumerate() {
-        let marker = if ordered {
-            format!("{}.", index + 1)
-        } else {
-            "•".to_string()
-        };
         column = column.child(
             div()
                 .flex()
                 .gap_2()
-                .child(div().w(px(28.)).text_color(style::muted()).child(marker))
+                .child(list_marker(ordered, index))
                 .child(div().w_full().min_w(px(0.)).flex_1().child(rich(&item))),
         );
     }
     column
+}
+
+fn list_marker(ordered: bool, index: usize) -> gpui::Div {
+    let mut mark = div().w(px(22.)).flex_none().text_color(style::muted());
+    if ordered {
+        mark = mark.child(format!("{}.", index + 1));
+    } else {
+        mark = mark
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(style::muted()));
+    }
+    mark
 }
 
 fn code_block(text: &str) -> gpui::Div {

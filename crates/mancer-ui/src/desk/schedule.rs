@@ -53,8 +53,8 @@ pub(super) fn runs_modal(cx: &mut Context<Desk>, runs: &[JobRun]) -> impl IntoEl
                         .items_center()
                         .gap_2()
                         .text_xs()
-                        .child(name)
-                        .child(div().text_color(style::muted()).child(at)),
+                        .child(style::line_ink(name))
+                        .child(style::line_ink(at).text_color(style::muted())),
                 )
                 .child(style::meta("Prompt"))
                 .child(run_message(index, "prompt", &run.message))

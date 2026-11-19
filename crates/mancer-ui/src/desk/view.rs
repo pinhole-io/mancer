@@ -164,7 +164,7 @@ impl Render for Desk {
                 main = main.child(center_row(
                     thread_column().pb_2().child(
                         style::notice()
-                            .child(div().flex_1().min_w(px(0.)).child(label))
+                            .child(div().flex_1().min_w(px(0.)).child(style::line_ink(label)))
                             .child(style::decision_button(
                                 "allow",
                                 "Allow",
@@ -273,6 +273,7 @@ impl Render for Desk {
             .flex()
             .flex_col()
             .bg(style::window())
+            .text_sm()
             .text_color(style::text())
             .on_drag_move(cx.listener(|desk, event: &DragMoveEvent<RailDrag>, _, cx| {
                 desk.rail_width = rail_width_at(f32::from(event.event.position.x));
