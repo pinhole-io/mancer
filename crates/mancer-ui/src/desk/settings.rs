@@ -116,7 +116,7 @@ fn section_row(
         .rounded(px(6.))
         .text_sm()
         .cursor_pointer()
-        .child(label);
+        .child(style::line_ink(label));
     if on {
         row = row.bg(style::selected()).text_color(style::text());
     } else {

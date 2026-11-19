@@ -167,7 +167,7 @@ pub(crate) fn view() -> impl gpui::IntoElement {
                                 )
                                 .child(
                                     style::quiet_line("g-tool")
-                                        .child("▸  Read file")
+                                        .child(style::disclosure_line(false, "Read file"))
                                         .on_mouse_down(MouseButton::Left, noop()),
                                 )
                                 .child(

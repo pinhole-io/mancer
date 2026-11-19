@@ -31,7 +31,7 @@ pub(super) fn service_pane(cx: &mut Context<Desk>, services: ServiceView<'_>) ->
                 .gap_2()
                 .min_w(px(0.))
                 .text_xs()
-                .child(div().flex_1().min_w(px(0.)).truncate().child(name))
+                .child(style::line_ink(name).flex_1().min_w(px(0.)).truncate())
                 .child(style::status_icon(&service.state))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -163,19 +163,22 @@ pub(super) fn fault_row(cx: &mut Context<Desk>, id: &str, logs: &str, open: bool
                 } else {
                     style::muted()
                 })
-                .child(fault.summary.clone()),
+                .child(style::line_ink(fault.summary.clone())),
         );
     if !stack.is_empty() {
-        let mark = if open { "▾" } else { "▸" };
         column = column.child(
             div()
                 .id(SharedString::from(format!("fault-{id}")))
                 .py(px(1.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
                 .text_xs()
                 .text_color(style::muted())
                 .cursor_pointer()
                 .hover(|row| row.bg(style::row_hover()).text_color(style::text()))
-                .child(format!("{mark}  Trace"))
+                .child(style::disclosure(open))
+                .child(style::line_ink("Trace"))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|desk, _, _, cx| {

@@ -179,7 +179,7 @@ pub fn tool_chip(
             .text_xs()
             .text_color(if open { text() } else { muted() })
             .child(line_ink(label).min_w(px(0.)).truncate())
-            .child(super::mark::at("▾", 10.)),
+            .child(super::mark::at("▾", 12.)),
         id,
         hover,
         pressed,
@@ -187,24 +187,31 @@ pub fn tool_chip(
     )
 }
 
-/// One frame of the running-turn mark.
-pub fn work_glyph(phase: u8) -> &'static str {
+/// One frame of the running-turn mark. The dot grows. Its center stays put.
+pub fn work_size(phase: u8) -> f32 {
     match phase % 3 {
-        0 => "·",
-        1 => "•",
-        _ => "●",
+        0 => 3.,
+        1 => 5.,
+        _ => 7.,
     }
 }
 
 fn work_mark(phase: u8) -> Div {
+    let diameter = work_size(phase);
     div()
         .flex_none()
         .w(px(12.))
+        .h(px(12.))
         .flex()
+        .items_center()
         .justify_center()
-        .text_xs()
-        .text_color(focus_border())
-        .child(work_glyph(phase))
+        .child(
+            div()
+                .w(px(diameter))
+                .h(px(diameter))
+                .rounded_full()
+                .bg(focus_border()),
+        )
 }
 
 /// Thread title row. The title opens the thread. The mark deletes it.

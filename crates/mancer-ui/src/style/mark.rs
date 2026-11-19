@@ -21,6 +21,7 @@ enum Kind {
     Pause,
     Circle,
     Chevron,
+    ChevronRight,
     Gear,
     Pencil,
 }
@@ -85,6 +86,7 @@ fn kind_for(glyph: &str) -> Option<Kind> {
         "‖" => Some(Kind::Pause),
         "○" => Some(Kind::Circle),
         "▾" => Some(Kind::Chevron),
+        "▸" => Some(Kind::ChevronRight),
         "⚙" | "⚙\u{FE0E}" | "⚙\u{FE0F}" => Some(Kind::Gear),
         "✎" => Some(Kind::Pencil),
         _ => None,
@@ -202,6 +204,16 @@ fn raw(kind: Kind) -> (Vec<Shape>, Anchor) {
                 loops: vec![
                     thick((0.16, 0.32), (0.50, 0.68), 0.15),
                     thick((0.50, 0.68), (0.84, 0.32), 0.15),
+                ],
+                hole: false,
+            }],
+            Anchor::Bounds,
+        ),
+        Kind::ChevronRight => (
+            vec![Shape {
+                loops: vec![
+                    thick((0.32, 0.16), (0.68, 0.50), 0.15),
+                    thick((0.68, 0.50), (0.32, 0.84), 0.15),
                 ],
                 hole: false,
             }],
@@ -368,6 +380,7 @@ mod tests {
             "○",
             "×",
             "▾",
+            "▸",
             "✎",
         ] {
             assert!(kind_for(glyph).is_some(), "{glyph} has no mark");
@@ -385,6 +398,7 @@ mod tests {
             Kind::Pause,
             Kind::Circle,
             Kind::Chevron,
+            Kind::ChevronRight,
             Kind::Gear,
             Kind::Pencil,
         ] {

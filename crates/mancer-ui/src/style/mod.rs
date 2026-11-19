@@ -4,8 +4,8 @@
 //! constructors. A hover fill sits next to the rest fill it replaces.
 
 use gpui::{
-    Div, ElementId, FontWeight, Pixels, Rgba, SharedString, Stateful, div, prelude::*, px, rgb,
-    rgba,
+    AnyElement, Div, ElementId, FontWeight, Pixels, Rgba, SharedString, Stateful, div, prelude::*,
+    px, rgb, rgba,
 };
 
 const CONTROL: f32 = 8.;
@@ -228,6 +228,23 @@ pub fn meta(text: impl Into<SharedString>) -> Div {
 /// Short danger line.
 pub fn alarm(text: impl Into<SharedString>) -> Div {
     line_ink(text).text_xs().text_color(danger())
+}
+
+/// Disclosure mark. Open points down. Closed points right.
+pub fn disclosure(open: bool) -> AnyElement {
+    mark::at(if open { "▾" } else { "▸" }, 12.)
+}
+
+/// A disclosure mark and one label on the same center line.
+pub fn disclosure_line(open: bool, label: impl Into<SharedString>) -> Div {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(disclosure(open))
+        .child(line_ink(label).min_w(px(0.)))
 }
 
 /// Search mark for a query row.

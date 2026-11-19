@@ -186,17 +186,14 @@ pub(super) fn tool_menu(
     cx: &mut Context<Desk>,
     start: usize,
     items: &[String],
-    shown: usize,
+    _shown: usize,
     open: bool,
 ) -> AnyElement {
-    let _ = shown;
-    let mark = if open { "▾" } else { "▸" };
     let mut column = div().w_full().flex().flex_col().gap_2();
     for (index, text) in items.iter().enumerate() {
-        let caption: SharedString = format!("{mark}  {text}").into();
         column = column.child(
             style::quiet_line(SharedString::from(format!("tool-head-{start}-{index}")))
-                .child(caption)
+                .child(style::disclosure_line(open, text.clone()))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |desk, _, _, cx| {
@@ -289,7 +286,6 @@ pub(super) fn agent_board(
     let mut column = div().flex().flex_col().gap_1();
     for agent in agents {
         let shown = open.is_some_and(|(at, name)| *at == start && name == &agent.name);
-        let mark = if shown { "▾" } else { "▸" };
         let name = agent.name.clone();
         let toggle_name = name.clone();
         let summary: SharedString = agent.summary.clone().into();
@@ -299,21 +295,20 @@ pub(super) fn agent_board(
                 .items_center()
                 .gap_2()
                 .w_full()
+                .child(style::disclosure(shown))
                 .child(
-                    div()
+                    style::line_ink(name.clone())
                         .flex_shrink_0()
                         .text_sm()
-                        .text_color(style::text())
-                        .child(format!("{mark}  {name}")),
+                        .text_color(style::text()),
                 )
                 .child(
-                    div()
+                    style::line_ink(summary)
                         .flex_1()
                         .min_w(px(0.))
                         .text_sm()
                         .text_color(style::muted())
-                        .truncate()
-                        .child(summary),
+                        .truncate(),
                 )
                 .on_mouse_down(
                     MouseButton::Left,
@@ -338,7 +333,7 @@ pub(super) fn agent_board(
                         .text_sm()
                         .py_1()
                         .text_color(style::muted())
-                        .child(format!("▸  {text}")),
+                        .child(style::disclosure_line(false, text.clone())),
                 );
             }
             column = column.child(list);
@@ -348,7 +343,6 @@ pub(super) fn agent_board(
 }
 
 pub(super) fn tool_card(cx: &mut Context<Desk>, card: &ToolCard, open: bool) -> AnyElement {
-    let mark = if open { "▾" } else { "▸" };
     let id = card.id.clone();
     let mut column = if open {
         style::panel()
@@ -357,13 +351,7 @@ pub(super) fn tool_card(cx: &mut Context<Desk>, card: &ToolCard, open: bool) -> 
     };
     column = column.child(
         style::quiet_line(SharedString::from(format!("tool-card-{id}")))
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(0.))
-                    .whitespace_normal()
-                    .child(format!("{mark}  {}", card.title)),
-            )
+            .child(style::disclosure_line(open, card.title.clone()).whitespace_normal())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |desk, _, _, cx| {
@@ -461,7 +449,7 @@ pub(super) fn draw_entry(entry: &Entry) -> AnyElement {
             .w_full()
             .text_sm()
             .text_color(style::muted())
-            .child(format!("▸  {}", card.title))
+            .child(style::disclosure_line(false, card.title.clone()))
             .into_any_element(),
         Entry::Memory(marker) => div()
             .text_xs()

@@ -967,10 +967,10 @@ mod tests {
 
     #[test]
     fn the_work_mark_steps_through_three_frames() {
-        assert_eq!(crate::style::work_glyph(0), "·");
-        assert_eq!(crate::style::work_glyph(1), "•");
-        assert_eq!(crate::style::work_glyph(2), "●");
-        assert_eq!(crate::style::work_glyph(3), "·");
+        assert_eq!(crate::style::work_size(0), 3.);
+        assert_eq!(crate::style::work_size(1), 5.);
+        assert_eq!(crate::style::work_size(2), 7.);
+        assert_eq!(crate::style::work_size(3), 3.);
     }
 
     fn row(name: &str, state: &str) -> AgentConfig {

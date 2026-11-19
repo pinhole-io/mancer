@@ -142,7 +142,7 @@ pub(super) fn review_pane(cx: &mut Context<Desk>, reviews: ReviewView<'_>) -> im
                 .w_full()
                 .min_w(px(0.))
                 .text_xs()
-                .child(div().truncate().child(title))
+                .child(style::line_ink(title).truncate())
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |desk, _, _, cx| {
@@ -319,14 +319,13 @@ pub(super) fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoEl
                 .min_w(px(0.))
                 .py(px(1.))
                 .text_xs()
-                .child(div().flex_1().min_w(px(0.)).truncate().child(title))
+                .child(style::line_ink(title).flex_1().min_w(px(0.)).truncate())
                 .child(
-                    div()
+                    style::line_ink(when)
                         .flex_none()
                         .max_w(px(88.))
                         .truncate()
-                        .text_color(style::muted())
-                        .child(when),
+                        .text_color(style::muted()),
                 )
                 .child(marks),
         );
