@@ -20,7 +20,10 @@ pub use error::{
     CODE_INTERNAL, CODE_INVALID, CODE_METHOD, CODE_NO_PERMISSION, CODE_NO_SESSION, CODE_PARAMS,
     CODE_PARSE, CODE_SESSION_OPEN, CODE_TURN, ProtocolError,
 };
-pub use memory::{MEMORY_CLOSE, MEMORY_OPEN, is_memory_marker, strip_memory};
+pub use memory::{
+    MEMORY_CLOSE, MEMORY_OPEN, SYSTEM_CLOSE, SYSTEM_OPEN, is_memory_marker, strip_memory,
+    strip_system, wrap_system,
+};
 pub use message::{
     AgentConfig, AgentSection, Decision, JobList, JobRun, JobSave, JobStatus, LineRole,
     MAX_AGENT_ARG_BYTES, MAX_AGENT_ARGS, MAX_AGENTS, METHOD_CONFIG_GET, METHOD_CONFIG_SET,

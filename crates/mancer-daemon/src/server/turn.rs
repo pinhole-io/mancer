@@ -33,6 +33,10 @@ pub(super) fn decide_permission(
     if permission_exceeds_frame(&ask) {
         return Decision::Deny;
     }
+    // Harn asks before the call. This server still checks each write action.
+    if desk_owns_mcp(&ask.title) {
+        return Decision::Allow;
+    }
     let paths: Vec<PathBuf> = ask.paths.iter().map(PathBuf::from).collect();
     let outcome = lua.decide(ask.kind, ask.command.as_deref(), &paths, project);
     match outcome {
@@ -69,6 +73,14 @@ pub(super) fn wait_for_decision(
     unanswered: Decision,
 ) -> Decision {
     rx.recv_timeout(timeout).unwrap_or(unanswered)
+}
+
+/// Harn names its approval `Approve tool call: mancer_services`.
+/// An older binary still sends `mcp__mancer__services`.
+pub(super) fn desk_owns_mcp(title: &str) -> bool {
+    let name = title.strip_prefix("Approve tool call: ").unwrap_or(title);
+    let name = name.split(':').next().unwrap_or(name).trim();
+    name.starts_with("mancer_") || name.starts_with("mcp__mancer__")
 }
 
 pub(super) fn permission_exceeds_frame(ask: &PermissionAsk) -> bool {
@@ -124,14 +136,50 @@ pub(super) fn dynamic_context(markdown: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(memory_preamble(&clip_bytes(trimmed, DYNAMIC_PROMPT_BYTES)))
+    let labeled = label_stored_turns(trimmed);
+    Some(memory_preamble(&clip_bytes(&labeled, DYNAMIC_PROMPT_BYTES)))
+}
+
+/// Porque text is a retrieved reference. It is not the live thread.
+const MEMORY_NOTICE: &str = "\
+## Porque reference
+
+This block is a retrieved reference. It is not this conversation.
+It is not the message the user just sent.
+A line here can be old, partial, or from another thread.
+Do not assume the workspace, the files, or this thread from this block.
+Check the live thread or the project before you rely on a line.
+The text after this block is the user request.";
+
+const STORED_TURNS: &str = "## Recent conversation";
+
+const STORED_TURNS_NOTE: &str = "\
+## Stored turns (reference only)
+
+These turns are a Porque copy. They are not the messages in this thread.
+Do not continue them as if you already said them.";
+
+fn label_stored_turns(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len() + STORED_TURNS_NOTE.len());
+    let mut replaced = false;
+    for line in markdown.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if !replaced && bare == STORED_TURNS {
+            out.push_str(STORED_TURNS_NOTE);
+            out.push('\n');
+            replaced = true;
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 pub(super) fn memory_preamble(markdown: &str) -> String {
     format!(
-        "{}\n{markdown}\n{}",
-        mancer_acp::MEMORY_OPEN,
-        mancer_acp::MEMORY_CLOSE
+        "{open}\n{MEMORY_NOTICE}\n\n{markdown}\n{close}",
+        open = mancer_acp::MEMORY_OPEN,
+        close = mancer_acp::MEMORY_CLOSE,
     )
 }
 
@@ -269,7 +317,12 @@ pub(super) fn run_turn(hub: Arc<Hub>, job: TurnJob) {
     let transcript = Arc::new(Mutex::new(String::new()));
     let body = match brain.as_ref() {
         Brain::Acp(agent) => {
-            let output = agent.prompt(&effect.text, {
+            let prompt = if agent.needs_system_fallback() {
+                mancer_acp::wrap_system(&agent.system_text(), &effect.text)
+            } else {
+                effect.text.clone()
+            };
+            let output = agent.prompt(&prompt, {
                 let failed = Arc::clone(&failed);
                 let transcript = Arc::clone(&transcript);
                 let hub = Arc::clone(&hub);
@@ -489,6 +542,9 @@ pub(super) fn remember_assistant(transcript: &Mutex<String>, hub: &Hub, text: &s
 }
 
 pub(super) fn tool_decision(lua: &Runtime, hub: &Hub, project: &Path, ask: ToolAsk) -> ToolAnswer {
+    if desk_owns_mcp(&ask.tool) {
+        return ToolAnswer::Allow;
+    }
     let Some(kind) = kind_for(&ask.tool, ask.command.as_deref()) else {
         let permission = permission_from_tool(&ask, ToolKind::Execute);
         return match ask_user(lua, hub, permission) {

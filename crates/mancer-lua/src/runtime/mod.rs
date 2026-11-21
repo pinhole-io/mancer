@@ -25,6 +25,8 @@ mod load;
 pub struct AgentSpec {
     pub name: String,
     pub argv: Vec<String>,
+    /// Standing instructions for this agent. Empty when the config omits `system`.
+    pub system: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1012,6 +1014,69 @@ return mancer.middleware({
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn an_agent_stores_its_system_string() -> Result<(), LuaError> {
+        let dir = std::env::temp_dir().join(format!(
+            "mancer-lua-system-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|source| LuaError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        let config = dir.join("config.lua");
+        fs::write(
+            &config,
+            "mancer.agent({ name = \"harn\", argv = { \"harn\", \"acp\" }, system = \"Prefer small diffs.\" })\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: config.clone(),
+            source,
+        })?;
+        let runtime = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        let agents = runtime.agents()?;
+        if agents.len() != 1 || agents[0].system != "Prefer small diffs." {
+            return Err(LuaError::Message(format!("system was {agents:?}")));
+        }
+        fs::write(
+            &config,
+            "mancer.agent({ name = \"harn\", argv = { \"harn\", \"acp\" } })\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: config.clone(),
+            source,
+        })?;
+        let runtime = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        let agents = runtime.agents()?;
+        if agents.len() != 1 || !agents[0].system.is_empty() {
+            return Err(LuaError::Message(format!("empty system was {agents:?}")));
+        }
+        fs::write(
+            &config,
+            "mancer.agent({ name = \"harn\", argv = { \"harn\", \"acp\" }, system = \"bad\\0\" })\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: config,
+            source,
+        })?;
+        let error = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()));
+        let _ = fs::remove_dir_all(&dir);
+        match error {
+            Err(LuaError::Message(message)) if message.contains("system prompt is invalid") => {
+                Ok(())
+            }
+            Err(error) => Err(error),
+            Ok(_) => Err(LuaError::Message(
+                "a system prompt with a NUL byte was accepted".to_string(),
+            )),
+        }
     }
 
     #[test]

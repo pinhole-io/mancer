@@ -91,16 +91,22 @@ pub(super) async fn listen(
         vec![mancer_lua::AgentSpec {
             name: "harn".to_string(),
             argv: Vec::new(),
+            system: String::new(),
         }]
     } else {
         specs
     };
+    let mcp = agents::mancer_command(&settings.socket);
+    if mcp.is_none() {
+        eprintln!("mancerd: mancer-mcp is missing. Agents open without the Mancer server.");
+    }
     let roster = Arc::new(Mutex::new(Roster::pending(
         specs,
         from_cli,
         settings.config_dir.clone(),
         project.clone(),
         on_permission,
+        mcp,
     )));
     let launching = Arc::clone(&roster);
     tokio::spawn(async move {

@@ -12,10 +12,11 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AuthMethod, AuthenticateRequest, ClientCapabilities, ContentBlock, DeleteSessionRequest,
     FileSystemCapabilities, Implementation, InitializeRequest, ListSessionsRequest,
-    LoadSessionRequest, NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, TextContent, ToolCallContent, ToolKind as AcpToolKind,
+    LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOption,
+    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SystemPrompt, SystemPromptMode, TextContent,
+    ToolCallContent, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, Client, Protocol, on_receive_notification, on_receive_request,
@@ -26,7 +27,100 @@ use tokio::sync::{mpsc as async_mpsc, oneshot};
 
 mod desk;
 
-pub use desk::{AcpLine, AcpModels, AcpOpened, AcpThread, MEMORY_CLOSE, MEMORY_OPEN, strip_memory};
+pub use desk::{
+    AcpLine, AcpModels, AcpOpened, AcpThread, MEMORY_CLOSE, MEMORY_OPEN, SYSTEM_CLOSE, SYSTEM_OPEN,
+    strip_memory, strip_system, wrap_system,
+};
+
+/// Standing desk rule. A Porque block in the user message is a reference.
+pub const DESK_INSTRUCTION: &str = "\
+## Mancer desk
+
+The desk is the Mancer window this chat is in.
+It shows this thread, the thread list, services, and automations.
+A Porque block in the user message is a retrieved reference. It is not this thread.
+Do not assume the workspace, the files, or a prior answer from that block.
+The desk tools are `mancer_services`, `mancer_automations`, and `mancer_sessions`.
+Each tool takes an `action` and the fields in its description.";
+
+/// Desk instruction, then the agent's own system string when it is not empty.
+#[must_use]
+pub fn compose_system(agent: &str) -> String {
+    let agent = agent.trim();
+    if agent.is_empty() {
+        return DESK_INSTRUCTION.to_string();
+    }
+    format!("{DESK_INSTRUCTION}\n\n{agent}")
+}
+
+/// The `mancer-mcp` program and the session socket it should open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpCommand {
+    pub command: PathBuf,
+    pub socket: PathBuf,
+}
+
+/// One stdio server named `mancer`. A relative command is omitted.
+#[must_use]
+pub fn mancer_stdio(command: &Path, socket: &Path) -> Option<McpServer> {
+    if !command.is_absolute() {
+        return None;
+    }
+    Some(McpServer::Stdio(
+        McpServerStdio::new("mancer", command.to_path_buf())
+            .args(vec![socket.display().to_string()]),
+    ))
+}
+
+fn mcp_servers(mcp: Option<&McpCommand>) -> Vec<McpServer> {
+    let Some(mcp) = mcp else {
+        return Vec::new();
+    };
+    mancer_stdio(&mcp.command, &mcp.socket)
+        .into_iter()
+        .collect()
+}
+
+fn new_session_request(
+    cwd: &Path,
+    mcp: Option<&McpCommand>,
+    system: Option<&str>,
+) -> NewSessionRequest {
+    let request = NewSessionRequest::new(cwd.to_path_buf()).mcp_servers(mcp_servers(mcp));
+    match system_prompt(system) {
+        Some(prompt) => request.system_prompt(prompt),
+        None => request,
+    }
+}
+
+fn load_session_request(
+    id: &str,
+    cwd: &Path,
+    mcp: Option<&McpCommand>,
+    system: Option<&str>,
+) -> LoadSessionRequest {
+    let request = LoadSessionRequest::new(SessionId::new(id), cwd.to_path_buf())
+        .mcp_servers(mcp_servers(mcp));
+    match system_prompt(system) {
+        Some(prompt) => request.system_prompt(prompt),
+        None => request,
+    }
+}
+
+/// Append one text block. `None` leaves the field unset.
+fn system_prompt(text: Option<&str>) -> Option<SystemPrompt> {
+    let text = text.map(str::trim).filter(|text| !text.is_empty())?;
+    Some(
+        SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(text.to_string()))])
+            .mode(SystemPromptMode::Append),
+    )
+}
+
+fn offers_system_prompt(
+    capabilities: &agent_client_protocol::v1::schema::AgentCapabilities,
+) -> bool {
+    capabilities.session_capabilities.system_prompt.is_some()
+}
 
 #[derive(Debug, Error)]
 pub enum AcpError {
@@ -108,6 +202,7 @@ enum Work {
 pub struct AgentHandle {
     jobs: async_mpsc::Sender<Work>,
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    policy: Arc<Mutex<SessionPolicy>>,
 }
 
 impl Drop for AgentHandle {
@@ -130,6 +225,8 @@ impl AgentHandle {
     pub async fn launch<F>(
         argv: Vec<String>,
         cwd: PathBuf,
+        mcp: Option<McpCommand>,
+        system: String,
         on_permission: F,
     ) -> Result<Self, AcpError>
     where
@@ -142,8 +239,23 @@ impl AgentHandle {
         let (ready_tx, ready_rx) = oneshot::channel();
         let ready = Arc::new(Mutex::new(Some(ready_tx)));
         let ready_task = Arc::clone(&ready);
+        let policy = Arc::new(Mutex::new(SessionPolicy {
+            system: String::new(),
+            offers_system_prompt: false,
+        }));
+        let policy_task = Arc::clone(&policy);
         let task = tokio::spawn(async move {
-            let result = drive(argv, cwd, on_permission, jobs_rx, Arc::clone(&ready_task)).await;
+            let result = drive(
+                argv,
+                cwd,
+                mcp,
+                system,
+                policy_task,
+                on_permission,
+                jobs_rx,
+                Arc::clone(&ready_task),
+            )
+            .await;
             if let Err(error) = result {
                 send_ready(&ready_task, Err(error));
             }
@@ -153,6 +265,7 @@ impl AgentHandle {
             Ok(Ok(Ok(()))) => Ok(Self {
                 jobs: jobs_tx,
                 task: Arc::new(Mutex::new(Some(task))),
+                policy,
             }),
             Ok(Ok(Err(error))) => {
                 task.abort();
@@ -164,6 +277,16 @@ impl AgentHandle {
                 Err(AcpError::Message("the agent did not start".to_string()))
             }
         }
+    }
+
+    /// The agent did not advertise a system prompt, so the desk must prepend one.
+    pub fn needs_system_fallback(&self) -> bool {
+        let policy = lock(&self.policy);
+        !policy.offers_system_prompt && !policy.system.is_empty()
+    }
+
+    pub fn system_text(&self) -> String {
+        lock(&self.policy).system.clone()
     }
 
     pub fn prompt<F>(&self, text: &str, mut on_update: F) -> Result<TurnOutput, AcpError>
@@ -288,11 +411,22 @@ struct OpenSession {
     delete: bool,
     /// Session ids removed here after the agent refused `session/delete`.
     dropped: HashSet<String>,
+    /// Standing instructions. Sent only when `send_system` is true.
+    system: String,
+    send_system: bool,
+}
+
+struct SessionPolicy {
+    system: String,
+    offers_system_prompt: bool,
 }
 
 async fn drive<F>(
     argv: Vec<String>,
     cwd: PathBuf,
+    mcp: Option<McpCommand>,
+    system: String,
+    policy: Arc<Mutex<SessionPolicy>>,
     on_permission: F,
     mut jobs: async_mpsc::Receiver<Work>,
     ready: ReadySlot,
@@ -354,18 +488,27 @@ where
                     .block_task()
                     .await?;
             }
+            let send_system = offers_system_prompt(&started.agent_capabilities);
+            {
+                let mut policy = lock(&policy);
+                policy.system = system.clone();
+                policy.offers_system_prompt = send_system;
+            }
             send_ready(&ready_for_session, Ok(()));
             let mut open = OpenSession {
                 id: None,
                 options: Vec::new(),
                 delete: supports_delete(&started.agent_capabilities),
                 dropped: HashSet::new(),
+                system,
+                send_system,
             };
             while let Some(work) = jobs.recv().await {
                 match work {
                     Work::Prompt(job) => {
                         if open.id.is_none()
-                            && let Err(error) = create_thread(&connection, &cwd, &mut open).await
+                            && let Err(error) =
+                                create_thread(&connection, &cwd, mcp.as_ref(), &mut open).await
                         {
                             let _ = job.done.send(Err(error));
                             continue;
@@ -394,7 +537,9 @@ where
                         let _ = job.done.send(result);
                     }
                     Work::Desk(job) => {
-                        let result = desk_op(&connection, &cwd, &feed, &mut open, job.op).await;
+                        let result =
+                            desk_op(&connection, &cwd, mcp.as_ref(), &feed, &mut open, job.op)
+                                .await;
                         let _ = job.done.send(result);
                     }
                 }
@@ -408,6 +553,7 @@ where
 async fn desk_op(
     connection: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
     cwd: &Path,
+    mcp: Option<&McpCommand>,
     feed: &Mutex<FeedBox>,
     open: &mut OpenSession,
     op: desk::DeskOp,
@@ -429,8 +575,8 @@ async fn desk_op(
         }
         desk::DeskOp::Open { id, folder } => {
             let opened = match id {
-                None => create_thread(connection, &folder, open).await?,
-                Some(id) => load_thread(connection, &folder, feed, open, &id).await?,
+                None => create_thread(connection, &folder, mcp, open).await?,
+                Some(id) => load_thread(connection, &folder, mcp, feed, open, &id).await?,
             };
             Ok(desk::DeskOut::Opened(opened))
         }
@@ -438,7 +584,7 @@ async fn desk_op(
             if let Some(id) = open.id.clone() {
                 return Ok(desk::DeskOut::Thread(id.0.to_string()));
             }
-            let opened = create_thread(connection, cwd, open).await?;
+            let opened = create_thread(connection, cwd, mcp, open).await?;
             Ok(desk::DeskOut::Thread(opened.id))
         }
         desk::DeskOp::Models => {
@@ -485,10 +631,11 @@ async fn desk_op(
 async fn create_thread(
     connection: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
     cwd: &Path,
+    mcp: Option<&McpCommand>,
     open: &mut OpenSession,
 ) -> Result<AcpOpened, AcpError> {
     let created = connection
-        .send_request(NewSessionRequest::new(cwd.to_path_buf()))
+        .send_request(new_session_request(cwd, mcp, open.system_text()))
         .block_task()
         .await
         .map_err(acp_message)?;
@@ -509,6 +656,7 @@ async fn create_thread(
 async fn load_thread(
     connection: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
     cwd: &Path,
+    mcp: Option<&McpCommand>,
     feed: &Mutex<FeedBox>,
     open: &mut OpenSession,
     id: &str,
@@ -532,9 +680,11 @@ async fn load_thread(
         feed.mode = Feed::Capture;
     }
     let loaded = connection
-        .send_request(LoadSessionRequest::new(
-            SessionId::new(id),
-            session_cwd.clone(),
+        .send_request(load_session_request(
+            id,
+            &session_cwd,
+            mcp,
+            open.system_text(),
         ))
         .block_task()
         .await
@@ -830,6 +980,16 @@ fn forget_thread(open: &mut OpenSession, id: &str, active: bool) -> Option<AcpOp
     None
 }
 
+impl OpenSession {
+    fn system_text(&self) -> Option<&str> {
+        if self.send_system {
+            Some(self.system.as_str())
+        } else {
+            None
+        }
+    }
+}
+
 fn supports_delete(capabilities: &agent_client_protocol::v1::schema::AgentCapabilities) -> bool {
     capabilities.session_capabilities.delete.is_some()
 }
@@ -847,7 +1007,14 @@ fn offers_cursor_login(methods: &[AuthMethod]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{offers_cursor_login, supports_delete, unsupported_method};
+    use std::path::PathBuf;
+
+    use super::{
+        McpCommand, compose_system, load_session_request, mancer_stdio, new_session_request,
+        offers_cursor_login, offers_system_prompt, supports_delete, system_prompt,
+        unsupported_method,
+    };
+    use agent_client_protocol::v1::schema::McpServer;
     use agent_client_protocol::v1::schema::{
         AgentCapabilities, AuthMethod, AuthMethodAgent, SessionCapabilities,
         SessionDeleteCapabilities,
@@ -869,6 +1036,75 @@ mod tests {
             SessionCapabilities::new().delete(SessionDeleteCapabilities::new()),
         );
         assert!(supports_delete(&advertised));
+    }
+
+    #[test]
+    fn a_session_request_includes_the_mancer_server() {
+        let mcp = McpCommand {
+            command: PathBuf::from("/usr/lib/mancer/mancer-mcp"),
+            socket: PathBuf::from("/run/user/1000/mancer/mancerd.sock"),
+        };
+        let created = new_session_request(std::path::Path::new("/work"), Some(&mcp), None);
+        let loaded =
+            load_session_request("thread", std::path::Path::new("/work"), Some(&mcp), None);
+        assert_mancer(&created.mcp_servers, "/usr/lib/mancer/mancer-mcp");
+        assert_mancer(&loaded.mcp_servers, "/usr/lib/mancer/mancer-mcp");
+        assert!(created.system_prompt.is_none());
+        assert!(loaded.system_prompt.is_none());
+        assert!(
+            new_session_request(std::path::Path::new("/work"), None, None)
+                .mcp_servers
+                .is_empty()
+        );
+        assert!(mancer_stdio(std::path::Path::new("mancer-mcp"), &mcp.socket).is_none());
+    }
+
+    fn assert_mancer(servers: &[McpServer], command: &str) {
+        assert_eq!(servers.len(), 1);
+        let McpServer::Stdio(stdio) = &servers[0] else {
+            panic!("the server is not stdio");
+        };
+        assert_eq!(stdio.name, "mancer");
+        assert!(stdio.command.is_absolute());
+        assert_eq!(stdio.command, PathBuf::from(command));
+        assert_eq!(
+            stdio.args,
+            vec!["/run/user/1000/mancer/mancerd.sock".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_session_request_carries_the_system_prompt_when_asked() {
+        let text = compose_system("Prefer small diffs.");
+        assert!(text.contains("The desk is the Mancer window this chat is in."));
+        assert!(text.contains("retrieved reference"));
+        assert!(text.contains("`mancer_services`"));
+        assert!(text.contains("Prefer small diffs."));
+        assert!(!compose_system("  ").contains("Prefer small diffs."));
+        let prompt = system_prompt(Some(&text)).expect("prompt");
+        assert_eq!(
+            prompt.mode,
+            agent_client_protocol::v1::schema::SystemPromptMode::Append
+        );
+        let agent_client_protocol::v1::schema::ContentBlock::Text(block) = &prompt.content[0]
+        else {
+            panic!("the block is not text");
+        };
+        assert!(block.text.contains("Prefer small diffs."));
+        let created = new_session_request(std::path::Path::new("/work"), None, Some(&text));
+        let loaded =
+            load_session_request("thread", std::path::Path::new("/work"), None, Some(&text));
+        assert!(created.system_prompt.is_some());
+        assert!(loaded.system_prompt.is_some());
+        assert!(system_prompt(None).is_none());
+        assert!(system_prompt(Some("  ")).is_none());
+        assert!(!offers_system_prompt(&AgentCapabilities::new()));
+        let advertised = AgentCapabilities::new().session_capabilities(
+            SessionCapabilities::new().system_prompt(
+                agent_client_protocol::v1::schema::SessionSystemPromptCapabilities::new(),
+            ),
+        );
+        assert!(offers_system_prompt(&advertised));
     }
 
     #[test]

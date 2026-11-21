@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 use harn::runtime::Session;
-use mancer_acp::{AgentHandle, PermissionAsk};
+use mancer_acp::{AgentHandle, McpCommand, PermissionAsk};
 use mancer_lua::AgentSpec;
 use mancer_protocol::{Decision, agent_name_from_program, cap};
 
@@ -120,6 +120,7 @@ pub(crate) struct Roster {
     project: PathBuf,
     decide: Decide,
     boot: Arc<Boot>,
+    mcp: Option<McpCommand>,
 }
 
 pub(crate) fn resolve_specs(cli: &[String], lua: Vec<AgentSpec>) -> (Vec<AgentSpec>, bool) {
@@ -131,6 +132,7 @@ pub(crate) fn resolve_specs(cli: &[String], lua: Vec<AgentSpec>) -> (Vec<AgentSp
         vec![AgentSpec {
             name,
             argv: cli.to_vec(),
+            system: String::new(),
         }],
         true,
     )
@@ -151,10 +153,12 @@ pub(crate) fn plan(current: &[AgentSpec], desired: &[AgentSpec]) -> Vec<AgentSte
                 name: spec.name.clone(),
                 argv: spec.argv.clone(),
             }),
-            Some(current) if current.argv != spec.argv => steps.push(AgentStep::Restart {
-                name: spec.name.clone(),
-                argv: spec.argv.clone(),
-            }),
+            Some(current) if current.argv != spec.argv || current.system != spec.system => {
+                steps.push(AgentStep::Restart {
+                    name: spec.name.clone(),
+                    argv: spec.argv.clone(),
+                });
+            }
             Some(_) => steps.push(AgentStep::Keep {
                 name: spec.name.clone(),
             }),
@@ -171,6 +175,7 @@ impl Roster {
         config_dir: Option<PathBuf>,
         project: PathBuf,
         decide: Decide,
+        mcp: Option<McpCommand>,
     ) -> Self {
         Self {
             entries: Vec::new(),
@@ -181,11 +186,22 @@ impl Roster {
             project,
             decide,
             boot: Boot::pending(),
+            mcp,
         }
     }
 
     pub(crate) fn from_cli(&self) -> bool {
         self.from_cli
+    }
+
+    pub(crate) fn system_of(&self, name: &str) -> String {
+        self.entries
+            .iter()
+            .map(|entry| &entry.spec)
+            .chain(self.pending.iter())
+            .find(|spec| spec.name == name)
+            .map(|spec| spec.system.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn views(&self) -> Vec<AgentView> {
@@ -351,7 +367,7 @@ pub(crate) async fn attach(
             None => Err("that thread is not running".to_string()),
         };
     }
-    let (spec, project, decide) = {
+    let (spec, project, decide, mcp) = {
         let roster = lock(roster);
         let entry = roster
             .entries
@@ -368,9 +384,10 @@ pub(crate) async fn attach(
             entry.spec.clone(),
             roster.project.clone(),
             Arc::clone(&roster.decide),
+            roster.mcp.clone(),
         )
     };
-    let brain = launch(&spec, &project, folder, &decide).await?;
+    let brain = launch(&spec, &project, folder, &decide, mcp).await?;
     Ok(Attach::Fresh {
         brain: Arc::new(brain),
     })
@@ -911,6 +928,35 @@ fn copied_env(
         .collect()
 }
 
+/// The stdio proxy for this daemon. A missing binary leaves the session without it.
+pub(crate) fn mancer_command(socket: &Path) -> Option<McpCommand> {
+    let command = locate_mancer_mcp(std::env::current_exe().ok().as_deref(), |name| {
+        resolve_program(name)
+    })?;
+    if !command.is_absolute() {
+        return None;
+    }
+    Some(McpCommand {
+        command,
+        socket: socket.to_path_buf(),
+    })
+}
+
+fn locate_mancer_mcp(
+    exe: Option<&Path>,
+    on_path: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(exe) = exe
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("mancer-mcp");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    on_path("mancer-mcp")
+}
+
 fn resolve_program(program: &str) -> Option<PathBuf> {
     if program.contains('/') {
         let path = PathBuf::from(program);
@@ -971,6 +1017,7 @@ async fn launch(
     project: &Path,
     folder: &Path,
     decide: &Decide,
+    mcp: Option<McpCommand>,
 ) -> Result<Brain, String> {
     if spec.argv.is_empty() {
         let session = Session::open(folder)
@@ -986,9 +1033,12 @@ async fn launch(
     argv[0] = path.to_string_lossy().into_owned();
     let argv = launch_command(&argv);
     let decide = Arc::clone(decide);
-    let handle = AgentHandle::launch(argv, project.to_path_buf(), move |ask| decide(ask))
-        .await
-        .map_err(|error| cap(&error.to_string()))?;
+    let system = mancer_acp::compose_system(&spec.system);
+    let handle = AgentHandle::launch(argv, project.to_path_buf(), mcp, system, move |ask| {
+        decide(ask)
+    })
+    .await
+    .map_err(|error| cap(&error.to_string()))?;
     Ok(Brain::Acp(handle))
 }
 
@@ -1060,7 +1110,13 @@ fn render_catalog(specs: &[AgentSpec]) -> String {
             }
             out.push_str(&lua_string(word));
         }
-        out.push_str(" },\n})\n");
+        out.push_str(" },\n");
+        if !spec.system.is_empty() {
+            out.push_str("  system = ");
+            out.push_str(&lua_string(&spec.system));
+            out.push_str(",\n");
+        }
+        out.push_str("})\n");
     }
     out
 }
@@ -1092,6 +1148,7 @@ mod tests {
         AgentSpec {
             name: name.to_string(),
             argv: argv.iter().map(|word| (*word).to_string()).collect(),
+            system: String::new(),
         }
     }
 
@@ -1175,6 +1232,20 @@ mod tests {
     }
 
     #[test]
+    fn the_mcp_binary_beside_the_daemon_wins() {
+        let dir = std::env::temp_dir().join(format!("mancer-bin-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let exe = dir.join("mancerd");
+        let sibling = dir.join("mancer-mcp");
+        std::fs::write(&exe, b"").expect("exe");
+        std::fs::write(&sibling, b"").expect("mcp");
+        let found = locate_mancer_mcp(Some(&exe), |_| Some(PathBuf::from("/usr/bin/other")));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, Some(sibling));
+        assert!(locate_mancer_mcp(None, |_| None).is_none());
+    }
+
+    #[test]
     fn unix_epoch_formats_as_utc() {
         assert_eq!(format_unix(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix(1_700_000_000), "2023-11-14T22:13:20Z");
@@ -1183,7 +1254,8 @@ mod tests {
     #[test]
     fn a_saved_agent_is_ready_before_any_thread_starts() {
         let decide: Decide = Arc::new(|_| Decision::Deny);
-        let mut roster = Roster::pending(Vec::new(), false, None, PathBuf::from("/tmp"), decide);
+        let mut roster =
+            Roster::pending(Vec::new(), false, None, PathBuf::from("/tmp"), decide, None);
         roster.applying = false;
         roster.entries.push(record(spec("harn", &[])));
         roster

@@ -6,10 +6,13 @@ default *args:
     umask 077
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
         bin_dir="${CARGO_TARGET_DIR}/debug"
+        harn_dir="${bin_dir}"
     else
         bin_dir="${PWD}/target/debug"
+        harn_dir="${PWD}/../harn/target/debug"
     fi
-    export PATH="${bin_dir}:${PATH}"
+    # The agent runs this harn binary, not the copy in ~/.cargo/bin.
+    export PATH="${harn_dir}:${bin_dir}:${PATH}"
     # The socket file appears at bind. ss can omit that path.
     socket_listening() {
         [[ -S "$MANCER_SOCKET" ]]
@@ -26,7 +29,8 @@ default *args:
     : >"$log"
     chmod 600 "$log"
     echo "starting mancerd; log: $log" >&2
-    cargo build -p mancer-stub-agent -p mancer-daemon -p mancer-ui
+    cargo build --manifest-path "${PWD}/../harn/Cargo.toml" -p harn --bin harn --features harn/porque,harn/charlotte
+    cargo build -p mancer-stub-agent -p mancer-mcp -p mancer-daemon -p mancer-ui
     "${bin_dir}/mancerd" --config "$MANCER_CONFIG" --socket "$MANCER_SOCKET" {{args}} >>"$log" 2>&1 &
     daemon_pid=$!
     trap 'kill "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" 2>/dev/null || true' EXIT INT TERM
@@ -47,11 +51,15 @@ daemon *args:
     export MANCER_CONFIG="${MANCER_CONFIG:-examples/config}"
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
         bin_dir="${CARGO_TARGET_DIR}/debug"
+        harn_dir="${bin_dir}"
     else
         bin_dir="${PWD}/target/debug"
+        harn_dir="${PWD}/../harn/target/debug"
     fi
-    export PATH="${bin_dir}:${PATH}"
-    cargo build -p mancer-stub-agent -p mancer-daemon
+    # The agent runs this harn binary, not the copy in ~/.cargo/bin.
+    export PATH="${harn_dir}:${bin_dir}:${PATH}"
+    cargo build --manifest-path "${PWD}/../harn/Cargo.toml" -p harn --bin harn --features harn/porque,harn/charlotte
+    cargo build -p mancer-stub-agent -p mancer-mcp -p mancer-daemon
     exec "${bin_dir}/mancerd" --config "$MANCER_CONFIG" {{args}}
 
 # Open the window.

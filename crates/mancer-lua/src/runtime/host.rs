@@ -301,8 +301,20 @@ fn store_agent(spec: &Table, slot: &Mutex<Vec<AgentSpec>>) -> mlua::Result<()> {
     if agents.iter().any(|agent| agent.name == name) {
         return Err(mlua::Error::external("duplicate agent name"));
     }
-    agents.push(AgentSpec { name, argv });
+    let system = agent_system(spec)?;
+    agents.push(AgentSpec { name, argv, system });
     Ok(())
+}
+
+const SYSTEM_LIMIT: usize = 8 * 1024;
+
+fn agent_system(spec: &Table) -> mlua::Result<String> {
+    let system: Option<String> = spec.get("system")?;
+    let system = system.unwrap_or_default();
+    if system.as_bytes().contains(&0) || system.len() > SYSTEM_LIMIT {
+        return Err(mlua::Error::external("system prompt is invalid"));
+    }
+    Ok(system.trim().to_string())
 }
 
 fn same_session(active: &Mutex<String>, session: &str) -> mlua::Result<()> {

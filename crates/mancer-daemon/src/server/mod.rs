@@ -17,11 +17,12 @@ mod tests {
     use super::desk::{DeskCall, open_folder, shown_preview};
     use super::hub::Hub;
     use super::turn::{
-        DYNAMIC_PROMPT_BYTES, choose_context, dynamic_context, kind_for, memory_preamble,
-        permission_title, wait_for_decision,
+        DYNAMIC_PROMPT_BYTES, choose_context, decide_permission, desk_owns_mcp, dynamic_context,
+        kind_for, memory_preamble, permission_title, wait_for_decision,
     };
     use harn::runtime::ToolAsk;
-    use mancer_lua::{InMemoryStore, MemoryStore};
+    use mancer_acp::PermissionAsk;
+    use mancer_lua::{InMemoryStore, MemoryStore, Runtime};
     use mancer_protocol::{Decision, ToolKind};
 
     #[test]
@@ -31,15 +32,46 @@ mod tests {
     }
 
     #[test]
+    fn porque_context_is_a_reference_not_this_conversation() {
+        let markdown = "\
+### Retrieved memory and goals
+
+**Retrieval degraded:** `none`
+
+## Recent conversation
+
+**User:** Whats this project?
+
+**Assistant:** I can't see any project files.
+";
+        let primed = dynamic_context(markdown).expect("primed");
+        assert!(primed.contains("This block is a retrieved reference."));
+        assert!(
+            primed.contains(
+                "Do not assume the workspace, the files, or this thread from this block."
+            )
+        );
+        assert!(!primed.contains("## Recent conversation"));
+        assert!(primed.contains("## Stored turns (reference only)"));
+        assert!(primed.contains("They are not the messages in this thread."));
+        assert!(primed.contains("**User:** Whats this project?"));
+        let prompt = format!("{primed}\n\nWhats this project?");
+        assert_eq!(mancer_acp::strip_memory(&prompt), "Whats this project?");
+    }
+
+    #[test]
     fn a_dynamic_prompt_is_capped_and_wraps_the_typed_text() {
         let primed = dynamic_context(&"x".repeat(70_000)).expect("a prompt");
         assert!(primed.starts_with(mancer_acp::MEMORY_OPEN));
         assert!(primed.ends_with(mancer_acp::MEMORY_CLOSE));
-        let inner = primed
-            .trim_start_matches(mancer_acp::MEMORY_OPEN)
+        let body = primed
+            .split_once("The text after this block is the user request.")
+            .expect("notice")
+            .1
             .trim_end_matches(mancer_acp::MEMORY_CLOSE)
             .trim();
-        assert!(inner.len() <= DYNAMIC_PROMPT_BYTES);
+        assert_eq!(body.len(), DYNAMIC_PROMPT_BYTES);
+        assert!(primed.contains("This block is a retrieved reference."));
         let prompt = format!("{primed}\n\nWhats my name?\nline two");
         assert_eq!(
             mancer_acp::strip_memory(&prompt),
@@ -86,6 +118,20 @@ mod tests {
         );
         assert_eq!(shown_preview(&prompt), "Whats my name?\nline two");
         assert_eq!(shown_preview(""), "New thread");
+    }
+
+    #[test]
+    fn a_system_block_is_removed_from_the_preview() {
+        let prompt = mancer_acp::wrap_system(
+            "Desk rule.",
+            &format!("{block}\n\nWhats my name?", block = memory_preamble("Nick")),
+        );
+        assert!(prompt.starts_with(mancer_acp::SYSTEM_OPEN));
+        assert_eq!(shown_preview(&prompt), "Whats my name?");
+        assert_eq!(
+            mancer_acp::strip_system(&mancer_acp::wrap_system("Desk rule.", "typed")),
+            "typed"
+        );
     }
 
     #[test]
@@ -149,6 +195,57 @@ mod tests {
             Some(ToolKind::Execute)
         );
         assert_eq!(kind_for("grep", None), Some(ToolKind::Read));
+    }
+
+    #[test]
+    fn the_desk_allows_its_own_mcp_tool() {
+        let dir = std::env::temp_dir().join(format!(
+            "mancer-own-mcp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("config dir");
+        std::fs::write(
+            dir.join("config.lua"),
+            "mancer.permissions({ preset = \"strict\", fallback = \"me\", timeout = \"200ms\" })\n",
+        )
+        .expect("config");
+        let runtime =
+            Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default())).expect("runtime");
+        let hub = Hub::new(
+            PathBuf::from("/tmp"),
+            Arc::new(crate::titles::Titles::open(None)),
+        );
+        let project = PathBuf::from("/tmp");
+        let started = std::time::Instant::now();
+        let owned = decide_permission(
+            &runtime,
+            &hub,
+            &project,
+            ask("Approve tool call: mancer_services"),
+        );
+        assert_eq!(owned, Decision::Allow);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(desk_owns_mcp("mancer_automations"));
+        assert!(desk_owns_mcp("mcp__mancer__services"));
+        let other = decide_permission(&runtime, &hub, &project, ask("Approve tool call: dispatch"));
+        assert_eq!(other, Decision::Deny);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ask(title: &str) -> PermissionAsk {
+        PermissionAsk {
+            title: title.to_string(),
+            kind: ToolKind::Execute,
+            command: None,
+            paths: Vec::new(),
+            allow_id: "allow".to_string(),
+            deny_id: "deny".to_string(),
+        }
     }
 
     #[test]

@@ -598,13 +598,20 @@ pub(super) fn config_set(
         hub.send_error(Some(id), CODE_PARAMS, "unknown section");
         return;
     }
-    let specs = agents
-        .into_iter()
-        .map(|agent| mancer_lua::AgentSpec {
-            name: agent.name,
-            argv: agent.argv,
-        })
-        .collect::<Vec<_>>();
+    let specs = {
+        let roster = lock(roster);
+        agents
+            .into_iter()
+            .map(|agent| {
+                let system = roster.system_of(&agent.name);
+                mancer_lua::AgentSpec {
+                    name: agent.name,
+                    argv: agent.argv,
+                    system,
+                }
+            })
+            .collect::<Vec<_>>()
+    };
     let roster = Arc::clone(roster);
     let worker = Arc::clone(hub);
     let turn_runtime = turn_runtime.clone();
@@ -656,7 +663,7 @@ pub(super) fn agent_section_views(from_cli: bool, views: &[AgentView]) -> serde_
 }
 
 pub(super) fn shown_preview(preview: &str) -> String {
-    let preview = mancer_acp::strip_memory(preview);
+    let preview = mancer_acp::strip_memory(&mancer_acp::strip_system(preview));
     if preview.is_empty() {
         "New thread".to_string()
     } else {

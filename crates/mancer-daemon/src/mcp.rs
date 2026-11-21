@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use tokio::task::JoinSet;
+
 use mancer_lua::{Outcome, Runtime};
 use mancer_protocol::{ToolKind, chmod_socket, prepare_socket_dir, replace_socket};
 use serde_json::{Map, Value};
@@ -19,43 +21,38 @@ use crate::DaemonError;
 use crate::jobs::{AgentDraft, JobHost};
 use crate::services::{self, ServiceHost, ServiceOp};
 
-const TOOLS: &[(&str, &str, &[&str])] = &[
-    ("services.status", "List service status.", &[]),
-    ("services.logs", "Read one service log.", &["id"]),
-    (
-        "services.start",
-        "Start a service.",
-        &["name", "project", "run"],
-    ),
-    ("services.stop", "Stop a service.", &["id"]),
-    ("services.restart", "Restart a service.", &["id"]),
-    ("services.persist", "Save a service into config.", &["id"]),
-    (
-        "automations.save",
-        "Create or edit one agent job.",
-        &[
+struct CatalogTool {
+    name: &'static str,
+    description: &'static str,
+    actions: &'static [&'static str],
+    fields: &'static [&'static str],
+}
+
+const TOOLS: &[CatalogTool] = &[
+    CatalogTool {
+        name: "services",
+        description: "Run one service action. status lists services. logs needs id. \
+start needs name, project, and run. stop, restart, and persist need id.",
+        actions: &["status", "logs", "start", "stop", "restart", "persist"],
+        fields: &["id", "name", "project", "run"],
+    },
+    CatalogTool {
+        name: "automations",
+        description: "Run one job action. save needs name, kind, when, prompt, project, agent, and reason. \
+remove needs name and agent. pause and resume take no other fields. \
+pause stops every job and delegated prompt. resume starts them again.",
+        actions: &["save", "remove", "pause", "resume"],
+        fields: &[
             "name", "kind", "when", "prompt", "project", "agent", "reason",
         ],
-    ),
-    (
-        "automations.remove",
-        "Remove one agent job.",
-        &["name", "agent"],
-    ),
-    ("sessions.list", "List threads.", &[]),
-    ("sessions.open", "Open one thread.", &["id"]),
-    (
-        "sessions.prompt",
-        "Send a prompt on the current thread.",
-        &["text"],
-    ),
-    (
-        "sessions.delegate",
-        "Open a thread and run a prompt.",
-        &["prompt"],
-    ),
-    ("guard.pause", "Pause every job and delegated prompt.", &[]),
-    ("guard.resume", "Resume jobs and delegated prompts.", &[]),
+    },
+    CatalogTool {
+        name: "sessions",
+        description: "Run one thread action. list takes no other fields. open needs id. \
+prompt needs text. delegate needs prompt.",
+        actions: &["list", "open", "prompt", "delegate"],
+        fields: &["id", "text", "prompt"],
+    },
 ];
 
 pub(crate) trait SessionDesk: Send + Sync {
@@ -139,6 +136,7 @@ async fn accept_mcp(listener: UnixListener, stop: Arc<AtomicBool>, parts: McpPar
         return;
     };
     let server = build_server(&parts);
+    let mut tasks = JoinSet::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -150,17 +148,14 @@ async fn accept_mcp(listener: UnixListener, stop: Arc<AtomicBool>, parts: McpPar
                     break;
                 };
                 let server = server.clone();
-                let stop = Arc::clone(&stop);
-                tokio::select! {
-                    () = until_stop(&stop) => break,
-                    () = async move {
-                        let (read, write) = tokio::io::split(stream);
-                        let _ = server.serve_rw(read, write).await;
-                    } => {}
-                }
+                tasks.spawn(async move {
+                    let (read, write) = tokio::io::split(stream);
+                    let _ = server.serve_rw(read, write).await;
+                });
             }
         }
     }
+    tasks.abort_all();
 }
 
 async fn until_stop(stop: &AtomicBool) {
@@ -171,50 +166,59 @@ async fn until_stop(stop: &AtomicBool) {
 
 fn build_server(parts: &McpParts) -> ToolServer {
     let mut server = ToolServer::new("mancer");
-    for (name, description, required) in TOOLS {
+    for tool in TOOLS {
         let parts = parts.clone();
-        let tool_name = (*name).to_string();
+        let tool_name = tool.name.to_string();
         server = server.tool(ToolDef {
-            name: (*name).to_string(),
-            description: (*description).to_string(),
-            input_schema: schema(required),
+            name: tool.name.to_string(),
+            description: tool.description.to_string(),
+            input_schema: schema(tool),
             call: std::sync::Arc::new(move |args| dispatch(&parts, &tool_name, &args)),
         });
     }
     server
 }
 
-fn schema(required: &[&str]) -> Map<String, Value> {
+fn schema(tool: &CatalogTool) -> Map<String, Value> {
     let mut properties = Map::new();
-    for key in required {
+    properties.insert(
+        "action".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "enum": tool.actions,
+        }),
+    );
+    for key in tool.fields {
         properties.insert((*key).to_string(), serde_json::json!({ "type": "string" }));
     }
     let mut map = Map::new();
     map.insert("type".to_string(), Value::String("object".to_string()));
     map.insert("properties".to_string(), Value::Object(properties));
     map.insert("additionalProperties".to_string(), Value::Bool(false));
-    if !required.is_empty() {
-        map.insert(
-            "required".to_string(),
-            Value::Array(
-                required
-                    .iter()
-                    .map(|key| Value::String((*key).to_string()))
-                    .collect(),
-            ),
-        );
-    }
+    map.insert(
+        "required".to_string(),
+        Value::Array(vec![Value::String("action".to_string())]),
+    );
     map
 }
 
 fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String> {
     match name {
-        "services.status" => services::run(&parts.services, &parts.lua, ServiceOp::List),
-        "services.logs" => {
+        "services" => service_action(parts, args),
+        "automations" => automation_action(parts, args),
+        "sessions" => session_action(parts, args),
+        _ => Err(format!("unknown tool {name}")),
+    }
+}
+
+fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
+    match text(args, "action")?.as_str() {
+        "status" => services::run(&parts.services, &parts.lua, ServiceOp::List),
+        "logs" => {
             let id = text(args, "id")?;
             services::run(&parts.services, &parts.lua, ServiceOp::Logs(id))
         }
-        "services.start" => {
+        "start" => {
             let service = text(args, "name")?;
             let project = text(args, "project")?;
             let run = text(args, "run")?;
@@ -237,7 +241,7 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
             );
             wrote(parts, "services.start", &service, result)
         }
-        "services.stop" => {
+        "stop" => {
             let id = text(args, "id")?;
             wrote(
                 parts,
@@ -246,7 +250,7 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
                 services::run(&parts.services, &parts.lua, ServiceOp::Stop(id.clone())),
             )
         }
-        "services.restart" => {
+        "restart" => {
             let id = text(args, "id")?;
             require_allow(
                 &parts.lua,
@@ -262,7 +266,7 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
                 services::run(&parts.services, &parts.lua, ServiceOp::Restart(id.clone())),
             )
         }
-        "services.persist" => {
+        "persist" => {
             let id = text(args, "id")?;
             require_allow(
                 &parts.lua,
@@ -278,7 +282,13 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
                 services::run(&parts.services, &parts.lua, ServiceOp::Persist(id.clone())),
             )
         }
-        "automations.save" => {
+        other => Err(format!("unknown action {other}")),
+    }
+}
+
+fn automation_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
+    match text(args, "action")?.as_str() {
+        "save" => {
             require_allow(
                 &parts.lua,
                 &parts.project,
@@ -300,7 +310,7 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
             )?;
             Ok(serde_json::json!({}))
         }
-        "automations.remove" => {
+        "remove" => {
             require_allow(
                 &parts.lua,
                 &parts.project,
@@ -314,9 +324,25 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
                 .remove_agent(&parts.lua, &name, &text(args, "agent")?)?;
             Ok(serde_json::json!({}))
         }
-        "sessions.list" => parts.sessions.list_threads(),
-        "sessions.open" => parts.sessions.open_thread(Some(text(args, "id")?)),
-        "sessions.prompt" => {
+        "pause" => {
+            parts.jobs.pause_all();
+            parts.jobs.audit("guard.pause", "all", true)?;
+            Ok(serde_json::json!({}))
+        }
+        "resume" => {
+            parts.jobs.resume_all();
+            parts.jobs.audit("guard.resume", "all", true)?;
+            Ok(serde_json::json!({}))
+        }
+        other => Err(format!("unknown action {other}")),
+    }
+}
+
+fn session_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
+    match text(args, "action")?.as_str() {
+        "list" => parts.sessions.list_threads(),
+        "open" => parts.sessions.open_thread(Some(text(args, "id")?)),
+        "prompt" => {
             require_allow(
                 &parts.lua,
                 &parts.project,
@@ -330,7 +356,7 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
                 parts.sessions.prompt(&body(args, "text")?, false),
             )
         }
-        "sessions.delegate" => {
+        "delegate" => {
             require_allow(
                 &parts.lua,
                 &parts.project,
@@ -344,17 +370,7 @@ fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String>
                 parts.sessions.prompt(&body(args, "prompt")?, true),
             )
         }
-        "guard.pause" => {
-            parts.jobs.pause_all();
-            parts.jobs.audit("guard.pause", "all", true)?;
-            Ok(serde_json::json!({}))
-        }
-        "guard.resume" => {
-            parts.jobs.resume_all();
-            parts.jobs.audit("guard.resume", "all", true)?;
-            Ok(serde_json::json!({}))
-        }
-        _ => Err(format!("unknown tool {name}")),
+        other => Err(format!("unknown action {other}")),
     }
 }
 
@@ -387,12 +403,33 @@ fn text(args: &Value, key: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use mancer_lua::InMemoryStore;
     use mancer_protocol::ToolKind;
+    use mancer_services::Supervisor;
+    use serde_json::Value;
 
-    use super::require_allow;
+    use super::{McpParts, SessionDesk, TOOLS, require_allow, start};
+    use crate::jobs::JobHost;
+    use crate::services::ServiceHost;
+
+    #[test]
+    fn the_catalog_is_three_action_tools() {
+        assert_eq!(TOOLS.len(), 3);
+        let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
+        assert_eq!(names, vec!["services", "automations", "sessions"]);
+        for tool in TOOLS {
+            assert!(!tool.actions.is_empty());
+            assert!(!tool.name.contains('.'));
+            assert!(tool.actions.iter().all(|action| !action.contains('.')));
+        }
+    }
 
     #[test]
     fn services_start_and_sessions_prompt_ask() {
@@ -409,6 +446,130 @@ mod tests {
             &[],
         );
         assert!(prompt.is_err());
+    }
+
+    struct Gate {
+        entered: AtomicUsize,
+        release: AtomicBool,
+    }
+
+    impl SessionDesk for Gate {
+        fn list_threads(&self) -> Result<Value, String> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let start = Instant::now();
+            while !self.release.load(Ordering::SeqCst) {
+                if start.elapsed() > Duration::from_secs(3) {
+                    return Err("the other client did not arrive".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(serde_json::json!({ "ok": true }))
+        }
+
+        fn open_thread(&self, _id: Option<String>) -> Result<Value, String> {
+            Err("unused".to_string())
+        }
+
+        fn prompt(&self, _text: &str, _fresh: bool) -> Result<Value, String> {
+            Err("unused".to_string())
+        }
+    }
+
+    #[test]
+    fn two_clients_call_a_tool_at_the_same_time() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("mancer-mcp-{}-{stamp}", std::process::id()));
+        let socket = dir.join("mcp.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Gate {
+            entered: AtomicUsize::new(0),
+            release: AtomicBool::new(false),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let lua = mancer_lua::Runtime::open(None, Arc::new(InMemoryStore::default())).expect("lua");
+        let jobs = Arc::new(JobHost::open(&lua, None).expect("jobs"));
+        let services = runtime.block_on(async { ServiceHost::new(Supervisor::attach(), None) });
+        let thread = start(
+            socket.clone(),
+            Arc::clone(&stop),
+            McpParts {
+                jobs,
+                services,
+                lua: Arc::new(lua),
+                sessions: gate.clone(),
+                project: PathBuf::from("/tmp"),
+            },
+        )
+        .expect("mcp");
+        let left = std::thread::spawn({
+            let socket = socket.clone();
+            move || call_list(&socket)
+        });
+        let right = std::thread::spawn({
+            let socket = socket.clone();
+            move || call_list(&socket)
+        });
+        let start_at = Instant::now();
+        while gate.entered.load(Ordering::SeqCst) < 2 && start_at.elapsed() < Duration::from_secs(3)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let both = gate.entered.load(Ordering::SeqCst) >= 2;
+        gate.release.store(true, Ordering::SeqCst);
+        let left = left.join().expect("left");
+        let right = right.join().expect("right");
+        stop.store(true, Ordering::Relaxed);
+        let _ = thread.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(both, "one client blocked the other");
+        assert!(tool_ok(&left), "{left}");
+        assert!(tool_ok(&right), "{right}");
+    }
+
+    fn tool_ok(line: &str) -> bool {
+        line.contains("\\\"ok\\\":true") && line.contains("\"isError\":false")
+    }
+
+    fn call_list(path: &std::path::Path) -> String {
+        let mut stream = UnixStream::connect(path).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .expect("timeout");
+        write_line(
+            &mut stream,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"experimental":null,"extensions":null,"roots":null,"sampling":null,"elicitation":null,"tasks":null},"clientInfo":{"name":"test","version":"0","title":null,"description":null,"icons":null,"websiteUrl":null}}}"#,
+        );
+        let _init = read_line(&stream);
+        write_line(
+            &mut stream,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        );
+        write_line(
+            &mut stream,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sessions","arguments":{"action":"list"},"task":null}}"#,
+        );
+        read_line(&stream)
+    }
+
+    fn write_line(stream: &mut UnixStream, line: &str) {
+        stream
+            .write_all(line.as_bytes())
+            .and_then(|_| stream.write_all(b"\n"))
+            .and_then(|_| stream.flush())
+            .expect("write");
+    }
+
+    fn read_line(stream: &UnixStream) -> String {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read");
+        line
     }
 }
 

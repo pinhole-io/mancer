@@ -10,7 +10,9 @@ use std::sync::mpsc::Sender;
 
 use crate::{AgentUpdate, UpdateKind};
 
-pub use mancer_protocol::{MEMORY_CLOSE, MEMORY_OPEN, strip_memory};
+pub use mancer_protocol::{
+    MEMORY_CLOSE, MEMORY_OPEN, SYSTEM_CLOSE, SYSTEM_OPEN, strip_memory, strip_system, wrap_system,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcpThread {
@@ -193,7 +195,7 @@ pub(crate) fn opened_from(
             .map(|line| clip_preview(&line.text))
             .unwrap_or_else(|| "New thread".to_string())
     } else {
-        let stripped = strip_memory(preview);
+        let stripped = strip_memory(&strip_system(preview));
         if stripped.is_empty() {
             "New thread".to_string()
         } else {
@@ -245,7 +247,7 @@ pub(crate) fn lines_from(updates: &[AgentUpdate]) -> Vec<AcpLine> {
     }
     for line in &mut lines {
         if line.role == "user" {
-            line.text = strip_memory(&line.text);
+            line.text = strip_memory(&strip_system(&line.text));
         }
     }
     lines
