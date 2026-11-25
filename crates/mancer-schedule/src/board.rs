@@ -32,6 +32,8 @@ pub struct Run {
     pub thread: String,
     #[serde(default = "run_done")]
     pub done: bool,
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 pub struct Stopped {
@@ -231,6 +233,12 @@ impl Board {
         }
     }
 
+    pub fn set_worktree(&mut self, id: u64, worktree: bool) {
+        if let Some(run) = self.runs.iter_mut().find(|run| run.id == id) {
+            run.worktree = worktree;
+        }
+    }
+
     pub fn bind_thread(&mut self, id: u64, thread: &str) -> bool {
         let Some(run) = self.runs.iter_mut().find(|run| run.id == id) else {
             return false;
@@ -279,6 +287,7 @@ impl Board {
                 response: String::new(),
                 thread: String::new(),
                 done,
+                worktree: false,
             },
         );
         self.runs.truncate(RUN_CAP);

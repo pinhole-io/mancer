@@ -12,10 +12,12 @@ pub(crate) use socket::serve;
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
 
     use super::desk::{DeskCall, open_folder, shown_preview};
     use super::hub::Hub;
+    use super::mcp_sessions::McpSessions;
     use super::turn::{
         DYNAMIC_PROMPT_BYTES, choose_context, decide_permission, desk_owns_mcp, dynamic_context,
         kind_for, memory_preamble, permission_title, wait_for_decision,
@@ -23,7 +25,11 @@ mod tests {
     use harn::runtime::ToolAsk;
     use mancer_acp::PermissionAsk;
     use mancer_lua::{InMemoryStore, MemoryStore, Runtime};
-    use mancer_protocol::{Decision, ToolKind};
+    use mancer_protocol::{Decision, MAX_FRAME_BYTES, ToolKind};
+
+    use crate::agents::Roster;
+    use crate::jobs::JobHost;
+    use crate::mcp::SessionDesk;
 
     #[test]
     fn an_empty_dynamic_prompt_is_not_primed() {
@@ -235,6 +241,46 @@ mod tests {
         let other = decide_permission(&runtime, &hub, &project, ask("Approve tool call: dispatch"));
         assert_eq!(other, Decision::Deny);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_oversized_mcp_ask_is_denied() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let lua = Runtime::open(None, Arc::new(InMemoryStore::default())).expect("lua");
+        let jobs = Arc::new(JobHost::open(&lua, None).expect("jobs"));
+        let desk = McpSessions {
+            roster: Arc::new(Mutex::new(Roster::pending(
+                Vec::new(),
+                false,
+                None,
+                PathBuf::from("/tmp"),
+                Arc::new(|_ask| Decision::Deny),
+                None,
+            ))),
+            hub: Arc::new(Hub::new(
+                PathBuf::from("/tmp"),
+                Arc::new(crate::titles::Titles::open(None)),
+            )),
+            lua: Arc::new(lua),
+            memory: Arc::new(InMemoryStore::default()),
+            porque: None,
+            jobs,
+            turn_runtime: runtime.handle().clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let started = std::time::Instant::now();
+        let decision = desk.ask_permission(PermissionAsk {
+            title: "x".repeat(MAX_FRAME_BYTES + 1),
+            kind: ToolKind::Execute,
+            command: Some("reviews.open".to_string()),
+            paths: Vec::new(),
+            allow_id: "allow".to_string(),
+            deny_id: "deny".to_string(),
+        });
+        assert_eq!(decision, Decision::Deny);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
     }
 
     fn ask(title: &str) -> PermissionAsk {

@@ -43,11 +43,32 @@ pub(super) fn start_queued_job(parts: &Loop<'_>) {
     let project = parts.hub.project.clone();
     let prompt = ask.prompt;
     let run = ask.run;
+    let worktree = ask.worktree;
     let spawned = std::thread::Builder::new()
         .name("mancer-job-agent".to_string())
         .spawn(move || {
             agents::wait_boot(&roster);
-            let looked = turn_runtime.block_on(agents::start_fresh(&roster, None, &project));
+            let folder = if worktree {
+                match crate::review::open(&project) {
+                    Ok(row) => {
+                        hub.send_event(ServerNotice::Review { id: row.id });
+                        std::path::PathBuf::from(row.path)
+                    }
+                    Err(message) => {
+                        hub.end_turn();
+                        note_answer(&jobs, &hub, run, &message);
+                        hub.send_event(ServerNotice::Job { id: name });
+                        hub.send_event(ServerNotice::Error {
+                            message: cap(&message),
+                        });
+                        hub.send_event(ServerNotice::TurnEnded);
+                        return;
+                    }
+                }
+            } else {
+                project.clone()
+            };
+            let looked = turn_runtime.block_on(agents::start_fresh(&roster, None, &folder));
             let (agent, brain) = match looked {
                 Ok(pair) => pair,
                 Err(message) => {
@@ -76,6 +97,7 @@ pub(super) fn start_queued_job(parts: &Loop<'_>) {
                 jobs,
                 fresh: false,
                 roster,
+                folder,
             });
         });
     if spawned.is_err() {
@@ -134,6 +156,7 @@ pub(super) fn dispatch(bytes: &[u8], parts: &Loop<'_>) {
                 jobs: Arc::clone(jobs),
                 fresh: false,
                 roster: Arc::clone(roster),
+                folder: hub.project.clone(),
             });
         }
         ClientFrame::Decide {

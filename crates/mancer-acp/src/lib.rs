@@ -37,10 +37,10 @@ pub const DESK_INSTRUCTION: &str = "\
 ## Mancer desk
 
 The desk is the Mancer window this chat is in.
-It shows this thread, the thread list, services, and automations.
+It shows this thread, the thread list, services, automations, and reviews.
 A Porque block in the user message is a retrieved reference. It is not this thread.
 Do not assume the workspace, the files, or a prior answer from that block.
-The desk tools are `mancer_services`, `mancer_automations`, and `mancer_sessions`.
+The desk tools are `mancer_services`, `mancer_automations`, `mancer_sessions`, and `mancer_reviews`.
 Each tool takes an `action` and the fields in its description.";
 
 /// Desk instruction, then the agent's own system string when it is not empty.
@@ -1079,6 +1079,7 @@ mod tests {
         assert!(text.contains("The desk is the Mancer window this chat is in."));
         assert!(text.contains("retrieved reference"));
         assert!(text.contains("`mancer_services`"));
+        assert!(text.contains("`mancer_reviews`"));
         assert!(text.contains("Prefer small diffs."));
         assert!(!compose_system("  ").contains("Prefer small diffs."));
         let prompt = system_prompt(Some(&text)).expect("prompt");

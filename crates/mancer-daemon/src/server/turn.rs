@@ -107,6 +107,7 @@ pub(super) struct TurnJob {
     pub(super) jobs: Arc<JobHost>,
     pub(super) fresh: bool,
     pub(super) roster: Arc<Mutex<Roster>>,
+    pub(super) folder: PathBuf,
 }
 
 pub(super) const DYNAMIC_PROMPT_BYTES: usize = 64 * 1024;
@@ -215,6 +216,7 @@ pub(super) fn run_turn(hub: Arc<Hub>, job: TurnJob) {
         jobs,
         fresh,
         roster,
+        folder,
     } = job;
     let mut guard = TurnGuard::new(&hub);
     let live = job_run.is_none() && !fresh;
@@ -222,7 +224,7 @@ pub(super) fn run_turn(hub: Arc<Hub>, job: TurnJob) {
     let native = false;
     let mut thread = None;
     if fresh {
-        match open_job_thread(&brain, &turn_runtime, &hub.project) {
+        match open_job_thread(&brain, &turn_runtime, &folder) {
             Ok(id) => {
                 hub.note_reply_thread(id.clone());
                 thread = Some(id);
@@ -234,7 +236,7 @@ pub(super) fn run_turn(hub: Arc<Hub>, job: TurnJob) {
         }
     }
     if let Some(run) = job_run {
-        match open_job_thread(&brain, &turn_runtime, &hub.project) {
+        match open_job_thread(&brain, &turn_runtime, &folder) {
             Ok(opened) => {
                 let _ = jobs.bind_thread(run, &opened);
                 if let Some(name) = job_name.as_deref() {
@@ -268,7 +270,7 @@ pub(super) fn run_turn(hub: Arc<Hub>, job: TurnJob) {
             Arc::clone(&brain),
             "",
             "",
-            &hub.project,
+            &folder,
         ) {
             stop_turn(&hub, id, &jobs, job_run, job_name.as_deref(), &error);
             return;
@@ -392,7 +394,7 @@ pub(super) fn run_turn(hub: Arc<Hub>, job: TurnJob) {
         Brain::Harn(runtime) => {
             let ask_lua = Arc::clone(&lua);
             let ask_hub = Arc::clone(&hub);
-            let project = hub.project.clone();
+            let project = folder.clone();
             let reply = turn_runtime.block_on(runtime.prompt(
                 &effect.text,
                 {

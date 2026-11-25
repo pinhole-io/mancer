@@ -1,1 +1,6 @@
 1795285960 ok services.stop local/hello
+1795644347 ok guard.pause all
+1795645310 ok guard.pause all
+1795645328 ok guard.pause all
+1795645796 ok services.stop local/hello
+1795646196 ok reviews.open 18eb6ab3b3f236681

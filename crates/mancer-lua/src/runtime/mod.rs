@@ -42,6 +42,7 @@ pub struct JobFire {
     pub message: String,
     pub prompt: String,
     pub emits: Vec<String>,
+    pub worktree: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +130,7 @@ impl Runtime {
                 message: report.message,
                 prompt: report.prompt,
                 emits: report.emits,
+                worktree: report.worktree,
             }),
             _ => Err(LuaError::Message("unexpected lua reply".to_string())),
         }
@@ -984,7 +986,7 @@ return mancer.middleware({
         let user = automations.join("triage.lua");
         fs::write(
             &user,
-            "mancer.every(\"daily 08:00\", { name = \"triage\", catch_up = \"once\" }, function(ctx)\n  ctx:session({ agent = \"mine\", project = \"acme\", prompt = \"Triage\" })\nend)\n",
+            "mancer.every(\"daily 08:00\", { name = \"triage\", catch_up = \"once\" }, function(ctx)\n  ctx:session({ agent = \"mine\", project = \"acme\", prompt = \"Triage\", worktree = true })\nend)\n",
         )
         .map_err(|source| LuaError::Io {
             path: user,
@@ -1005,7 +1007,10 @@ return mancer.middleware({
             return Err(LuaError::Message(format!("loaded {} jobs", jobs.len())));
         }
         let fired = runtime.fire_job("triage", "", "")?;
-        if !fired.result.contains("agent=mine") || !fired.emits.is_empty() {
+        if !fired.result.contains("agent=mine") || !fired.emits.is_empty() || !fired.worktree {
+            return Err(LuaError::Message(fired.result));
+        }
+        if !fired.result.contains("worktree=true") {
             return Err(LuaError::Message(fired.result));
         }
         let crashed = runtime.fire_job("on-crash", "service.crashed", "api")?;

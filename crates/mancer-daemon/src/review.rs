@@ -12,12 +12,14 @@ use mancer_protocol::ReviewRow;
 use serde_json::{Value, json};
 
 const DIFF_CAP: usize = 4_096;
+pub(crate) const MAX_REVIEWS: usize = 16;
 
 pub enum ReviewOp {
     List,
     Diff(String),
     Accept(String),
     Toss(String),
+    Open,
 }
 
 pub fn run(project: &Path, op: ReviewOp) -> Result<Value, String> {
@@ -32,16 +34,19 @@ pub fn run(project: &Path, op: ReviewOp) -> Result<Value, String> {
             toss(project, &id)?;
             Ok(json!({}))
         }
+        ReviewOp::Open => serde_json::to_value(open(project)?).map_err(|error| error.to_string()),
     }
 }
 
 /// Create a task worktree in the project git root.
 ///
 /// The caller does not choose the path or the branch.
-/// Tests use this. The running daemon lists, diffs, accepts, and tosses.
-#[cfg(test)]
+/// At most [`MAX_REVIEWS`] trees stay open.
 pub(crate) fn open(repo: &Path) -> Result<ReviewRow, String> {
     let repo = require_git_root(repo)?;
+    if list(&repo)?.len() >= MAX_REVIEWS {
+        return Err("too many open reviews".to_string());
+    }
     let id = unique_id();
     let branch = branch_of(&id)?;
     let dir = repo.join(".mancer").join("worktrees");
@@ -276,7 +281,6 @@ fn read_base(repo: &Path, id: &str) -> String {
     .to_string()
 }
 
-#[cfg(test)]
 fn write_base(repo: &Path, id: &str, sha: &str) -> Result<(), String> {
     fs::write(
         repo.join(".mancer")
@@ -287,7 +291,6 @@ fn write_base(repo: &Path, id: &str, sha: &str) -> Result<(), String> {
     .map_err(|_| "worktree base cannot be saved".to_string())
 }
 
-#[cfg(test)]
 fn head_sha(repo: &Path) -> Result<String, String> {
     let text = git_text(repo, &["rev-parse", "HEAD"])?;
     if text.is_empty() {
@@ -318,7 +321,6 @@ fn host_git(repo: &Path) -> Command {
     command
 }
 
-#[cfg(test)]
 fn unique_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -334,7 +336,7 @@ fn unique_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{accept, diff, list, open, toss};
+    use super::{MAX_REVIEWS, accept, diff, list, open, run, toss};
 
     fn git(dir: &std::path::Path, args: &[&str]) -> Result<(), String> {
         let status = std::process::Command::new("git")
@@ -440,6 +442,36 @@ mod tests {
         }
         if !std::path::Path::new(&row.path).exists() || list(&root)?.len() != 1 {
             return Err("the unmerged tree was removed".to_string());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn run_open_returns_the_tree() -> Result<(), String> {
+        let root = repo("main")?;
+        let value = run(&root, super::ReviewOp::Open)?;
+        let id = value.get("id").and_then(|item| item.as_str()).unwrap_or("");
+        if id.is_empty() || !list(&root)?.iter().any(|row| row.id == id) {
+            return Err("open did not return a listed tree".to_string());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn open_stops_at_the_review_cap() -> Result<(), String> {
+        let root = repo("main")?;
+        for _ in 0..MAX_REVIEWS {
+            open(&root)?;
+        }
+        match open(&root) {
+            Err(error) if error == "too many open reviews" => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err("the cap allowed another tree".to_string()),
+        }
+        if list(&root)?.len() != MAX_REVIEWS {
+            return Err("the cap removed a tree".to_string());
         }
         let _ = std::fs::remove_dir_all(&root);
         Ok(())

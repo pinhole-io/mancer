@@ -1,12 +1,14 @@
 //! Socket accept loop, one session, and the prompt path.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mancer_acp::PermissionAsk;
 use mancer_lua::{InMemoryStore, Runtime};
-use mancer_protocol::SessionId;
+use mancer_protocol::{Decision, ServerNotice, SessionId};
 use porque::turn::TurnEngine;
 use tokio::runtime::Handle;
 
@@ -54,8 +56,20 @@ impl crate::mcp::SessionDesk for McpSessions {
         Ok(value)
     }
 
-    fn prompt(&self, text: &str, fresh: bool) -> Result<serde_json::Value, String> {
-        run_mcp_prompt(self, text, fresh)
+    fn prompt(&self, text: &str, fresh: bool, worktree: bool) -> Result<serde_json::Value, String> {
+        run_mcp_prompt(self, text, fresh, worktree)
+    }
+
+    fn notify_review(&self, id: &str) {
+        self.hub
+            .send_event(ServerNotice::Review { id: id.to_string() });
+    }
+
+    fn ask_permission(&self, ask: PermissionAsk) -> Decision {
+        if permission_exceeds_frame(&ask) {
+            return Decision::Deny;
+        }
+        ask_user(&self.lua, &self.hub, ask)
     }
 }
 
@@ -63,6 +77,7 @@ pub(super) fn run_mcp_prompt(
     desk: &McpSessions,
     text: &str,
     fresh: bool,
+    worktree: bool,
 ) -> Result<serde_json::Value, String> {
     if desk.jobs.paused_all() {
         return Err("everything is paused".to_string());
@@ -87,9 +102,37 @@ pub(super) fn run_mcp_prompt(
         },
     };
     agents::wait_boot(&desk.roster);
+    let mut review = None;
+    let folder = if fresh && worktree {
+        match crate::review::open(&desk.hub.project) {
+            Ok(row) => {
+                desk.hub
+                    .send_event(ServerNotice::Review { id: row.id.clone() });
+                let path = PathBuf::from(&row.path);
+                review = serde_json::to_value(&row).ok();
+                path
+            }
+            Err(error) => {
+                desk.hub.end_turn();
+                desk.hub.drop_reply();
+                return Err(error);
+            }
+        }
+    } else {
+        desk.hub.project.clone()
+    };
     let (agent_name, brain) = if fresh {
-        desk.turn_runtime
-            .block_on(agents::start_fresh(&desk.roster, None, &desk.hub.project))?
+        match desk
+            .turn_runtime
+            .block_on(agents::start_fresh(&desk.roster, None, &folder))
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                desk.hub.end_turn();
+                desk.hub.drop_reply();
+                return Err(error);
+            }
+        }
     } else {
         let thread = desk.hub.open_thread();
         if thread.is_empty() {
@@ -113,6 +156,7 @@ pub(super) fn run_mcp_prompt(
         jobs: Arc::clone(&desk.jobs),
         fresh,
         roster: Arc::clone(&desk.roster),
+        folder,
     });
     let deadline = Instant::now() + Duration::from_secs(600);
     loop {
@@ -126,10 +170,14 @@ pub(super) fn run_mcp_prompt(
         }
         match receiver.recv_timeout(Duration::from_millis(200)) {
             Ok(Ok(reply)) => {
-                return Ok(serde_json::json!({
+                let mut value = serde_json::json!({
                     "thread": reply.thread,
                     "text": reply.text,
-                }));
+                });
+                if let Some(review) = review {
+                    value["review"] = review;
+                }
+                return Ok(value);
             }
             Ok(Err(message)) => return Err(message),
             Err(mpsc::RecvTimeoutError::Timeout) => {}

@@ -410,6 +410,7 @@ The params object has a `type` field.
 | `error` | `message` |
 | `service` | `id`, `name`, `state`, `on_crash` |
 | `job` | `id` |
+| `review` | `id` |
 
 `kind` is `read`, `edit`, `execute`, or `fetch`.
 

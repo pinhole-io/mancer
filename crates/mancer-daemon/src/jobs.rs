@@ -28,6 +28,7 @@ pub struct JobAsk {
     pub run: u64,
     pub name: String,
     pub prompt: String,
+    pub worktree: bool,
 }
 
 struct Launch<'a> {
@@ -53,6 +54,7 @@ pub struct AgentDraft {
     pub project: String,
     pub agent: String,
     pub reason: String,
+    pub worktree: bool,
 }
 
 pub struct JobDraft {
@@ -249,11 +251,17 @@ impl JobHost {
             return Err(error.to_string());
         }
         let fired = lua.fire_job(name, event, service);
-        let (result, message, prompt, emits) = match fired {
-            Ok(report) => (report.result, report.message, report.prompt, report.emits),
+        let (result, message, prompt, emits, worktree) = match fired {
+            Ok(report) => (
+                report.result,
+                report.message,
+                report.prompt,
+                report.emits,
+                report.worktree,
+            ),
             Err(error) => {
                 let text = error.to_string();
-                (text.clone(), text, String::new(), Vec::new())
+                (text.clone(), text, String::new(), Vec::new(), false)
             }
         };
         let stopped = self
@@ -262,10 +270,17 @@ impl JobHost {
             .unwrap_or_else(|poison| poison.into_inner())
             .finish(name, &result, &message, prompt.is_empty(), now_unix());
         if let Some(run) = stopped.run.filter(|_| !prompt.is_empty()) {
+            if worktree {
+                self.board
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .set_worktree(run, true);
+            }
             self.enqueue(JobAsk {
                 run,
                 name: name.to_string(),
                 prompt,
+                worktree,
             });
         }
         let again = stopped.again;
@@ -569,6 +584,7 @@ fn requeue(board: &Board) -> VecDeque<JobAsk> {
             run: run.id,
             name: run.name.clone(),
             prompt: run.message.clone(),
+            worktree: run.worktree,
         });
     }
     asks
@@ -644,6 +660,10 @@ fn render_job(draft: &JobDraft) -> Result<String, String> {
     ))
 }
 
+fn lua_bool(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
+
 fn lua_quote(text: &str) -> String {
     let mut out = String::from("\"");
     for ch in text.chars() {
@@ -680,11 +700,12 @@ fn render_agent(draft: &AgentDraft) -> Result<String, String> {
         "schedule" => {
             let schedule = parse_when(&draft.when).map_err(|error| error.to_string())?;
             format!(
-                "mancer.every({}, {{\n  name = {},\n  catch_up = \"once\",\n  overlap = \"skip\",\n  rate = \"1m\",\n}}, function(ctx)\n  ctx:session({{\n    agent = \"mine\",\n    project = {},\n    prompt = {},\n    worktree = false,\n  }})\nend)\n",
+                "mancer.every({}, {{\n  name = {},\n  catch_up = \"once\",\n  overlap = \"skip\",\n  rate = \"1m\",\n}}, function(ctx)\n  ctx:session({{\n    agent = \"mine\",\n    project = {},\n    prompt = {},\n    worktree = {},\n  }})\nend)\n",
                 lua_quote(&schedule_label(&schedule)),
                 lua_quote(&draft.name),
                 lua_quote(&draft.project),
                 lua_quote(&draft.prompt),
+                lua_bool(draft.worktree),
             )
         }
         "event" => {
@@ -692,11 +713,12 @@ fn render_agent(draft: &AgentDraft) -> Result<String, String> {
                 return Err("invalid event name".to_string());
             }
             format!(
-                "mancer.on({}, {{\n  name = {},\n}}, function(ctx, _ev)\n  ctx:session({{\n    agent = \"mine\",\n    project = {},\n    prompt = {},\n    worktree = false,\n  }})\nend)\n",
+                "mancer.on({}, {{\n  name = {},\n}}, function(ctx, _ev)\n  ctx:session({{\n    agent = \"mine\",\n    project = {},\n    prompt = {},\n    worktree = {},\n  }})\nend)\n",
                 lua_quote(&draft.when),
                 lua_quote(&draft.name),
                 lua_quote(&draft.project),
                 lua_quote(&draft.prompt),
+                lua_bool(draft.worktree),
             )
         }
         _ => return Err("invalid job kind".to_string()),
@@ -1012,6 +1034,7 @@ mod tests {
             project: "acme".to_string(),
             agent: "harn".to_string(),
             reason: "watch".to_string(),
+            worktree: false,
         }
     }
 
@@ -1044,6 +1067,31 @@ mod tests {
         }
         assert!(host.save_agent(&lua, &agent_draft("extra")).is_err());
         assert!(host.save_agent(&lua, &agent_draft("../x")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agent_job_keeps_the_worktree_flag() {
+        let dir = std::env::temp_dir().join(format!("mancer-agent-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let lua =
+            Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default())).expect("lua");
+        let host = JobHost::open(&lua, Some(dir.clone())).expect("host");
+        let mut tree = agent_draft("trees");
+        tree.worktree = true;
+        host.save_agent(&lua, &tree).expect("tree");
+        let text = fs::read_to_string(dir.join("automations").join("agent").join("trees.lua"))
+            .expect("tree file");
+        assert!(text.contains("worktree = true"));
+        let fired = lua.fire_job("trees", "", "").expect("fire");
+        assert!(fired.worktree);
+        host.run(&lua, JobOp::Run("trees".to_string()))
+            .expect("run");
+        let host = JobHost::open(&lua, Some(dir.clone())).expect("reload");
+        let ask = host.take_ask().expect("ask");
+        assert!(ask.worktree);
+        assert_eq!(ask.prompt, "check the logs");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -357,4 +357,7 @@ pub enum ServerNotice {
     Job {
         id: String,
     },
+    Review {
+        id: String,
+    },
 }

@@ -200,6 +200,7 @@ impl Desk {
                 }
             }
             ServerNotice::Job { .. } => self.link.jobs(),
+            ServerNotice::Review { .. } => refresh_reviews(&self.link),
             ServerNotice::Service {
                 id,
                 name,
@@ -719,6 +720,10 @@ fn apply_service(
     }
 }
 
+fn refresh_reviews(link: &Link) {
+    link.reviews();
+}
+
 fn replace_services(pane: &mut ServicePane, rows: Vec<ServiceStatus>) {
     if pane
         .service_id
@@ -735,7 +740,9 @@ fn replace_services(pane: &mut ServicePane, rows: Vec<ServiceStatus>) {
 mod tests {
     use mancer_protocol::{ServiceStatus, ThreadRow};
 
-    use super::{apply_service, is_marker, keep_titles, real_title, replace_services};
+    use super::{
+        apply_service, is_marker, keep_titles, real_title, refresh_reviews, replace_services,
+    };
     use crate::session::{Command, Link};
 
     #[test]
@@ -779,6 +786,19 @@ mod tests {
         replace_services(&mut pane, Vec::new());
         if pane.service_id.is_some() || !pane.service_logs.is_empty() || !pane.services.is_empty() {
             panic!("a removed service stayed open");
+        }
+    }
+
+    #[test]
+    fn a_review_notice_reloads_the_list() {
+        let (link, rx) = Link::pair();
+        refresh_reviews(&link);
+        let commands: Vec<Command> = rx.try_iter().collect();
+        if !commands
+            .iter()
+            .any(|command| matches!(command, Command::Reviews))
+        {
+            panic!("the desk kept the old review list");
         }
     }
 

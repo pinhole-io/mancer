@@ -105,6 +105,7 @@ pub(crate) enum Command {
     ReviewDiff(String),
     ReviewAccept(String),
     ReviewToss(String),
+    Reviews,
     Jobs,
     JobRun(String),
     JobPause(String),
@@ -215,6 +216,10 @@ impl Link {
 
     pub(crate) fn review_toss(&self, id: String) {
         let _ = self.commands.send(Command::ReviewToss(id));
+    }
+
+    pub(crate) fn reviews(&self) {
+        let _ = self.commands.send(Command::Reviews);
     }
 
     pub(crate) fn jobs(&self) {
@@ -524,6 +529,13 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
                 Err(error) => Note::CallFailed(error.to_string()),
             },
             Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::Reviews => match client.reviews(&session) {
+            Ok(rows) => Note::Reviews(rows),
+            Err(error) => Note::ReviewFailed {
+                id: String::new(),
+                message: error.to_string(),
+            },
         },
         Command::ReviewToss(id) => match client.review_toss(&session, &id) {
             Ok(()) => match client.reviews(&session) {

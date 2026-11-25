@@ -150,6 +150,18 @@ mod tests {
         assert!(parsed.get("id").is_none());
         assert_eq!(parsed["params"]["type"], "permission_requested");
         assert_eq!(parsed["params"]["request"]["kind"], "execute");
+        let review = ServerNotice::Review {
+            id: "abc".to_string(),
+        };
+        let bytes = encode_event(&review)?;
+        match crate::codec::decode_server_line(&bytes)? {
+            crate::codec::ServerLine::Event(ServerNotice::Review { id }) if id == "abc" => {}
+            other => {
+                return Err(ProtocolError::Message(format!(
+                    "review event did not round-trip: {other:?}"
+                )));
+            }
+        }
         Ok(())
     }
 }

@@ -15,6 +15,7 @@ pub struct FireReport {
     pub message: String,
     pub prompt: String,
     pub emits: Vec<String>,
+    pub worktree: bool,
 }
 
 struct FireState {
@@ -216,11 +217,13 @@ pub fn fire(lua: &Lua, name: &str, event: &str, service: &str) -> mlua::Result<F
         .as_ref()
         .map(|session| session.prompt.clone())
         .unwrap_or_default();
+    let worktree = session.as_ref().is_some_and(|session| session.worktree);
     Ok(FireReport {
         result: result_text(session.as_ref(), &notes),
         message: message_text(session.as_ref(), &notes),
         prompt,
         emits,
+        worktree,
     })
 }
 
