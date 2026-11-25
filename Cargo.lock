@@ -3172,6 +3172,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "futures-util",
+ "harn-lua",
  "harn-protocol",
  "harn-sandbox",
  "imagesize 0.14.0",
@@ -3192,6 +3193,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "harn-lua"
+version = "0.1.0"
+dependencies = [
+ "mlua",
+ "regex",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
