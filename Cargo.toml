@@ -44,3 +44,6 @@ unwrap_used = "warn"
 # xattr 0.2.3 reads `libc::ENOATTR`. Current libc does not define that name on Linux.
 [patch.crates-io]
 xattr = { path = "third_party/xattr" }
+
+[patch."https://github.com/pinhole-io/superglue"]
+superglue = { path = "../superglue" }
