@@ -3181,6 +3181,7 @@ dependencies = [
  "prost",
  "reqwest",
  "rrule",
+ "secrecy 0.10.3",
  "serde",
  "serde_json",
  "superglue",
