@@ -40,6 +40,7 @@ pub(super) struct State {
     pub(super) reply_thread: String,
     pub(super) open_agent: String,
     pub(super) open_thread: String,
+    pub(super) open_folder: PathBuf,
     pub(super) open_seq: u64,
 }
 
@@ -48,7 +49,7 @@ pub(super) struct Writer {
     pub(super) stream: UnixStream,
 }
 
-pub(super) struct Hub {
+pub(crate) struct Hub {
     pub(super) writer: Mutex<Option<Writer>>,
     pub(super) state: Mutex<State>,
     pub(super) turn: Mutex<Option<JoinHandle<()>>>,
@@ -59,7 +60,7 @@ pub(super) struct Hub {
 }
 
 impl Hub {
-    pub(super) fn new(project: PathBuf, titles: Arc<crate::titles::Titles>) -> Self {
+    pub(crate) fn new(project: PathBuf, titles: Arc<crate::titles::Titles>) -> Self {
         Self {
             writer: Mutex::new(None),
             state: Mutex::new(State {
@@ -70,6 +71,7 @@ impl Hub {
                 reply_thread: String::new(),
                 open_agent: String::new(),
                 open_thread: String::new(),
+                open_folder: project.clone(),
                 open_seq: 0,
             }),
             titles,
@@ -259,11 +261,24 @@ impl Hub {
         state.open_seq
     }
 
-    pub(super) fn finish_open(&self, seq: u64, agent: String, thread: String) {
+    pub(super) fn finish_open(&self, seq: u64, agent: String, thread: String, folder: PathBuf) {
         let mut state = lock(&self.state);
         if state.open_seq == seq {
             state.open_agent = agent;
             state.open_thread = thread;
+            if folder.is_dir() {
+                state.open_folder = folder;
+            }
+        }
+    }
+
+    /// The folder the open thread uses. File and terminal calls stay inside it.
+    pub(super) fn workspace_root(&self) -> PathBuf {
+        let state = lock(&self.state);
+        if state.open_folder.as_os_str().is_empty() {
+            self.project.clone()
+        } else {
+            state.open_folder.clone()
         }
     }
 
@@ -357,7 +372,7 @@ impl Hub {
         }
     }
 
-    pub(super) fn send_event(&self, notice: ServerNotice) {
+    pub(crate) fn send_event(&self, notice: ServerNotice) {
         if let Ok(bytes) = encode_event(&notice) {
             self.write(&bytes);
         }

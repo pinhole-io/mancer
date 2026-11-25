@@ -16,6 +16,8 @@ mancer-protocol.workspace = true
 mancer-schedule.workspace = true
 mancer-services.workspace = true
 porque = { path = "../../../porque", default-features = false, features = ["qdrant", "server"] }
+base64 = "0.22"
+portable-pty = "0.9"
 serde_json.workspace = true
 superglue = { path = "../../../superglue", default-features = false, features = ["mcp"] }
 thiserror.workspace = true

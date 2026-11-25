@@ -20,6 +20,7 @@ use tokio::runtime::Handle;
 use crate::agents::{self, Roster};
 use crate::jobs::JobHost;
 use crate::services::{self, ServiceHost};
+use crate::terminal::TerminalHost;
 use crate::{DaemonError, Settings};
 
 use super::dispatch::*;
@@ -130,6 +131,7 @@ pub(super) async fn listen(
             return Err(DaemonError::Message(error));
         }
     };
+    let terminals = Arc::new(TerminalHost::new(Arc::clone(&hub)));
     let turn_runtime = Handle::current();
     let sessions = Arc::new(McpSessions {
         roster: Arc::clone(&roster),
@@ -171,6 +173,7 @@ pub(super) async fn listen(
         porque: &porque,
         services: &services,
         jobs: &jobs,
+        terminals: &terminals,
         turn_runtime: &turn_runtime,
     };
     let tick_stop = Arc::clone(&stop);
@@ -181,6 +184,7 @@ pub(super) async fn listen(
     let tick_porque = porque.clone();
     let tick_services = Arc::clone(&services);
     let tick_jobs = Arc::clone(&jobs);
+    let tick_terminals = Arc::clone(&terminals);
     let tick_runtime = turn_runtime.clone();
     let ticker = std::thread::Builder::new()
         .name("mancer-tick".to_string())
@@ -195,6 +199,7 @@ pub(super) async fn listen(
                     porque: &tick_porque,
                     services: &tick_services,
                     jobs: &tick_jobs,
+                    terminals: &tick_terminals,
                     turn_runtime: &tick_runtime,
                 };
                 publish_services(&parts);
@@ -205,6 +210,7 @@ pub(super) async fn listen(
             source,
         })?;
     accept_loop(&listener, &stop, &parts);
+    terminals.shutdown_all();
     let _ = ticker.join();
     stop.store(true, Ordering::Relaxed);
     let _ = UnixStream::connect(&mcp_path);
@@ -263,6 +269,7 @@ pub(super) struct Loop<'a> {
     pub(super) porque: &'a Option<Arc<TurnEngine>>,
     pub(super) services: &'a Arc<ServiceHost>,
     pub(super) jobs: &'a Arc<JobHost>,
+    pub(super) terminals: &'a Arc<TerminalHost>,
     pub(super) turn_runtime: &'a Handle,
 }
 
@@ -275,6 +282,7 @@ pub(super) fn accept_loop(listener: &UnixListener, stop: &AtomicBool, parts: &Lo
                     break;
                 }
                 serve_stream(stream, stop, parts);
+                parts.terminals.shutdown_all();
                 hub.deny_pending();
                 hub.join_turn();
             }

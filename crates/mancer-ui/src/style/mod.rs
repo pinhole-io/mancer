@@ -194,6 +194,68 @@ pub fn deny_pressed() -> Rgba {
     rgb(0x5e2c2c)
 }
 
+/// Syntax keyword.
+pub fn syntax_keyword() -> Rgba {
+    rgb(0xc4b5fd)
+}
+
+/// Syntax function or method.
+pub fn syntax_function() -> Rgba {
+    rgb(0x93c5fd)
+}
+
+/// Syntax type name.
+pub fn syntax_type() -> Rgba {
+    rgb(0x67e8f9)
+}
+
+/// Syntax string.
+pub fn syntax_string() -> Rgba {
+    rgb(0x86efac)
+}
+
+/// Syntax comment.
+pub fn syntax_comment() -> Rgba {
+    rgb(0x71717a)
+}
+
+/// Syntax number.
+pub fn syntax_number() -> Rgba {
+    rgb(0xfcd34d)
+}
+
+/// One of the 16 ANSI colors on the dark window.
+pub fn ansi16(index: u8) -> Rgba {
+    const COLORS: [u32; 16] = [
+        0x18181b, 0xf0b4b4, 0x86efac, 0xfcd34d, 0x93c5fd, 0xd8b4fe, 0x67e8f9, 0xe4e4e7, 0x71717a,
+        0xfca5a5, 0x4ade80, 0xfde68a, 0xbfdbfe, 0xe9d5ff, 0xa5f3fc, 0xfafafa,
+    ];
+    rgb(COLORS[usize::from(index.min(15))])
+}
+
+/// A 256-color index, including the ANSI cube and the gray ramp.
+pub fn ansi256(index: u8) -> Rgba {
+    if index < 16 {
+        return ansi16(index);
+    }
+    if index >= 232 {
+        let level = 8 + u32::from(index - 232) * 10;
+        return rgb((level << 16) | (level << 8) | level);
+    }
+    let cube = index - 16;
+    let red = cube / 36;
+    let green = (cube % 36) / 6;
+    let blue = cube % 6;
+    let step = |part: u8| {
+        if part == 0 {
+            0
+        } else {
+            55 + 40 * u32::from(part)
+        }
+    };
+    rgb((step(red) << 16) | (step(green) << 8) | step(blue))
+}
+
 /// Hairline under the pointer.
 pub fn border_hover() -> Rgba {
     rgb(0x45454f)

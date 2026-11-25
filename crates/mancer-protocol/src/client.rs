@@ -13,15 +13,17 @@ use serde_json::{Value, json};
 use crate::codec::{ServerLine, decode_server_line, encode_request, read_frame, write_frame};
 use crate::error::ProtocolError;
 use crate::message::{
-    AgentConfig, AgentSection, Decision, JobList, JobSave, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
-    METHOD_DECIDE, METHOD_DELETE, METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE,
+    AgentConfig, AgentSection, Decision, FsFile, FsListing, FsWritten, JobList, JobSave,
+    METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_FS_LIST,
+    METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE,
     METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
     METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
     METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
     METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
+    METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE,
     METHOD_THINKING, METHOD_THREADS, ModelList, OpenedThread, PathList, RequestId, ReviewDiff,
     ReviewList, ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId,
-    ThreadList, ThreadRow,
+    TerminalOpened, ThreadList, ThreadRow,
 };
 
 enum Pending {
@@ -364,6 +366,110 @@ impl Client {
         Ok(())
     }
 
+    /// List one directory under the active thread folder.
+    pub fn fs_list(&self, session: &SessionId, path: &str) -> Result<FsListing, ProtocolError> {
+        let value = self.call(
+            METHOD_FS_LIST,
+            json!({ "session_id": session.as_str(), "path": path }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    /// Read one text file under the active thread folder.
+    pub fn fs_read(&self, session: &SessionId, path: &str) -> Result<FsFile, ProtocolError> {
+        let value = self.call(
+            METHOD_FS_READ,
+            json!({ "session_id": session.as_str(), "path": path }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    /// Write one text file. `expected_version` rejects a stale editor.
+    pub fn fs_write(
+        &self,
+        session: &SessionId,
+        path: &str,
+        text: &str,
+        expected_version: Option<&str>,
+    ) -> Result<FsWritten, ProtocolError> {
+        let mut params = json!({
+            "session_id": session.as_str(),
+            "path": path,
+            "text": text,
+        });
+        if let Some(version) = expected_version {
+            params["expected_version"] = json!(version);
+        }
+        let value = self.call(METHOD_FS_WRITE, params)?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    /// Start a shell in the active thread folder.
+    pub fn terminal_open(
+        &self,
+        session: &SessionId,
+        cols: u16,
+        rows: u16,
+    ) -> Result<TerminalOpened, ProtocolError> {
+        let value = self.call(
+            METHOD_TERMINAL_OPEN,
+            json!({ "session_id": session.as_str(), "cols": cols, "rows": rows }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    /// Send bytes to a live terminal. The frame carries base64.
+    pub fn terminal_write(
+        &self,
+        session: &SessionId,
+        terminal_id: &str,
+        data: &[u8],
+    ) -> Result<(), ProtocolError> {
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data);
+        self.call(
+            METHOD_TERMINAL_WRITE,
+            json!({
+                "session_id": session.as_str(),
+                "terminal_id": terminal_id,
+                "data": encoded,
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// Resize a live terminal.
+    pub fn terminal_resize(
+        &self,
+        session: &SessionId,
+        terminal_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_TERMINAL_RESIZE,
+            json!({
+                "session_id": session.as_str(),
+                "terminal_id": terminal_id,
+                "cols": cols,
+                "rows": rows,
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// Stop a live terminal.
+    pub fn terminal_close(
+        &self,
+        session: &SessionId,
+        terminal_id: &str,
+    ) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_TERMINAL_CLOSE,
+            json!({ "session_id": session.as_str(), "terminal_id": terminal_id }),
+        )?;
+        Ok(())
+    }
+
     pub fn job_remove(&self, session: &SessionId, id: &str) -> Result<(), ProtocolError> {
         self.call(
             METHOD_JOB_REMOVE,
@@ -633,7 +739,14 @@ mod tests {
                 | ClientFrame::JobSave { id, .. }
                 | ClientFrame::JobRemove { id, .. }
                 | ClientFrame::ConfigGet { id, .. }
-                | ClientFrame::ConfigSet { id, .. } => {
+                | ClientFrame::ConfigSet { id, .. }
+                | ClientFrame::FsList { id, .. }
+                | ClientFrame::FsRead { id, .. }
+                | ClientFrame::FsWrite { id, .. }
+                | ClientFrame::TerminalOpen { id, .. }
+                | ClientFrame::TerminalWrite { id, .. }
+                | ClientFrame::TerminalResize { id, .. }
+                | ClientFrame::TerminalClose { id, .. } => {
                     write_frame(
                         &mut write,
                         &encode_error(Some(id), CODE_METHOD, "unknown method")?,

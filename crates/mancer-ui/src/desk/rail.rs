@@ -27,16 +27,26 @@ pub(super) struct RailSide<'a> {
     pub(super) jobs: JobView<'a>,
 }
 
+pub(super) struct RailList<'a> {
+    pub(super) rows: &'a [ThreadRow],
+    pub(super) active: &'a str,
+    pub(super) active_agent: &'a str,
+    pub(super) working: Option<(&'a str, &'a str, u8)>,
+}
+
 pub(super) fn rail(
     cx: &mut Context<Desk>,
-    rows: &[ThreadRow],
-    active: &str,
-    active_agent: &str,
-    working: Option<(&str, &str, u8)>,
+    list: RailList<'_>,
     search: Entity<Composer>,
     width: f32,
     side: RailSide<'_>,
 ) -> impl IntoElement {
+    let RailList {
+        rows,
+        active,
+        active_agent,
+        working,
+    } = list;
     let RailSide {
         services,
         reviews,

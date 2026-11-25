@@ -8,9 +8,11 @@ use mancer_protocol::{
 };
 
 use crate::agents::{self};
+use crate::fs::{self, FsOp};
 use crate::jobs::{JobDraft, JobHost, JobOp};
 use crate::review::{self, ReviewOp};
 use crate::services::{self, ServiceHost, ServiceOp};
+use crate::terminal::TerminalHost;
 
 use super::desk::*;
 use super::hub::*;
@@ -120,6 +122,7 @@ pub(super) fn dispatch(bytes: &[u8], parts: &Loop<'_>) {
         porque,
         services,
         jobs,
+        terminals,
         turn_runtime,
     } = *parts;
     match decode_client_frame(bytes) {
@@ -388,7 +391,154 @@ pub(super) fn dispatch(bytes: &[u8], parts: &Loop<'_>) {
             session_id,
             review_id,
         } => review_call(hub, id, &session_id, ReviewOp::Toss(review_id)),
+        ClientFrame::FsList {
+            id,
+            session_id,
+            path,
+        } => {
+            fs_call(hub, id, &session_id, FsOp::List(path));
+        }
+        ClientFrame::FsRead {
+            id,
+            session_id,
+            path,
+        } => {
+            fs_call(hub, id, &session_id, FsOp::Read(path));
+        }
+        ClientFrame::FsWrite {
+            id,
+            session_id,
+            path,
+            text,
+            expected_version,
+        } => fs_call(
+            hub,
+            id,
+            &session_id,
+            FsOp::Write {
+                path,
+                text,
+                expected_version,
+            },
+        ),
+        ClientFrame::TerminalOpen {
+            id,
+            session_id,
+            cols,
+            rows,
+        } => terminal_call(
+            hub,
+            id,
+            &session_id,
+            terminals,
+            TerminalCall::Open { cols, rows },
+        ),
+        ClientFrame::TerminalWrite {
+            id,
+            session_id,
+            terminal_id,
+            data,
+        } => terminal_call(
+            hub,
+            id,
+            &session_id,
+            terminals,
+            TerminalCall::Write { terminal_id, data },
+        ),
+        ClientFrame::TerminalResize {
+            id,
+            session_id,
+            terminal_id,
+            cols,
+            rows,
+        } => terminal_call(
+            hub,
+            id,
+            &session_id,
+            terminals,
+            TerminalCall::Resize {
+                terminal_id,
+                cols,
+                rows,
+            },
+        ),
+        ClientFrame::TerminalClose {
+            id,
+            session_id,
+            terminal_id,
+        } => terminal_call(
+            hub,
+            id,
+            &session_id,
+            terminals,
+            TerminalCall::Close { terminal_id },
+        ),
         ClientFrame::Reject { id, code, message } => hub.send_error(id, code, &message),
+    }
+}
+
+enum TerminalCall {
+    Open {
+        cols: u16,
+        rows: u16,
+    },
+    Write {
+        terminal_id: String,
+        data: Vec<u8>,
+    },
+    Resize {
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    Close {
+        terminal_id: String,
+    },
+}
+
+fn fs_call(hub: &Arc<Hub>, id: u64, session: &SessionId, op: FsOp) {
+    if let Err((code, message)) = hub.ready(session, false) {
+        hub.send_error(Some(id), code, message);
+        return;
+    }
+    let root = hub.workspace_root();
+    let worker = Arc::clone(hub);
+    let spawned = std::thread::Builder::new()
+        .name("mancer-fs".to_string())
+        .spawn(move || match fs::run(&root, op) {
+            Ok(value) => worker.send_result(id, &value),
+            Err(message) => worker.send_error(Some(id), CODE_INTERNAL, &message),
+        });
+    if spawned.is_err() {
+        hub.send_error(Some(id), CODE_TURN, "the file call failed");
+    }
+}
+
+fn terminal_call(
+    hub: &Arc<Hub>,
+    id: u64,
+    session: &SessionId,
+    terminals: &Arc<TerminalHost>,
+    call: TerminalCall,
+) {
+    if let Err((code, message)) = hub.ready(session, false) {
+        hub.send_error(Some(id), code, message);
+        return;
+    }
+    let root = hub.workspace_root();
+    let result = match call {
+        TerminalCall::Open { cols, rows } => terminals.open(&root, cols, rows),
+        TerminalCall::Write { terminal_id, data } => terminals.write(&terminal_id, &data),
+        TerminalCall::Resize {
+            terminal_id,
+            cols,
+            rows,
+        } => terminals.resize(&terminal_id, cols, rows),
+        TerminalCall::Close { terminal_id } => terminals.close(&terminal_id),
+    };
+    match result {
+        Ok(value) => hub.send_result(id, &value),
+        Err(message) => hub.send_error(Some(id), CODE_INTERNAL, &message),
     }
 }
 

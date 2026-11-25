@@ -7,6 +7,7 @@ mod mcp_sessions;
 mod socket;
 mod turn;
 
+pub(crate) use hub::Hub;
 pub(crate) use socket::serve;
 
 #[cfg(test)]
@@ -174,13 +175,28 @@ mod tests {
         );
         let first = hub.begin_open();
         let second = hub.begin_open();
-        hub.finish_open(first, "harn".to_string(), "t1".to_string());
+        hub.finish_open(
+            first,
+            "harn".to_string(),
+            "t1".to_string(),
+            PathBuf::from("/tmp"),
+        );
         assert!(hub.open_agent().is_empty());
         assert!(hub.open_thread().is_empty());
-        hub.finish_open(second, "claude-code".to_string(), "t2".to_string());
+        hub.finish_open(
+            second,
+            "claude-code".to_string(),
+            "t2".to_string(),
+            PathBuf::from("/tmp"),
+        );
         assert_eq!(hub.open_agent(), "claude-code");
         assert_eq!(hub.open_thread(), "t2");
-        hub.finish_open(first, "harn".to_string(), "t1".to_string());
+        hub.finish_open(
+            first,
+            "harn".to_string(),
+            "t1".to_string(),
+            PathBuf::from("/tmp"),
+        );
         assert_eq!(hub.open_agent(), "claude-code");
         assert_eq!(hub.open_thread(), "t2");
     }

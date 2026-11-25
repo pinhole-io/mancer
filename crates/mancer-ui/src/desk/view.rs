@@ -1,6 +1,8 @@
 //! The desk surface.
 
-use gpui::{Context, DragMoveEvent, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, DragMoveEvent, Entity, SharedString, Window, div, prelude::*, px};
+
+use crate::workspace::{TerminalView, file_tree};
 use mancer_protocol::{Decision, ThreadRow};
 
 use crate::style;
@@ -9,7 +11,7 @@ use super::pane::{
     PanelState, agent_start, center_row, input_panel, menu_hits, rail_width_at, shown_levels,
     thread_column, thread_head,
 };
-use super::rail::{JobView, RailSide, ReviewView, ServiceView, rail, resize_handle};
+use super::rail::{JobView, RailList, RailSide, ReviewView, ServiceView, rail, resize_handle};
 use super::schedule::{job_modal, runs_modal};
 use super::settings::{self, Pane};
 use super::transcript::{
@@ -65,7 +67,14 @@ impl Render for Desk {
             .h_full()
             .flex()
             .flex_col()
-            .child(thread_head(cx, title, self.pane, agents));
+            .child(thread_head(
+                cx,
+                title,
+                self.pane,
+                agents,
+                self.code_open,
+                self.terminal_open,
+            ));
         if self.pane == Pane::Settings {
             main = main.child(settings::view(
                 cx,
@@ -231,6 +240,11 @@ impl Render for Desk {
                     },
                 ));
             }
+            if self.terminal_open && !self.code_open {
+                main = main
+                    .child(terminal_handle())
+                    .child(terminal_slot(self.terminal.clone(), self.terminal_height));
+            }
         }
         let body = div()
             .flex_1()
@@ -239,12 +253,14 @@ impl Render for Desk {
             .flex_row()
             .child(rail(
                 cx,
-                &listed,
-                &active,
-                &active_agent,
-                working
-                    .as_ref()
-                    .map(|(agent, id, phase)| (agent.as_str(), id.as_str(), *phase)),
+                RailList {
+                    rows: &listed,
+                    active: &active,
+                    active_agent: &active_agent,
+                    working: working
+                        .as_ref()
+                        .map(|(agent, id, phase)| (agent.as_str(), id.as_str(), *phase)),
+                },
                 self.search.clone(),
                 self.rail_width,
                 RailSide {
@@ -267,6 +283,12 @@ impl Render for Desk {
             ))
             .child(resize_handle())
             .child(main);
+        let show_code = self.code_open && self.pane != Pane::Settings;
+        let body = if show_code {
+            body.child(column_handle()).child(code_column(cx, self))
+        } else {
+            body
+        };
         let mut root = div()
             .relative()
             .size_full()
@@ -279,6 +301,33 @@ impl Render for Desk {
                 desk.rail_width = rail_width_at(f32::from(event.event.position.x));
                 cx.notify();
             }))
+            .on_drag_move(
+                cx.listener(|desk, event: &DragMoveEvent<WorkspaceDrag>, window, cx| {
+                    let width = f32::from(window.viewport_size().width);
+                    let x = f32::from(event.event.position.x);
+                    desk.workspace_width = (width - x).clamp(320., 1100.);
+                    cx.notify();
+                }),
+            )
+            .on_drag_move(
+                cx.listener(|desk, event: &DragMoveEvent<TreeDrag>, window, cx| {
+                    let width = f32::from(window.viewport_size().width);
+                    let x = f32::from(event.event.position.x);
+                    let start = width - desk.workspace_width;
+                    desk.tree_width = (x - start).clamp(140., 480.);
+                    cx.notify();
+                }),
+            )
+            .on_drag_move(
+                cx.listener(|desk, event: &DragMoveEvent<TerminalDrag>, window, cx| {
+                    let height = f32::from(window.viewport_size().height);
+                    let y = f32::from(event.event.position.y);
+                    desk.terminal_height = (height - y).clamp(100., 640.);
+                    cx.notify();
+                }),
+            )
+            .on_action(cx.listener(Desk::toggle_code))
+            .on_action(cx.listener(Desk::toggle_terminal))
             .child(body);
         if let Some(form) = self.schedule.job_form.as_ref() {
             root = root.child(job_modal(cx, form, &self.schedule.job_fields));
@@ -288,4 +337,85 @@ impl Render for Desk {
         }
         root
     }
+}
+
+fn split_col(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w(style::gutter())
+        .h_full()
+        .flex_shrink_0()
+        .cursor_col_resize()
+        .bg(style::border())
+        .hover(|bar| bar.bg(style::focus_border()))
+}
+
+fn split_row(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(style::gutter())
+        .w_full()
+        .flex_shrink_0()
+        .cursor_row_resize()
+        .bg(style::border())
+        .hover(|bar| bar.bg(style::focus_border()))
+}
+
+fn column_handle() -> impl IntoElement {
+    split_col("workspace-resize").on_drag(WorkspaceDrag, |_: &WorkspaceDrag, _, _, cx| {
+        cx.new(|_| DragGhost)
+    })
+}
+
+fn terminal_handle() -> impl IntoElement {
+    split_row("terminal-resize").on_drag(TerminalDrag, |_: &TerminalDrag, _, _, cx| {
+        cx.new(|_| DragGhost)
+    })
+}
+
+fn terminal_slot(terminal: Entity<TerminalView>, height: f32) -> gpui::Div {
+    div().h(px(height)).min_h(px(80.)).w_full().child(terminal)
+}
+
+fn code_column(cx: &mut Context<Desk>, desk: &Desk) -> gpui::Div {
+    let file_open = desk.editor.read(cx).has_file();
+    let tree_width = if file_open {
+        desk.tree_width
+    } else {
+        desk.workspace_width
+    };
+    let mut top = div()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .flex_row()
+        .child(file_tree(cx, &desk.tree, tree_width));
+    if file_open {
+        top = top
+            .child(
+                split_col("tree-resize")
+                    .on_drag(TreeDrag, |_: &TreeDrag, _, _, cx| cx.new(|_| DragGhost)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .child(desk.editor.clone()),
+            );
+    }
+    let mut column = div()
+        .w(px(desk.workspace_width))
+        .h_full()
+        .min_h(px(0.))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .child(top);
+    if desk.terminal_open {
+        column = column
+            .child(terminal_handle())
+            .child(terminal_slot(desk.terminal.clone(), desk.terminal_height));
+    }
+    column
 }

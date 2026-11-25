@@ -8,6 +8,7 @@ license = "MIT"
 description = "Shared types and the local Mancer socket client"
 
 [dependencies]
+base64 = "0.22"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -25,17 +25,22 @@ pub use memory::{
     strip_system, wrap_system,
 };
 pub use message::{
-    AgentConfig, AgentSection, Decision, JobList, JobRun, JobSave, JobStatus, LineRole,
-    MAX_AGENT_ARG_BYTES, MAX_AGENT_ARGS, MAX_AGENTS, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
-    METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_JOB_LIST, METHOD_JOB_PAUSE,
+    AgentConfig, AgentSection, Decision, FsEntry, FsEntryKind, FsFile, FsListing, FsWritten,
+    JobList, JobRun, JobSave, JobStatus, LineRole, MAX_AGENT_ARG_BYTES, MAX_AGENT_ARGS, MAX_AGENTS,
+    MAX_FS_BYTES, MAX_FS_PATH, MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, MAX_TERMINAL_WRITE,
+    METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT,
+    METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_LIST, METHOD_JOB_PAUSE,
     METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL,
     METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
     METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST,
     METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
-    METHOD_SERVICE_STOP, METHOD_START, METHOD_THINKING, METHOD_THREADS, MemoryMarker, ModelList,
-    OpenedThread, PathList, PermissionRequest, RequestId, ReviewDiff, ReviewList, ReviewRow,
-    ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId, ThreadList, ThreadRow,
-    ToolKind, TranscriptLine, agent_name_from_program, valid_agent_name, valid_agent_word,
+    METHOD_SERVICE_STOP, METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN,
+    METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREADS,
+    MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS, MemoryMarker, ModelList, OpenedThread, PathList,
+    PermissionRequest, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList,
+    ServiceLogs, ServiceStatus, SessionId, TerminalOpened, ThreadList, ThreadRow, ToolKind,
+    TranscriptLine, agent_name_from_program, valid_agent_name, valid_agent_word,
+    valid_terminal_grid, valid_terminal_id, valid_workspace_path,
 };
 pub use schedule::{
     ScheduleLabel, daily_label, every_label, hourly_label, rate_label, read_schedule_label,
@@ -122,6 +127,13 @@ mod tests {
             METHOD_JOB_REMOVE,
             METHOD_CONFIG_GET,
             METHOD_CONFIG_SET,
+            METHOD_FS_LIST,
+            METHOD_FS_READ,
+            METHOD_FS_WRITE,
+            METHOD_TERMINAL_OPEN,
+            METHOD_TERMINAL_WRITE,
+            METHOD_TERMINAL_RESIZE,
+            METHOD_TERMINAL_CLOSE,
             METHOD_EVENT,
         ];
         for method in methods {

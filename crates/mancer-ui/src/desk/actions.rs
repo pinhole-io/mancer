@@ -1,6 +1,8 @@
 //! Desk actions for the prompt, the menus, and the side lists.
 
 use gpui::{Context, Entity, ScrollHandle, Window};
+
+use crate::workspace::{CodeEditor, FileTree, TerminalView};
 use mancer_protocol::{AgentConfig, Decision, JobList, JobSave, JobStatus};
 
 use crate::composer::Composer;
@@ -20,7 +22,10 @@ impl Desk {
         menu_search: Entity<Composer>,
         job_fields: JobFields,
         link: Link,
+        cx: &mut Context<Self>,
     ) -> Self {
+        let editor = cx.new(CodeEditor::new);
+        let terminal = cx.new(TerminalView::new);
         Self {
             composer,
             search,
@@ -103,6 +108,14 @@ impl Desk {
             } else {
                 Pane::Chat
             },
+            code_open: false,
+            terminal_open: false,
+            workspace_width: 640.,
+            tree_width: 220.,
+            terminal_height: 220.,
+            tree: FileTree::default(),
+            editor,
+            terminal,
         }
     }
 
@@ -552,15 +565,14 @@ impl Desk {
             AgentChoice::Retarget { retire } => {
                 self.thread.chosen = true;
                 self.start_error.clear();
-                if let Some((agent, id)) = retire.as_ref() {
-                    if let Some(row) = self
+                if let Some((agent, id)) = retire.as_ref()
+                    && let Some(row) = self
                         .thread
                         .threads
                         .iter_mut()
                         .find(|row| row.agent == *agent && row.id == *id)
-                    {
-                        row.agent = name.clone();
-                    }
+                {
+                    row.agent = name.clone();
                 }
                 self.thread.agent = name.clone();
                 self.picking = true;

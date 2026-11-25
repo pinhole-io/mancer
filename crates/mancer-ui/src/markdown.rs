@@ -142,7 +142,7 @@ fn rich(source: &str) -> impl IntoElement {
         }
         any = true;
         for word in wrap_words(&text) {
-            row = row.child(styled_run(&word, style.clone()));
+            row = row.child(styled_run(&word, style));
         }
     }
     if !any {

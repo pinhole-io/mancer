@@ -178,18 +178,64 @@ pub(crate) fn require_allow(
     {
         Outcome::Allow => Ok(()),
         Outcome::Deny => Err("permission required".to_string()),
-        Outcome::Ask => match sessions.ask_permission(permission_ask(kind, command, paths)) {
-            Decision::Allow => Ok(()),
-            Decision::Deny => Err("permission required".to_string()),
-        },
+        Outcome::Ask => ask_for(sessions, kind, command, command, paths),
     }
 }
 
-fn permission_ask(kind: ToolKind, command: Option<&str>, paths: &[PathBuf]) -> PermissionAsk {
+/// The shell command can be `Deny` on its own. `Allow` here does not skip the action prompt.
+fn shell_not_denied(lua: &Runtime, project: &std::path::Path, run: &str) -> Result<(), String> {
+    let _ = lua.reload_if_changed();
+    match lua
+        .decide(ToolKind::Execute, Some(run), &[], project)
+        .map_err(|error| error.to_string())?
+    {
+        Outcome::Deny => Err("permission required".to_string()),
+        Outcome::Allow | Outcome::Ask => Ok(()),
+    }
+}
+
+fn require_named(
+    sessions: &dyn SessionDesk,
+    lua: &Runtime,
+    project: &std::path::Path,
+    action: &str,
+    shown: &str,
+) -> Result<(), String> {
+    let _ = lua.reload_if_changed();
+    match lua
+        .decide(ToolKind::Execute, Some(action), &[], project)
+        .map_err(|error| error.to_string())?
+    {
+        Outcome::Allow => Ok(()),
+        Outcome::Deny => Err("permission required".to_string()),
+        Outcome::Ask => ask_for(sessions, ToolKind::Execute, Some(action), Some(shown), &[]),
+    }
+}
+
+fn ask_for(
+    sessions: &dyn SessionDesk,
+    kind: ToolKind,
+    command: Option<&str>,
+    shown: Option<&str>,
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    match sessions.ask_permission(permission_ask(kind, command, shown, paths)) {
+        Decision::Allow => Ok(()),
+        Decision::Deny => Err("permission required".to_string()),
+    }
+}
+
+fn permission_ask(
+    kind: ToolKind,
+    command: Option<&str>,
+    shown: Option<&str>,
+    paths: &[PathBuf],
+) -> PermissionAsk {
+    let label = shown.or(command).unwrap_or("mcp");
     PermissionAsk {
-        title: command.unwrap_or("mcp").to_string(),
+        title: label.to_string(),
         kind,
-        command: command.map(str::to_string),
+        command: Some(label.to_string()),
         paths: paths
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
@@ -340,13 +386,14 @@ fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
             let service = text(args, "name")?;
             let project = text(args, "project")?;
             let run = text(args, "run")?;
-            require_allow(
+            let project_path = std::path::PathBuf::from(&project);
+            shell_not_denied(&parts.lua, &project_path, &run)?;
+            require_named(
                 parts.sessions.as_ref(),
                 &parts.lua,
-                std::path::Path::new(&project),
-                ToolKind::Execute,
-                Some(&run),
-                &[],
+                &project_path,
+                "services.start",
+                &format!("services.start: {run}"),
             )?;
             let result = services::run(
                 &parts.services,
@@ -362,6 +409,14 @@ fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
         }
         "stop" => {
             let id = text(args, "id")?;
+            require_allow(
+                parts.sessions.as_ref(),
+                &parts.lua,
+                &parts.project,
+                ToolKind::Execute,
+                Some("services.stop"),
+                &[],
+            )?;
             wrote(
                 parts,
                 "services.stop",
@@ -449,11 +504,27 @@ fn automation_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
             Ok(serde_json::json!({}))
         }
         "pause" => {
+            require_allow(
+                parts.sessions.as_ref(),
+                &parts.lua,
+                &parts.project,
+                ToolKind::Execute,
+                Some("automations.pause"),
+                &[],
+            )?;
             parts.jobs.pause_all();
             parts.jobs.audit("guard.pause", "all", true)?;
             Ok(serde_json::json!({}))
         }
         "resume" => {
+            require_allow(
+                parts.sessions.as_ref(),
+                &parts.lua,
+                &parts.project,
+                ToolKind::Execute,
+                Some("automations.resume"),
+                &[],
+            )?;
             parts.jobs.resume_all();
             parts.jobs.audit("guard.resume", "all", true)?;
             Ok(serde_json::json!({}))
@@ -650,6 +721,63 @@ mod tests {
     }
 
     #[test]
+    fn stop_pause_resume_and_service_start_ask() {
+        let lua = mancer_lua::Runtime::open(None, Arc::new(InMemoryStore::default())).expect("lua");
+        let jobs = Arc::new(JobHost::open(&lua, None).expect("jobs"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let services = runtime.block_on(async { ServiceHost::new(Supervisor::attach(), None) });
+        let desk = Arc::new(Prompt::deny());
+        let project = std::env::temp_dir();
+        let parts = McpParts {
+            jobs,
+            services,
+            lua: Arc::new(lua),
+            sessions: desk.clone(),
+            project: project.clone(),
+        };
+        let stop = super::service_action(
+            &parts,
+            &serde_json::json!({ "action": "stop", "id": "svc" }),
+        );
+        assert!(stop.is_err());
+        let pause = super::automation_action(&parts, &serde_json::json!({ "action": "pause" }));
+        assert!(pause.is_err());
+        let resume = super::automation_action(&parts, &serde_json::json!({ "action": "resume" }));
+        assert!(resume.is_err());
+        let start = super::service_action(
+            &parts,
+            &serde_json::json!({
+                "action": "start",
+                "name": "hello",
+                "project": project.display().to_string(),
+                "run": "cargo test"
+            }),
+        );
+        assert!(start.is_err());
+        assert_eq!(desk.asks.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            desk.shown.lock().expect("shown").as_str(),
+            "services.start: cargo test"
+        );
+        desk.allow.store(true, Ordering::SeqCst);
+        let before = desk.asks.load(Ordering::SeqCst);
+        let blocked = super::service_action(
+            &parts,
+            &serde_json::json!({
+                "action": "start",
+                "name": "hello",
+                "project": project.display().to_string(),
+                "run": "rm -rf /tmp/mancer-nope"
+            }),
+        );
+        assert!(blocked.is_err());
+        assert_eq!(desk.asks.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
     fn allow_and_deny_skip_the_dialog() {
         let project = std::env::temp_dir();
         let desk = Prompt::deny();
@@ -736,6 +864,7 @@ mod tests {
     struct Prompt {
         asks: AtomicUsize,
         allow: AtomicBool,
+        shown: Mutex<String>,
     }
 
     impl Prompt {
@@ -743,6 +872,7 @@ mod tests {
             Self {
                 asks: AtomicUsize::new(0),
                 allow: AtomicBool::new(false),
+                shown: Mutex::new(String::new()),
             }
         }
     }
@@ -764,6 +894,7 @@ mod tests {
 
         fn ask_permission(&self, ask: PermissionAsk) -> Decision {
             self.asks.fetch_add(1, Ordering::SeqCst);
+            *self.shown.lock().expect("shown") = ask.command.clone().unwrap_or_default();
             assert_eq!(ask.allow_id, "allow");
             assert_eq!(ask.deny_id, "deny");
             if self.allow.load(Ordering::SeqCst) {

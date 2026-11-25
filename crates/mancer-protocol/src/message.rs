@@ -31,6 +31,26 @@ pub const METHOD_JOB_REMOVE: &str = "job/remove";
 pub const METHOD_CONFIG_GET: &str = "config/get";
 pub const METHOD_CONFIG_SET: &str = "config/set";
 pub const METHOD_EVENT: &str = "session/event";
+pub const METHOD_FS_LIST: &str = "fs/list";
+pub const METHOD_FS_READ: &str = "fs/read";
+pub const METHOD_FS_WRITE: &str = "fs/write";
+pub const METHOD_TERMINAL_OPEN: &str = "terminal/open";
+pub const METHOD_TERMINAL_WRITE: &str = "terminal/write";
+pub const METHOD_TERMINAL_RESIZE: &str = "terminal/resize";
+pub const METHOD_TERMINAL_CLOSE: &str = "terminal/close";
+
+/// Most bytes in one workspace path.
+pub const MAX_FS_PATH: usize = 1_024;
+/// Most bytes in one file read or write.
+pub const MAX_FS_BYTES: usize = 512 * 1_024;
+/// Most decoded bytes in one terminal write.
+pub const MAX_TERMINAL_WRITE: usize = 64 * 1_024;
+/// Smallest terminal grid.
+pub const MIN_TERMINAL_COLS: u16 = 2;
+pub const MIN_TERMINAL_ROWS: u16 = 2;
+/// Largest terminal grid.
+pub const MAX_TERMINAL_COLS: u16 = 500;
+pub const MAX_TERMINAL_ROWS: u16 = 200;
 
 /// Most agents one daemon runs at once.
 pub const MAX_AGENTS: usize = 16;
@@ -45,6 +65,30 @@ pub fn valid_agent_name(name: &str) -> bool {
         && name
             .chars()
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+/// A workspace path is relative, has no `.` or `..` segment, and has no NUL.
+pub fn valid_workspace_path(path: &str) -> bool {
+    if path.len() > MAX_FS_PATH || path.contains(['\0', '\n', '\r']) {
+        return false;
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return false;
+    }
+    !path
+        .split(['/', '\\'])
+        .any(|part| part == "." || part == "..")
+}
+
+/// A terminal id is 1–32 ASCII letters or digits.
+pub fn valid_terminal_id(id: &str) -> bool {
+    (1..=32).contains(&id.len()) && id.chars().all(|ch| ch.is_ascii_alphanumeric())
+}
+
+/// A terminal grid stays inside the protocol limits.
+pub fn valid_terminal_grid(cols: u16, rows: u16) -> bool {
+    (MIN_TERMINAL_COLS..=MAX_TERMINAL_COLS).contains(&cols)
+        && (MIN_TERMINAL_ROWS..=MAX_TERMINAL_ROWS).contains(&rows)
 }
 
 /// An argument is 1–256 bytes and has no NUL or newline.
@@ -322,6 +366,53 @@ pub struct JobList {
     pub runs: Vec<JobRun>,
 }
 
+/// A directory entry or a file entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsEntryKind {
+    Dir,
+    File,
+}
+
+/// One row in a directory listing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: FsEntryKind,
+    pub size: u64,
+}
+
+/// A directory under the active thread folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsListing {
+    pub root: String,
+    pub path: String,
+    pub entries: Vec<FsEntry>,
+}
+
+/// A text file and the version the daemon read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsFile {
+    pub path: String,
+    pub text: String,
+    pub version: String,
+}
+
+/// The version written by `fs/write`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsWritten {
+    pub path: String,
+    pub version: String,
+}
+
+/// A live terminal in the active thread folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalOpened {
+    pub terminal_id: String,
+    pub cwd: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerNotice {
@@ -359,5 +450,13 @@ pub enum ServerNotice {
     },
     Review {
         id: String,
+    },
+    TerminalOutput {
+        terminal_id: String,
+        data: String,
+    },
+    TerminalExit {
+        terminal_id: String,
+        code: i32,
     },
 }

@@ -25,6 +25,8 @@ enum Kind {
     ChevronRight,
     Gear,
     Pencil,
+    Code,
+    Terminal,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +92,8 @@ fn kind_for(glyph: &str) -> Option<Kind> {
         "▸" => Some(Kind::ChevronRight),
         "⚙" | "⚙\u{FE0E}" | "⚙\u{FE0F}" => Some(Kind::Gear),
         "✎" => Some(Kind::Pencil),
+        "code" => Some(Kind::Code),
+        "term" => Some(Kind::Terminal),
         _ => None,
     }
 }
@@ -234,6 +238,36 @@ fn raw(kind: Kind) -> (Vec<Shape>, Anchor) {
                 ],
                 hole: false,
             }],
+            Anchor::Bounds,
+        ),
+        Kind::Code => (
+            vec![
+                Shape {
+                    loops: vec![rect(0.18, 0.08, 0.64, 0.84), rect(0.30, 0.24, 0.40, 0.52)],
+                    hole: true,
+                },
+                Shape {
+                    loops: vec![rect(0.36, 0.34, 0.26, 0.08), rect(0.36, 0.50, 0.16, 0.08)],
+                    hole: false,
+                },
+            ],
+            Anchor::Bounds,
+        ),
+        Kind::Terminal => (
+            vec![
+                Shape {
+                    loops: vec![rect(0.08, 0.18, 0.84, 0.64), rect(0.20, 0.30, 0.60, 0.40)],
+                    hole: true,
+                },
+                Shape {
+                    loops: vec![
+                        thick((0.30, 0.40), (0.40, 0.50), 0.08),
+                        thick((0.40, 0.50), (0.30, 0.60), 0.08),
+                        rect(0.46, 0.54, 0.18, 0.07),
+                    ],
+                    hole: false,
+                },
+            ],
             Anchor::Bounds,
         ),
     }
@@ -382,6 +416,8 @@ mod tests {
             "▾",
             "▸",
             "✎",
+            "code",
+            "term",
         ] {
             assert!(kind_for(glyph).is_some(), "{glyph} has no mark");
         }
@@ -401,6 +437,8 @@ mod tests {
             Kind::ChevronRight,
             Kind::Gear,
             Kind::Pencil,
+            Kind::Code,
+            Kind::Terminal,
         ] {
             let shapes = placed(kind);
             let (x0, y0, x1, y1) = span(&shapes);

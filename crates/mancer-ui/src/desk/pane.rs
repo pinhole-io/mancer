@@ -16,6 +16,8 @@ pub(super) fn thread_head(
     title: SharedString,
     pane: Pane,
     agents: Option<Vec<String>>,
+    code_on: bool,
+    term_on: bool,
 ) -> Div {
     let settings_on = pane == Pane::Settings;
     div()
@@ -55,6 +57,23 @@ pub(super) fn thread_head(
                 .h_full()
                 .flex()
                 .items_center()
+                .gap_1()
+                .child(style::icon_toggle(
+                    "code-pane",
+                    "code",
+                    code_on,
+                    cx.listener(|desk, _, window, cx| {
+                        desk.toggle_code(&super::ToggleCode, window, cx);
+                    }),
+                ))
+                .child(style::icon_toggle(
+                    "term-pane",
+                    "term",
+                    term_on,
+                    cx.listener(|desk, _, window, cx| {
+                        desk.toggle_terminal(&super::ToggleTerminal, window, cx);
+                    }),
+                ))
                 .child(style::icon_toggle(
                     "settings",
                     "⚙\u{FE0E}",

@@ -1,5 +1,6 @@
 //! Notes that arrive from the daemon.
 
+use base64::Engine;
 use gpui::{Context, SharedString};
 use mancer_protocol::{
     Decision, LineRole, MemoryMarker, OpenedThread, ServerNotice, ServiceStatus, ThreadRow,
@@ -21,7 +22,7 @@ impl Desk {
                         self.push_note(message);
                     }
                 }
-                Note::Notice(notice) => self.notice(notice),
+                Note::Notice(notice) => self.notice(notice, cx),
                 Note::Decided(decision) => self.decided(decision),
                 Note::PromptDone => {
                     self.sending = false;
@@ -114,11 +115,44 @@ impl Desk {
                         self.service.service_logs = text;
                     }
                 }
+                Note::FsListed {
+                    root,
+                    path,
+                    entries,
+                } => self.on_listed(root, path, entries),
+                Note::FsRead(file) => {
+                    self.editor.update(cx, |editor, cx| {
+                        editor.open_file(&file.path, &file.text, &file.version, cx);
+                    });
+                }
+                Note::FsWritten(written) => {
+                    self.editor.update(cx, |editor, cx| {
+                        editor.note_written(&written.path, &written.version, cx);
+                    });
+                }
+                Note::FsFailed { path, message } => {
+                    if path.is_empty()
+                        || self.tree.expanded.contains(&path)
+                        || self.tree.loading.contains(&path)
+                    {
+                        self.tree.fail(message.clone());
+                    }
+                    self.editor
+                        .update(cx, |editor, cx| editor.note_failed(&path, &message, cx));
+                }
+                Note::TerminalOpened { terminal_id, cwd } => {
+                    self.terminal
+                        .update(cx, |terminal, cx| terminal.mark_open(terminal_id, cwd, cx));
+                }
+                Note::TerminalFailed(message) => {
+                    self.terminal
+                        .update(cx, |terminal, cx| terminal.mark_failed(message, cx));
+                }
             }
         }
     }
 
-    pub(super) fn notice(&mut self, notice: ServerNotice) {
+    pub(super) fn notice(&mut self, notice: ServerNotice, cx: &mut Context<Self>) {
         match notice {
             ServerNotice::Assistant { text } => {
                 if text.is_empty() {
@@ -207,6 +241,24 @@ impl Desk {
                 state,
                 on_crash,
             } => apply_service(&mut self.service, &self.link, id, name, state, on_crash),
+            ServerNotice::TerminalOutput { terminal_id, data } => {
+                let same = self.terminal.read(cx).session_id() == Some(terminal_id.as_str());
+                if !same {
+                    return;
+                }
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+                    return;
+                };
+                self.terminal
+                    .update(cx, |terminal, cx| terminal.push_bytes(&bytes, cx));
+            }
+            ServerNotice::TerminalExit { terminal_id, code } => {
+                let same = self.terminal.read(cx).session_id() == Some(terminal_id.as_str());
+                if same {
+                    self.terminal
+                        .update(cx, |terminal, cx| terminal.mark_exit(code, cx));
+                }
+            }
         }
     }
 
@@ -310,13 +362,13 @@ impl Desk {
 
     pub(super) fn load(&mut self, loaded: Loaded) {
         self.thread.threads = keep_titles(&self.thread.threads, loaded.threads);
-        if self.open_ticket == 0 {
-            if let Some(opened) = loaded.opened {
-                match opened {
-                    Ok(opened) => self.show_thread(opened),
-                    Err(message) if has_conversation(&self.lines) => self.push_note(message),
-                    Err(message) => self.start_error = message,
-                }
+        if self.open_ticket == 0
+            && let Some(opened) = loaded.opened
+        {
+            match opened {
+                Ok(opened) => self.show_thread(opened),
+                Err(message) if has_conversation(&self.lines) => self.push_note(message),
+                Err(message) => self.start_error = message,
             }
         }
         if let Some(models) = loaded.models {
@@ -414,12 +466,13 @@ impl Desk {
                 },
             );
         }
-        if let Some((agent, id)) = retire {
-            if agent != self.thread.agent || id != self.thread.thread_id {
-                self.quiet_delete = Some((agent.clone(), id.clone()));
-                self.link.delete(agent, id);
-            }
+        if let Some((agent, id)) = retire
+            && (agent != self.thread.agent || id != self.thread.thread_id)
+        {
+            self.quiet_delete = Some((agent.clone(), id.clone()));
+            self.link.delete(agent, id);
         }
+        self.sync_code_folder();
     }
 
     pub(super) fn show_thread(&mut self, opened: OpenedThread) {
@@ -514,12 +567,13 @@ impl Desk {
                 },
             );
         }
-        if let Some((agent, id)) = retire {
-            if agent != self.thread.agent || id != self.thread.thread_id {
-                self.quiet_delete = Some((agent.clone(), id.clone()));
-                self.link.delete(agent, id);
-            }
+        if let Some((agent, id)) = retire
+            && (agent != self.thread.agent || id != self.thread.thread_id)
+        {
+            self.quiet_delete = Some((agent.clone(), id.clone()));
+            self.link.delete(agent, id);
         }
+        self.sync_code_folder();
     }
 
     fn align_open_title(&mut self) {
@@ -647,23 +701,20 @@ fn keep_titles(current: &[ThreadRow], incoming: Vec<ThreadRow>) -> Vec<ThreadRow
     let rows: Vec<ThreadRow> = incoming
         .into_iter()
         .map(|mut row| {
-            if !real_title(&row.preview) {
-                if let Some(old) = current
+            if !real_title(&row.preview)
+                && let Some(old) = current
                     .iter()
                     .find(|old| old.id == row.id && old.agent == row.agent)
-                {
-                    if real_title(&old.preview) {
-                        row.preview = old.preview.clone();
-                    }
-                }
+                && real_title(&old.preview)
+            {
+                row.preview = old.preview.clone();
             }
-            if row.folder.is_empty() {
-                if let Some(old) = current
+            if row.folder.is_empty()
+                && let Some(old) = current
                     .iter()
                     .find(|old| old.id == row.id && old.agent == row.agent)
-                {
-                    row.folder = old.folder.clone();
-                }
+            {
+                row.folder = old.folder.clone();
             }
             row
         })
@@ -863,7 +914,9 @@ mod tests {
             },
         ];
         let rows = keep_titles(&rows, listed);
-        let new = rows.iter().find(|row| row.id == "new").expect("new thread");
+        let Some(new) = rows.iter().find(|row| row.id == "new") else {
+            panic!("new thread");
+        };
         assert_eq!(new.preview, "hello");
     }
 }

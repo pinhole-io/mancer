@@ -7,6 +7,7 @@ mod markdown;
 mod mention;
 mod session;
 mod style;
+mod workspace;
 
 fn main() {
     desk::launch();

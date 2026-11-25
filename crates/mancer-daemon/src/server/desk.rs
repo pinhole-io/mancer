@@ -113,7 +113,8 @@ pub(super) fn run_desk_call(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            hub.finish_open(seq, name, thread);
+            let folder = PathBuf::from(json_str(&value, "folder"));
+            hub.finish_open(seq, name, thread, folder);
         }
         return Ok(value);
     }

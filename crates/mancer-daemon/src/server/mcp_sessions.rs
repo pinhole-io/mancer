@@ -52,7 +52,13 @@ impl crate::mcp::SessionDesk for McpSessions {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
             .to_string();
-        self.hub.finish_open(seq, name, thread);
+        let folder = PathBuf::from(
+            value
+                .get("folder")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+        );
+        self.hub.finish_open(seq, name, thread, folder);
         Ok(value)
     }
 

@@ -1,12 +1,14 @@
 //! Closed daemon. The window talks to this process over the local socket.
 
 mod agents;
+mod fs;
 mod jobs;
 mod mcp;
 mod porque;
 mod review;
 mod server;
 mod services;
+mod terminal;
 mod titles;
 
 use std::path::{Path, PathBuf};

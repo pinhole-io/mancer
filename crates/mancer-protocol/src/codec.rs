@@ -6,14 +6,17 @@ use serde_json::{Value, json};
 
 use crate::error::{CODE_INVALID, CODE_METHOD, CODE_PARAMS, CODE_PARSE, ProtocolError};
 use crate::message::{
-    AgentConfig, Decision, JobSave, MAX_AGENT_ARGS, MAX_AGENTS, METHOD_CONFIG_GET,
-    METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_JOB_LIST,
-    METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE,
-    METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
+    AgentConfig, Decision, JobSave, MAX_AGENT_ARGS, MAX_AGENTS, MAX_FS_BYTES, MAX_TERMINAL_WRITE,
+    METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT,
+    METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_LIST, METHOD_JOB_PAUSE,
+    METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL,
+    METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
     METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST,
     METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
-    METHOD_SERVICE_STOP, METHOD_START, METHOD_THINKING, METHOD_THREADS, RequestId, ServerNotice,
-    SessionId, valid_agent_name, valid_agent_word,
+    METHOD_SERVICE_STOP, METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN,
+    METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREADS, RequestId,
+    ServerNotice, SessionId, valid_agent_name, valid_agent_word, valid_terminal_grid,
+    valid_terminal_id, valid_workspace_path,
 };
 use crate::socket::{MAX_FRAME_BYTES, set_mode};
 
@@ -158,6 +161,47 @@ pub enum ClientFrame {
         session_id: SessionId,
         section: String,
         agents: Vec<AgentConfig>,
+    },
+    FsList {
+        id: u64,
+        session_id: SessionId,
+        path: String,
+    },
+    FsRead {
+        id: u64,
+        session_id: SessionId,
+        path: String,
+    },
+    FsWrite {
+        id: u64,
+        session_id: SessionId,
+        path: String,
+        text: String,
+        expected_version: Option<String>,
+    },
+    TerminalOpen {
+        id: u64,
+        session_id: SessionId,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalWrite {
+        id: u64,
+        session_id: SessionId,
+        terminal_id: String,
+        data: Vec<u8>,
+    },
+    TerminalResize {
+        id: u64,
+        session_id: SessionId,
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalClose {
+        id: u64,
+        session_id: SessionId,
+        terminal_id: String,
     },
     Reject {
         id: Option<u64>,
@@ -346,12 +390,12 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
             },
         },
         METHOD_OPEN => match open_params(&params) {
-            Ok((session_id, agent, thread_id, folder)) => ClientFrame::Open {
+            Ok(open) => ClientFrame::Open {
                 id,
-                session_id,
-                agent,
-                thread_id,
-                folder,
+                session_id: open.session_id,
+                agent: open.agent,
+                thread_id: open.thread_id,
+                folder: open.folder,
             },
             Err(message) => ClientFrame::Reject {
                 id: Some(id),
@@ -623,6 +667,68 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 message,
             },
         },
+        METHOD_FS_LIST => match fs_path_params(&params) {
+            Ok((session_id, path)) => ClientFrame::FsList {
+                id,
+                session_id,
+                path,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_FS_READ => match fs_path_params(&params) {
+            Ok((session_id, path)) => ClientFrame::FsRead {
+                id,
+                session_id,
+                path,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_FS_WRITE => match fs_write_params(&params) {
+            Ok((session_id, path, text, expected_version)) => ClientFrame::FsWrite {
+                id,
+                session_id,
+                path,
+                text,
+                expected_version,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_TERMINAL_OPEN => match terminal_open_params(&params) {
+            Ok((session_id, cols, rows)) => ClientFrame::TerminalOpen {
+                id,
+                session_id,
+                cols,
+                rows,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_TERMINAL_WRITE => match terminal_write_params(&params) {
+            Ok((session_id, terminal_id, data)) => ClientFrame::TerminalWrite {
+                id,
+                session_id,
+                terminal_id,
+                data,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_TERMINAL_RESIZE => match terminal_resize_params(&params) {
+            Ok((session_id, terminal_id, cols, rows)) => ClientFrame::TerminalResize {
+                id,
+                session_id,
+                terminal_id,
+                cols,
+                rows,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_TERMINAL_CLOSE => match terminal_id_params(&params) {
+            Ok((session_id, terminal_id)) => ClientFrame::TerminalClose {
+                id,
+                session_id,
+                terminal_id,
+            },
+            Err(message) => reject_params(id, message),
+        },
         _ => ClientFrame::Reject {
             id: Some(id),
             code: CODE_METHOD,
@@ -645,9 +751,14 @@ fn session_params(params: &Value) -> Result<SessionId, String> {
     SessionId::new(required_str(params, "session_id")?).map_err(|error| error.to_string())
 }
 
-fn open_params(
-    params: &Value,
-) -> Result<(SessionId, Option<String>, Option<String>, Option<String>), String> {
+struct OpenParams {
+    session_id: SessionId,
+    agent: Option<String>,
+    thread_id: Option<String>,
+    folder: Option<String>,
+}
+
+fn open_params(params: &Value) -> Result<OpenParams, String> {
     let session_id = session_params(params)?;
     let agent = optional_agent(params)?;
     let thread_id = params
@@ -661,7 +772,12 @@ fn open_params(
         return Err("invalid thread id".to_string());
     }
     let folder = optional_folder(params)?;
-    Ok((session_id, agent, thread_id, folder))
+    Ok(OpenParams {
+        session_id,
+        agent,
+        thread_id,
+        folder,
+    })
 }
 
 fn optional_folder(params: &Value) -> Result<Option<String>, String> {
@@ -933,6 +1049,104 @@ fn decide_params(params: &Value) -> Result<(SessionId, RequestId, Decision), Str
     Ok((session_id, request_id, decision))
 }
 
+fn reject_params(id: u64, message: String) -> ClientFrame {
+    ClientFrame::Reject {
+        id: Some(id),
+        code: CODE_PARAMS,
+        message,
+    }
+}
+
+fn fs_path_params(params: &Value) -> Result<(SessionId, String), String> {
+    let session_id = session_params(params)?;
+    let path = params
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !valid_workspace_path(&path) {
+        return Err("invalid workspace path".to_string());
+    }
+    Ok((session_id, path))
+}
+
+fn fs_write_params(params: &Value) -> Result<(SessionId, String, String, Option<String>), String> {
+    let (session_id, path) = fs_path_params(params)?;
+    if path.is_empty() {
+        return Err("invalid workspace path".to_string());
+    }
+    let text = required_str(params, "text")?;
+    if text.len() > MAX_FS_BYTES || text.contains('\0') {
+        return Err("the file is too large".to_string());
+    }
+    let expected_version = match params.get("expected_version") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let version = value
+                .as_str()
+                .ok_or_else(|| "invalid file version".to_string())?
+                .to_string();
+            if version.is_empty() || version.len() > 64 || version.contains(['\0', '\n', '\r']) {
+                return Err("invalid file version".to_string());
+            }
+            Some(version)
+        }
+    };
+    Ok((session_id, path, text, expected_version))
+}
+
+fn terminal_grid(params: &Value) -> Result<(u16, u16), String> {
+    let cols = required_u16(params, "cols")?;
+    let rows = required_u16(params, "rows")?;
+    if !valid_terminal_grid(cols, rows) {
+        return Err("invalid terminal size".to_string());
+    }
+    Ok((cols, rows))
+}
+
+fn terminal_open_params(params: &Value) -> Result<(SessionId, u16, u16), String> {
+    let session_id = session_params(params)?;
+    let (cols, rows) = terminal_grid(params)?;
+    Ok((session_id, cols, rows))
+}
+
+fn terminal_id_params(params: &Value) -> Result<(SessionId, String), String> {
+    let session_id = session_params(params)?;
+    let terminal_id = required_str(params, "terminal_id")?;
+    if !valid_terminal_id(&terminal_id) {
+        return Err("invalid terminal id".to_string());
+    }
+    Ok((session_id, terminal_id))
+}
+
+fn terminal_write_params(params: &Value) -> Result<(SessionId, String, Vec<u8>), String> {
+    let (session_id, terminal_id) = terminal_id_params(params)?;
+    let encoded = required_str(params, "data")?;
+    let data = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        encoded.as_bytes(),
+    )
+    .map_err(|_| "invalid terminal data".to_string())?;
+    if data.len() > MAX_TERMINAL_WRITE {
+        return Err("the terminal write is too large".to_string());
+    }
+    Ok((session_id, terminal_id, data))
+}
+
+fn terminal_resize_params(params: &Value) -> Result<(SessionId, String, u16, u16), String> {
+    let (session_id, terminal_id) = terminal_id_params(params)?;
+    let (cols, rows) = terminal_grid(params)?;
+    Ok((session_id, terminal_id, cols, rows))
+}
+
+fn required_u16(params: &Value, key: &str) -> Result<u16, String> {
+    let value = params
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("missing {key}"))?;
+    u16::try_from(value).map_err(|_| format!("invalid {key}"))
+}
+
 fn required_str(params: &Value, key: &str) -> Result<String, String> {
     params
         .get(key)
@@ -1121,6 +1335,32 @@ mod tests {
                 Ok(())
             }
             _ => Err(ProtocolError::Message("the id was dropped".to_string())),
+        }
+    }
+
+    #[test]
+    fn a_workspace_path_cannot_leave_the_folder() -> Result<(), ProtocolError> {
+        let frame = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":8,"method":"fs/read","params":{"session_id":"s1","path":"../secret"}}"#,
+        );
+        match frame {
+            ClientFrame::Reject {
+                id: Some(8), code, ..
+            } if code == CODE_PARAMS => {}
+            _ => {
+                return Err(ProtocolError::Message(
+                    "a parent path was accepted".to_string(),
+                ));
+            }
+        }
+        let frame = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":9,"method":"terminal/write","params":{"session_id":"s1","terminal_id":"t1","data":"aGk="}}"#,
+        );
+        match frame {
+            ClientFrame::TerminalWrite { data, .. } if data == b"hi" => Ok(()),
+            _ => Err(ProtocolError::Message(
+                "terminal write did not decode".to_string(),
+            )),
         }
     }
 }

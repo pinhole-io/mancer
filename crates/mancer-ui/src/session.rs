@@ -7,8 +7,8 @@ use std::thread;
 use std::time::Duration;
 
 use mancer_protocol::{
-    AgentConfig, AgentSection, Client, Decision, JobList, JobSave, ModelList, OpenedThread,
-    ReviewRow, ServerNotice, ServiceStatus, SessionId, ThreadRow,
+    AgentConfig, AgentSection, Client, Decision, FsEntry, FsFile, FsWritten, JobList, JobSave,
+    ModelList, OpenedThread, ReviewRow, ServerNotice, ServiceStatus, SessionId, ThreadRow,
 };
 
 pub(crate) struct Loaded {
@@ -63,6 +63,22 @@ pub(crate) enum Note {
         id: String,
         message: String,
     },
+    FsListed {
+        root: String,
+        path: String,
+        entries: Vec<FsEntry>,
+    },
+    FsRead(FsFile),
+    FsWritten(FsWritten),
+    FsFailed {
+        path: String,
+        message: String,
+    },
+    TerminalOpened {
+        terminal_id: String,
+        cwd: String,
+    },
+    TerminalFailed(String),
 }
 
 #[derive(Clone)]
@@ -112,6 +128,27 @@ pub(crate) enum Command {
     JobResume(String),
     JobSave(JobSave),
     JobRemove(String),
+    FsList(String),
+    FsRead(String),
+    FsWrite {
+        path: String,
+        text: String,
+        version: Option<String>,
+    },
+    TerminalOpen {
+        cols: u16,
+        rows: u16,
+    },
+    TerminalWrite {
+        terminal_id: String,
+        data: Vec<u8>,
+    },
+    TerminalResize {
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalClose(String),
 }
 
 pub(crate) struct Slot {
@@ -245,6 +282,44 @@ impl Link {
     pub(crate) fn remove_job(&self, id: String) {
         let _ = self.commands.send(Command::JobRemove(id));
     }
+
+    pub(crate) fn fs_list(&self, path: String) {
+        let _ = self.commands.send(Command::FsList(path));
+    }
+
+    pub(crate) fn fs_read(&self, path: String) {
+        let _ = self.commands.send(Command::FsRead(path));
+    }
+
+    pub(crate) fn fs_write(&self, path: String, text: String, version: Option<String>) {
+        let _ = self.commands.send(Command::FsWrite {
+            path,
+            text,
+            version,
+        });
+    }
+
+    pub(crate) fn terminal_open(&self, cols: u16, rows: u16) {
+        let _ = self.commands.send(Command::TerminalOpen { cols, rows });
+    }
+
+    pub(crate) fn terminal_write(&self, terminal_id: String, data: Vec<u8>) {
+        let _ = self
+            .commands
+            .send(Command::TerminalWrite { terminal_id, data });
+    }
+
+    pub(crate) fn terminal_resize(&self, terminal_id: String, cols: u16, rows: u16) {
+        let _ = self.commands.send(Command::TerminalResize {
+            terminal_id,
+            cols,
+            rows,
+        });
+    }
+
+    pub(crate) fn terminal_close(&self, terminal_id: String) {
+        let _ = self.commands.send(Command::TerminalClose(terminal_id));
+    }
 }
 
 pub(crate) fn connect_loop(slot: Arc<Slot>, notes: Sender<Note>, path: PathBuf) {
@@ -376,10 +451,24 @@ pub(crate) fn connect_loop(slot: Arc<Slot>, notes: Sender<Note>, path: PathBuf) 
 
 pub(crate) fn command_loop(slot: Arc<Slot>, commands: Receiver<Command>, notes: Sender<Note>) {
     while let Ok(command) = commands.recv() {
+        if ordered_terminal(&command) {
+            run_command(&slot, command, &notes);
+            continue;
+        }
         let slot = Arc::clone(&slot);
         let notes = notes.clone();
         thread::spawn(move || run_command(&slot, command, &notes));
     }
+}
+
+fn ordered_terminal(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::TerminalOpen { .. }
+            | Command::TerminalWrite { .. }
+            | Command::TerminalResize { .. }
+            | Command::TerminalClose(_)
+    )
 }
 
 pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
@@ -537,6 +626,62 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
                 message: error.to_string(),
             },
         },
+        Command::FsList(path) => match client.fs_list(&session, &path) {
+            Ok(list) => Note::FsListed {
+                root: list.root,
+                path: list.path,
+                entries: list.entries,
+            },
+            Err(error) => Note::FsFailed {
+                path,
+                message: error.to_string(),
+            },
+        },
+        Command::FsRead(path) => match client.fs_read(&session, &path) {
+            Ok(file) => Note::FsRead(file),
+            Err(error) => Note::FsFailed {
+                path,
+                message: error.to_string(),
+            },
+        },
+        Command::FsWrite {
+            path,
+            text,
+            version,
+        } => match client.fs_write(&session, &path, &text, version.as_deref()) {
+            Ok(written) => Note::FsWritten(written),
+            Err(error) => Note::FsFailed {
+                path,
+                message: error.to_string(),
+            },
+        },
+        Command::TerminalOpen { cols, rows } => match client.terminal_open(&session, cols, rows) {
+            Ok(opened) => Note::TerminalOpened {
+                terminal_id: opened.terminal_id,
+                cwd: opened.cwd,
+            },
+            Err(error) => Note::TerminalFailed(error.to_string()),
+        },
+        Command::TerminalWrite { terminal_id, data } => {
+            match client.terminal_write(&session, &terminal_id, &data) {
+                Ok(()) => return,
+                Err(error) => Note::TerminalFailed(error.to_string()),
+            }
+        }
+        Command::TerminalResize {
+            terminal_id,
+            cols,
+            rows,
+        } => match client.terminal_resize(&session, &terminal_id, cols, rows) {
+            Ok(()) => return,
+            Err(error) => Note::TerminalFailed(error.to_string()),
+        },
+        Command::TerminalClose(terminal_id) => {
+            match client.terminal_close(&session, &terminal_id) {
+                Ok(()) => return,
+                Err(error) => Note::TerminalFailed(error.to_string()),
+            }
+        }
         Command::ReviewToss(id) => match client.review_toss(&session, &id) {
             Ok(()) => match client.reviews(&session) {
                 Ok(rows) => Note::Reviews(rows),

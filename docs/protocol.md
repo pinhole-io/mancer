@@ -393,6 +393,119 @@ Params:
 
 `catch_up` is `skip`, `once`, or `all`. `overlap` is `skip`, `queue`, or `parallel`. `previous` renames a managed job. Result: the same object as `job/list`.
 
+### `fs/list`
+
+Params:
+
+```json
+{ "session_id": "...", "path": "src" }
+```
+
+`path` is relative to the active thread folder. An empty path lists that folder.
+
+Result:
+
+```json
+{
+  "root": "/home/user/work",
+  "path": "src",
+  "entries": [ { "name": "main.rs", "path": "src/main.rs", "kind": "file", "size": 12 } ]
+}
+```
+
+`kind` is `dir` or `file`. The list holds at most 2,000 entries. A path with `..`, an absolute path, or a symlink that leaves the folder is an error.
+
+### `fs/read`
+
+Params:
+
+```json
+{ "session_id": "...", "path": "src/main.rs" }
+```
+
+Result:
+
+```json
+{ "path": "src/main.rs", "text": "...", "version": "1710000000:0:12" }
+```
+
+`text` is UTF-8 and at most 512 KiB. A binary file is an error. `version` is the modification time and the byte length.
+
+### `fs/write`
+
+Params:
+
+```json
+{
+  "session_id": "...",
+  "path": "src/main.rs",
+  "text": "...",
+  "expected_version": "1710000000:0:12"
+}
+```
+
+`expected_version` may be omitted. When it is set and the file changed, the call returns an error and the file stays as it was.
+
+Result:
+
+```json
+{ "path": "src/main.rs", "version": "1710000001:0:14" }
+```
+
+The write is atomic. The file stays inside the active thread folder.
+
+### `terminal/open`
+
+Params:
+
+```json
+{ "session_id": "...", "cols": 80, "rows": 24 }
+```
+
+`cols` is 2–500. `rows` is 2–200. A session holds at most 4 terminals.
+
+Result:
+
+```json
+{ "terminal_id": "t1", "cwd": "/home/user/work" }
+```
+
+The shell starts in the active thread folder. Output arrives as `terminal_output` events.
+
+### `terminal/write`
+
+Params:
+
+```json
+{ "session_id": "...", "terminal_id": "t1", "data": "bHM=" }
+```
+
+`data` is base64. The decoded bytes are at most 64 KiB.
+
+Result: `{}`
+
+### `terminal/resize`
+
+Params:
+
+```json
+{ "session_id": "...", "terminal_id": "t1", "cols": 100, "rows": 30 }
+```
+
+Result: `{}`
+
+### `terminal/close`
+
+Params:
+
+```json
+{ "session_id": "...", "terminal_id": "t1" }
+```
+
+Result: `{}`
+
+This stops the shell. A later `terminal_exit` event may also arrive.
+
 ## Events
 
 Method: `session/event`
@@ -411,6 +524,8 @@ The params object has a `type` field.
 | `service` | `id`, `name`, `state`, `on_crash` |
 | `job` | `id` |
 | `review` | `id` |
+| `terminal_output` | `terminal_id`, `data` (base64 bytes) |
+| `terminal_exit` | `terminal_id`, `code` |
 
 `kind` is `read`, `edit`, `execute`, or `fetch`.
 

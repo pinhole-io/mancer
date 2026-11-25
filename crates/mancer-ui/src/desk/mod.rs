@@ -1,6 +1,7 @@
 //! The desk. State lives here. Views live in the child modules.
 
 mod actions;
+mod code;
 mod notes;
 mod pane;
 mod rail;
@@ -17,7 +18,7 @@ use std::time::Duration;
 
 use gpui::{
     App, Application, Bounds, Context, Entity, KeyBinding, Render, ScrollHandle, Timer,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
 };
 use mancer_protocol::{
     AgentConfig, JobRun, JobStatus, PermissionRequest, ReviewRow, ServiceStatus, ThreadRow,
@@ -29,6 +30,7 @@ use crate::composer::{
 };
 use crate::mention::Mention;
 use crate::session::Link;
+use crate::workspace::{CodeEditor, EditorEvent, FileTree, TerminalEvent, TerminalView};
 use settings::{AgentDraft, Pane, Section};
 use transcript::{Entry, ToolFace};
 
@@ -72,6 +74,11 @@ pub(super) enum Menu {
 }
 
 pub(super) struct RailDrag;
+pub(super) struct WorkspaceDrag;
+pub(super) struct TreeDrag;
+pub(super) struct TerminalDrag;
+
+actions!(mancer_desk, [ToggleCode, ToggleTerminal]);
 
 pub(super) struct DragGhost;
 
@@ -203,6 +210,14 @@ pub(super) struct Desk {
     phase: u8,
     section: Section,
     pane: Pane,
+    code_open: bool,
+    terminal_open: bool,
+    workspace_width: f32,
+    tree_width: f32,
+    terminal_height: f32,
+    tree: FileTree,
+    editor: Entity<CodeEditor>,
+    terminal: Entity<TerminalView>,
 }
 
 pub(crate) fn launch() {
@@ -216,6 +231,8 @@ pub(crate) fn launch() {
             KeyBinding::new("secondary-v", Paste, Some("Composer")),
             KeyBinding::new("shift-insert", Paste, Some("Composer")),
             KeyBinding::new("paste", Paste, Some("Composer")),
+            KeyBinding::new("secondary-b", ToggleCode, None),
+            KeyBinding::new("secondary-`", ToggleTerminal, None),
         ]);
         let (notes_tx, notes_rx) = mpsc::channel();
         let link = Link::start(socket_path(), notes_tx);
@@ -243,7 +260,7 @@ pub(crate) fn launch() {
                         minute_scroll: ScrollHandle::new(),
                     };
                     composer.read(cx).focus(window);
-                    Desk::new(composer, search, menu_search, job_fields, link)
+                    Desk::new(composer, search, menu_search, job_fields, link, cx)
                 })
             },
         ) {
@@ -297,18 +314,28 @@ pub(crate) fn launch() {
                 },
             )
             .detach();
+            let editor = desk.editor.clone();
+            cx.subscribe(&editor, |desk, _, event: &EditorEvent, cx| {
+                desk.on_editor(event, cx);
+            })
+            .detach();
+            let terminal = desk.terminal.clone();
+            cx.subscribe(&terminal, |desk, terminal, event: &TerminalEvent, cx| {
+                desk.on_terminal(&terminal, event, cx);
+            })
+            .detach();
         });
         cx.spawn(async move |cx| {
             let mut tick = 0u8;
             loop {
-                Timer::after(Duration::from_millis(40)).await;
+                Timer::after(Duration::from_millis(16)).await;
                 let mut batch = Vec::new();
                 while let Ok(note) = notes_rx.try_recv() {
                     batch.push(note);
                 }
                 tick = tick.wrapping_add(1);
-                let pulse = tick.is_multiple_of(8);
-                let tool_tick = tick.is_multiple_of(10);
+                let pulse = tick.is_multiple_of(20);
+                let tool_tick = tick.is_multiple_of(25);
                 if batch.is_empty() && !pulse && !tool_tick {
                     continue;
                 }
