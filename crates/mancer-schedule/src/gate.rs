@@ -49,6 +49,8 @@ pub struct Spec {
     pub reason: String,
     pub prompt: String,
     pub project: String,
+    pub agent: String,
+    pub worktree: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,8 +174,8 @@ mod tests {
     use crate::when::parse;
 
     #[test]
-    fn catch_up_skip_once_and_all() {
-        let schedule = parse("every 60s").expect("schedule");
+    fn catch_up_skip_once_and_all() -> Result<(), crate::error::ScheduleError> {
+        let schedule = parse("every 60s")?;
         assert_eq!(missed(&schedule, 0, 10_000, CatchUp::All), (0, 0));
         assert_eq!(missed(&schedule, 1_000, 1_050, CatchUp::Once), (0, 1_000));
         assert_eq!(missed(&schedule, 1_000, 1_060, CatchUp::Skip), (0, 1_060));
@@ -181,6 +183,7 @@ mod tests {
         let (count, first) = missed(&schedule, 1_000, 1_000 + 60 * 20, CatchUp::All);
         assert_eq!(count, CATCH_UP_CAP);
         assert_eq!(first, 1_060);
+        Ok(())
     }
 
     #[test]

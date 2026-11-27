@@ -39,12 +39,9 @@ fn main() -> ExitCode {
             }
         },
     };
-    let settings = Settings {
-        agent: cli.agent,
-        config_dir: cli.config,
-        project,
-        socket: cli.socket.unwrap_or_else(default_socket_path),
-    };
+    let settings = Settings::new(project, cli.socket.unwrap_or_else(default_socket_path))
+        .with_agent(cli.agent)
+        .with_config_dir(cli.config);
     if let Err(error) = Daemon::run(settings) {
         eprintln!("mancerd: {error}");
         return ExitCode::from(1);

@@ -1,31 +1,45 @@
-//! Socket accept loop, one session, and the prompt path.
+//! Thread, model, path, and agent configuration calls across `Agent`, `Bot`, and `Chief`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mancer_protocol::{CODE_PARAMS, CODE_TURN, SessionId};
-use tokio::runtime::Handle;
+use mancer_protocol::{
+    CODE_PARAMS, CODE_TURN, DeletedThread, OpenTarget, OpenedThread, PathList, SessionId,
+    ThreadList, ThreadRow, TurnSource,
+};
 
 use crate::agents::{self, AgentView, Brain, Roster};
+use crate::bots::BotHost;
+use crate::chief::ChiefHost;
 
-use super::hub::*;
+use super::hub::{ConnId, Hub, lock};
 
+#[derive(Clone, Debug)]
 pub(super) enum DeskCall {
     Threads,
     Open {
-        agent: Option<String>,
-        thread_id: Option<String>,
+        target: OpenTarget,
         folder: Option<String>,
     },
-    Models,
-    Model(String),
-    Thinking(String),
-    Paths(String),
+    Models {
+        target: TurnSource,
+    },
+    Model {
+        target: TurnSource,
+        model: String,
+    },
+    Thinking {
+        target: TurnSource,
+        level: String,
+    },
+    Paths {
+        folder: String,
+        query: String,
+    },
     Delete {
-        agent: Option<String>,
-        thread_id: String,
+        target: TurnSource,
     },
 }
 
@@ -34,24 +48,35 @@ impl DeskCall {
         matches!(self, DeskCall::Open { .. })
     }
 
-    pub(super) fn blocks(&self) -> bool {
-        matches!(
-            self,
-            Self::Model(_) | Self::Thinking(_) | Self::Delete { .. }
-        )
+    pub(super) fn blocked_target(&self) -> Option<&TurnSource> {
+        match self {
+            Self::Model { target, .. }
+            | Self::Thinking { target, .. }
+            | Self::Delete { target } => Some(target),
+            Self::Threads | Self::Open { .. } | Self::Models { .. } | Self::Paths { .. } => None,
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn desk(
     hub: &Arc<Hub>,
+    conn_id: ConnId,
     id: u64,
     session: &SessionId,
     roster: &Arc<Mutex<Roster>>,
-    turn_runtime: &Handle,
+    bots: &Arc<BotHost>,
+    chief: &Arc<ChiefHost>,
     call: DeskCall,
 ) {
-    if let Err((code, message)) = hub.ready(session, call.blocks()) {
-        hub.send_error(Some(id), code, message);
+    if let Err((code, message)) = hub.check_session(conn_id, session) {
+        hub.send_error(conn_id, Some(id), code, message);
+        return;
+    }
+    if let Some(target) = call.blocked_target()
+        && hub.is_source_busy(target)
+    {
+        hub.send_error(conn_id, Some(id), CODE_TURN, "a turn is already running");
         return;
     }
     let open_seq = if call.sets_open_agent() {
@@ -59,231 +84,295 @@ pub(super) fn desk(
     } else {
         None
     };
-    let hub = Arc::clone(hub);
-    let worker = Arc::clone(&hub);
+    let worker = Arc::clone(hub);
     let roster = Arc::clone(roster);
-    let turn_runtime = turn_runtime.clone();
-    let spawned = std::thread::Builder::new()
-        .name("mancer-desk".to_string())
-        .spawn(move || {
-            let result = run_desk_call(&worker, &roster, &turn_runtime, call, open_seq);
-            match result {
-                Ok(value) => worker.send_result(id, &value),
-                Err(message) => worker.send_error(Some(id), CODE_TURN, &message),
-            }
-        });
-    if spawned.is_err() {
-        hub.send_error(Some(id), CODE_TURN, "the desk call failed");
-    }
+    let bots = Arc::clone(bots);
+    let chief = Arc::clone(chief);
+    tokio::spawn(async move {
+        let result = run_desk_call(&worker, &roster, &bots, &chief, call, open_seq).await;
+        match result {
+            Ok(value) => worker.send_result(conn_id, id, &value),
+            Err(message) => worker.send_error(conn_id, Some(id), CODE_TURN, &message),
+        }
+    });
 }
 
-pub(super) fn run_desk_call(
+pub(super) async fn run_desk_call(
     hub: &Hub,
-    roster: &Mutex<Roster>,
-    turn_runtime: &Handle,
+    roster: &Arc<Mutex<Roster>>,
+    bots: &Arc<BotHost>,
+    chief: &Arc<ChiefHost>,
     call: DeskCall,
     open_seq: Option<u64>,
 ) -> Result<serde_json::Value, String> {
-    agents::wait_boot(roster);
-    if matches!(call, DeskCall::Threads) {
-        return merged_threads(roster, &hub.titles);
-    }
-    if let DeskCall::Open {
-        agent,
-        thread_id,
-        folder,
-    } = &call
-    {
-        let (name, mut value) = open_agent_thread(
-            roster,
-            turn_runtime,
-            &hub.project,
-            agent.as_deref(),
-            thread_id.as_deref(),
-            folder.as_deref(),
-        )?;
-        if let Some(seq) = open_seq {
-            if hub.turn_busy() {
-                crate::titles::use_saved(&hub.titles, &name, &mut value);
-            } else {
-                crate::titles::apply(&hub.titles, turn_runtime, &name, &mut value);
+    wait_boot_async(roster).await;
+
+    match call {
+        DeskCall::Threads => merged_threads_async(roster, &hub.titles, bots, chief).await,
+        DeskCall::Open { target, folder } => match target {
+            OpenTarget::Agent { agent, thread_id } => {
+                let (name, id, folder_path, mut value) = open_agent_thread_async(
+                    roster,
+                    &hub.project,
+                    agent.as_deref(),
+                    thread_id.as_deref(),
+                    folder.as_deref(),
+                )
+                .await?;
+                if let Some(seq) = open_seq {
+                    if hub.any_turn_busy() {
+                        crate::titles::use_saved(&hub.titles, &name, &id, &mut value);
+                    } else {
+                        crate::titles::apply_async(&hub.titles, &name, &id, &mut value).await;
+                    }
+                    hub.finish_open(seq, name, id, folder_path);
+                }
+                Ok(value)
             }
-            let thread = value
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let folder = PathBuf::from(json_str(&value, "folder"));
-            hub.finish_open(seq, name, thread, folder);
-        }
-        return Ok(value);
-    }
-    if let DeskCall::Delete { agent, thread_id } = &call {
-        return delete_agent_thread(hub, roster, turn_runtime, agent.as_deref(), thread_id);
-    }
-    let requested = match &call {
-        DeskCall::Models | DeskCall::Model(_) | DeskCall::Thinking(_) | DeskCall::Paths(_) => {
-            let open = hub.open_agent();
-            if open.is_empty() { None } else { Some(open) }
-        }
-        DeskCall::Open { .. } | DeskCall::Delete { .. } | DeskCall::Threads => None,
-    };
-    let thread = hub.open_thread();
-    let bound = lock(roster).thread_brain(requested.as_deref(), &thread);
-    let (_name, brain) = match bound {
-        Ok(pair) => pair,
-        Err(message) => {
-            if let DeskCall::Paths(query) = &call {
-                return Ok(serde_json::json!({
-                    "paths": project_paths(&hub.project, query)
-                }));
+            OpenTarget::Bot { bot_id, thread_id } => {
+                let opened = bots
+                    .open_thread(&bot_id, thread_id.as_deref(), folder.as_deref())
+                    .await?;
+                serde_json::to_value(&opened).map_err(|err| err.to_string())
             }
-            return Err(message);
+            OpenTarget::Chief { thread_id } => {
+                let opened = chief.open_thread(thread_id.as_deref(), folder.as_deref());
+                serde_json::to_value(&opened).map_err(|err| err.to_string())
+            }
+        },
+        DeskCall::Delete { target } => match target {
+            TurnSource::Agent { agent, thread_id } => {
+                delete_agent_thread_async(hub, roster, Some(&agent), &thread_id).await
+            }
+            TurnSource::Bot { bot_id, thread_id } => {
+                let out: DeletedThread = bots.delete_thread(&bot_id, &thread_id);
+                serde_json::to_value(&out).map_err(|err| err.to_string())
+            }
+            TurnSource::Chief { thread_id } => {
+                let out: DeletedThread = chief.delete_thread(&thread_id);
+                serde_json::to_value(&out).map_err(|err| err.to_string())
+            }
+        },
+        DeskCall::Models { target } => match target {
+            TurnSource::Agent { agent, thread_id } => {
+                let (_, brain, _) = lock(roster).thread_brain(Some(&agent), &thread_id)?;
+                agent_models_value(&brain).await
+            }
+            TurnSource::Bot { bot_id, .. } => {
+                let list = bots.models(&bot_id).await?;
+                serde_json::to_value(&list).map_err(|err| err.to_string())
+            }
+            TurnSource::Chief { .. } => {
+                let list = chief.models();
+                serde_json::to_value(&list).map_err(|err| err.to_string())
+            }
+        },
+        DeskCall::Model { target, model } => match target {
+            TurnSource::Agent { agent, thread_id } => {
+                let (_, brain, _) = lock(roster).thread_brain(Some(&agent), &thread_id)?;
+                agent_set_model_value(&brain, &model).await
+            }
+            TurnSource::Bot { bot_id, .. } => {
+                let list = bots.set_model(&bot_id, &model).await?;
+                serde_json::to_value(&list).map_err(|err| err.to_string())
+            }
+            TurnSource::Chief { .. } => {
+                let list = chief.set_model(&model);
+                serde_json::to_value(&list).map_err(|err| err.to_string())
+            }
+        },
+        DeskCall::Thinking { target, level } => match target {
+            TurnSource::Agent { agent, thread_id } => {
+                let (_, brain, _) = lock(roster).thread_brain(Some(&agent), &thread_id)?;
+                agent_set_thinking_value(&brain, &level).await
+            }
+            TurnSource::Bot { bot_id, .. } => {
+                bots.set_thinking(&bot_id, &level).await?;
+                Ok(serde_json::json!({}))
+            }
+            TurnSource::Chief { .. } => {
+                chief.set_thinking(&level);
+                Ok(serde_json::json!({}))
+            }
+        },
+        DeskCall::Paths { folder, query } => {
+            let root = PathBuf::from(&folder);
+            let paths = tokio::task::spawn_blocking(move || project_paths(&root, &query))
+                .await
+                .map_err(|_| "the path search stopped".to_string())?;
+            let list = PathList { paths };
+            serde_json::to_value(&list).map_err(|err| err.to_string())
         }
-    };
-    match brain.as_ref() {
-        Brain::Acp(agent) => acp_value(agent, &hub.project, call),
-        Brain::Harn(_) => turn_runtime.block_on(harn_value(&brain, call)),
     }
 }
 
-pub(super) fn merged_threads(
+pub(super) async fn wait_boot_async(roster: &Arc<Mutex<Roster>>) {
+    let r = Arc::clone(roster);
+    let _ = tokio::task::spawn_blocking(move || agents::wait_boot(&r)).await;
+}
+
+pub(super) async fn merged_threads_async(
     roster: &Mutex<Roster>,
     titles: &crate::titles::Titles,
+    bots: &BotHost,
+    chief: &ChiefHost,
 ) -> Result<serde_json::Value, String> {
     let mut rows = Vec::new();
     for listed in lock(roster).thread_rows() {
-        let preview = titles
+        let title = titles
             .get(&listed.name, &listed.id)
             .unwrap_or_else(|| shown_preview(&listed.preview));
-        rows.push(mancer_protocol::ThreadRow {
-            id: listed.id,
-            preview,
+        rows.push(ThreadRow {
+            target: TurnSource::Agent {
+                agent: listed.name,
+                thread_id: listed.id,
+            },
+            title,
             updated_at: listed.updated_at,
-            agent: listed.name,
-            folder: listed.folder,
+            folder: (!listed.folder.is_empty()).then_some(listed.folder),
         });
     }
+    rows.extend(bots.thread_rows().await);
+    rows.extend(chief.thread_rows());
     rows.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-    let list = mancer_protocol::ThreadList { threads: rows };
+    let list = ThreadList { threads: rows };
     serde_json::to_value(&list).map_err(|error| error.to_string())
 }
 
-pub(super) fn open_agent_thread(
+pub(super) async fn open_agent_thread_async(
     roster: &Mutex<Roster>,
-    runtime: &Handle,
     project: &Path,
     agent: Option<&str>,
     thread_id: Option<&str>,
     folder: Option<&str>,
-) -> Result<(String, serde_json::Value), String> {
+) -> Result<(String, String, PathBuf, serde_json::Value), String> {
     let name = lock(roster).pick(agent)?;
     let path = open_folder(project, thread_id, folder)?;
-    let attached = runtime.block_on(agents::attach(roster, &name, thread_id, &path))?;
-    let value = match attached {
-        agents::Attach::Resume(live) => resume_value(runtime, &name, &live),
+    let attached = agents::attach(roster, &name, thread_id, &path).await?;
+    match attached {
+        agents::Attach::Resume(live) => {
+            let folder_path = if live.folder.is_empty() {
+                path
+            } else {
+                PathBuf::from(&live.folder)
+            };
+            let id = live.id.clone();
+            let value = resume_value_async(&name, &live).await;
+            Ok((name, id, folder_path, value))
+        }
         agents::Attach::Fresh { brain } => {
-            let value = create_value(runtime, &brain, &name, &path)?;
-            let id = json_str(&value, "id");
+            let (id, preview, updated, stored_folder, value) =
+                create_value_async(&brain, &name, &path).await?;
             if id.is_empty() {
-                let _ = runtime.block_on(agents::release_brain(brain));
+                agents::release_brain(brain).await;
                 return Err("the thread did not open".to_string());
             }
-            let preview = json_str(&value, "preview");
-            let updated = json_str(&value, "updated_at");
-            let stored = json_str(&value, "folder");
-            let folder_path = if stored.is_empty() {
-                path.clone()
-            } else {
-                PathBuf::from(stored)
-            };
+            let folder_path = stored_folder
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or(path);
+            brain.set_thread_id(&id);
             agents::store_thread(roster, &name, &id, brain, &preview, &updated, &folder_path)?;
-            value
+            Ok((name, id, folder_path, value))
         }
-    };
-    Ok((name, value))
+    }
 }
 
-fn delete_agent_thread(
+async fn delete_agent_thread_async(
     hub: &Hub,
-    roster: &Mutex<Roster>,
-    runtime: &Handle,
+    roster: &Arc<Mutex<Roster>>,
     agent: Option<&str>,
     thread_id: &str,
 ) -> Result<serde_json::Value, String> {
     let name = lock(roster).pick(agent)?;
     if let Some(brain) = agents::take_thread(roster, &name, thread_id)? {
         match brain.as_ref() {
-            Brain::Acp(agent) => {
-                let _ = agent.delete(thread_id);
+            Brain::Acp { handle, .. } => {
+                let h = handle.clone();
+                let tid = thread_id.to_string();
+                let _ = tokio::task::spawn_blocking(move || h.delete(&tid)).await;
             }
             Brain::Harn(session) => {
-                let _ = runtime.block_on(session.delete_thread(thread_id));
+                let _ = session.delete_thread(thread_id).await;
             }
         }
-        runtime.block_on(agents::release_brain(brain));
+        agents::release_brain(brain).await;
     }
     hub.clear_open_thread(&name, thread_id);
     Ok(serde_json::json!({ "opened": null }))
 }
 
-fn resume_value(runtime: &Handle, name: &str, live: &agents::LiveRef) -> serde_json::Value {
-    let (model, thinking, models, levels) = model_fields(runtime, &live.brain);
-    let thread = mancer_protocol::OpenedThread {
-        id: live.id.clone(),
-        preview: shown_preview(&live.preview),
+async fn resume_value_async(name: &str, live: &agents::LiveRef) -> serde_json::Value {
+    let (model, thinking, models, levels) = model_fields_async(&live.brain).await;
+    let thread = OpenedThread {
+        target: TurnSource::Agent {
+            agent: name.to_string(),
+            thread_id: live.id.clone(),
+        },
+        folder: (!live.folder.is_empty()).then(|| live.folder.clone()),
+        title: shown_preview(&live.preview),
         updated_at: live.updated_at.clone(),
         model,
         thinking,
         levels,
         models,
         lines: Vec::new(),
-        agent: name.to_string(),
-        folder: live.folder.clone(),
     };
     serde_json::to_value(&thread).unwrap_or_else(|_| serde_json::json!({}))
 }
 
-fn create_value(
-    runtime: &Handle,
+async fn create_value_async(
     brain: &Brain,
     name: &str,
     folder: &Path,
-) -> Result<serde_json::Value, String> {
+) -> Result<(String, String, String, Option<String>, serde_json::Value), String> {
     match brain {
-        Brain::Acp(agent) => agent
-            .open(None, folder)
-            .map(|opened| acp_opened_json(&opened, name))
-            .map_err(|error| error.to_string()),
-        Brain::Harn(session) => {
-            let id = runtime
-                .block_on(session.ensure_thread())
+        Brain::Acp { handle, .. } => {
+            let opened = handle
+                .open_async(None, folder)
+                .await
                 .map_err(|error| error.to_string())?;
-            let (model, thinking, models, levels) = model_fields(runtime, brain);
-            let thread = mancer_protocol::OpenedThread {
-                id,
-                preview: String::new(),
+            let id = opened.id.clone();
+            let preview = opened.preview.clone();
+            let updated = opened.updated_at.clone();
+            let stored_folder = (!opened.folder.is_empty()).then(|| opened.folder.clone());
+            let val = acp_opened_json(&opened, name, folder);
+            Ok((id, preview, updated, stored_folder, val))
+        }
+        Brain::Harn(session) => {
+            let id = session
+                .ensure_thread()
+                .await
+                .map_err(|error| error.to_string())?;
+            let (model, thinking, models, levels) = model_fields_async(brain).await;
+            let folder_str = folder.display().to_string();
+            let thread = OpenedThread {
+                target: TurnSource::Agent {
+                    agent: name.to_string(),
+                    thread_id: id.clone(),
+                },
+                folder: Some(folder_str.clone()),
+                title: String::new(),
                 updated_at: String::new(),
                 model,
                 thinking,
                 levels,
                 models,
                 lines: Vec::new(),
-                agent: name.to_string(),
-                folder: folder.display().to_string(),
             };
-            Ok(serde_json::to_value(&thread).unwrap_or_else(|_| serde_json::json!({})))
+            let val = serde_json::to_value(&thread).unwrap_or_else(|_| serde_json::json!({}));
+            Ok((id, String::new(), String::new(), Some(folder_str), val))
         }
     }
 }
 
-fn model_fields(runtime: &Handle, brain: &Brain) -> (String, String, Vec<String>, Vec<String>) {
+async fn model_fields_async(brain: &Brain) -> (String, String, Vec<String>, Vec<String>) {
     match brain {
-        Brain::Acp(agent) => match agent.models() {
+        Brain::Acp { handle, .. } => match handle.models_async().await {
             Ok(list) => (list.current, list.thinking, list.models, list.levels),
             Err(_) => (String::new(), String::new(), Vec::new(), Vec::new()),
         },
-        Brain::Harn(session) => match runtime.block_on(session.models()) {
+        Brain::Harn(session) => match session.models().await {
             Ok(choices) => (
                 choices.current,
                 choices.thinking,
@@ -295,64 +384,21 @@ fn model_fields(runtime: &Handle, brain: &Brain) -> (String, String, Vec<String>
     }
 }
 
-fn json_str(value: &serde_json::Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_string()
-}
-
-pub(super) fn acp_value(
-    agent: &mancer_acp::AgentHandle,
-    project: &Path,
-    call: DeskCall,
-) -> Result<serde_json::Value, String> {
-    match call {
-        DeskCall::Threads => Err("the thread list is collected once".to_string()),
-        DeskCall::Open { .. } => Err("open a thread from its own process".to_string()),
-        DeskCall::Models => agent
-            .models()
-            .map(|list| {
-                serde_json::json!({
-                    "current": list.current,
-                    "thinking": list.thinking,
-                    "models": list.models,
-                    "levels": list.levels,
-                })
-            })
-            .map_err(|error| error.to_string()),
-        DeskCall::Model(model) => agent
-            .set_model(&model)
-            .map(|list| {
-                serde_json::json!({
-                    "current": list.current,
-                    "thinking": list.thinking,
-                    "models": list.models,
-                    "levels": list.levels,
-                })
-            })
-            .map_err(|error| error.to_string()),
-        DeskCall::Thinking(level) => agent
-            .set_thinking(&level)
-            .map(|()| serde_json::json!({}))
-            .map_err(|error| error.to_string()),
-        DeskCall::Paths(query) => Ok(serde_json::json!({
-            "paths": project_paths(project, &query)
-        })),
-        DeskCall::Delete { .. } => Err("delete the thread from its own process".to_string()),
-    }
-}
-
-pub(super) async fn harn_value(brain: &Brain, call: DeskCall) -> Result<serde_json::Value, String> {
-    let Brain::Harn(session) = brain else {
-        return Err("this agent has no threads".to_string());
-    };
-    match call {
-        DeskCall::Threads => Err("the thread list is collected once".to_string()),
-        DeskCall::Open { .. } => Err("open a thread from its own process".to_string()),
-        DeskCall::Delete { .. } => Err("delete the thread from its own process".to_string()),
-        DeskCall::Models => {
+async fn agent_models_value(brain: &Brain) -> Result<serde_json::Value, String> {
+    match brain {
+        Brain::Acp { handle, .. } => {
+            let list = handle
+                .models_async()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(serde_json::json!({
+                "current": list.current,
+                "thinking": list.thinking,
+                "models": list.models,
+                "levels": list.levels,
+            }))
+        }
+        Brain::Harn(session) => {
             let choices = session.models().await.map_err(|error| error.to_string())?;
             Ok(serde_json::json!({
                 "current": choices.current,
@@ -361,9 +407,28 @@ pub(super) async fn harn_value(brain: &Brain, call: DeskCall) -> Result<serde_js
                 "levels": choices.levels,
             }))
         }
-        DeskCall::Model(model) => {
+    }
+}
+
+async fn agent_set_model_value(brain: &Brain, model: &str) -> Result<serde_json::Value, String> {
+    match brain {
+        Brain::Acp { handle, .. } => {
+            let h = handle.clone();
+            let m = model.to_string();
+            let list = tokio::task::spawn_blocking(move || h.set_model(&m))
+                .await
+                .map_err(|_| "the model call stopped".to_string())?
+                .map_err(|error| error.to_string())?;
+            Ok(serde_json::json!({
+                "current": list.current,
+                "thinking": list.thinking,
+                "models": list.models,
+                "levels": list.levels,
+            }))
+        }
+        Brain::Harn(session) => {
             let levels = session
-                .set_model(&model)
+                .set_model(model)
                 .await
                 .map_err(|error| error.to_string())?;
             let choices = session.models().await.map_err(|error| error.to_string())?;
@@ -374,27 +439,47 @@ pub(super) async fn harn_value(brain: &Brain, call: DeskCall) -> Result<serde_js
                 "levels": levels,
             }))
         }
-        DeskCall::Thinking(level) => {
+    }
+}
+
+async fn agent_set_thinking_value(brain: &Brain, level: &str) -> Result<serde_json::Value, String> {
+    match brain {
+        Brain::Acp { handle, .. } => {
+            let h = handle.clone();
+            let lvl = level.to_string();
+            tokio::task::spawn_blocking(move || h.set_thinking(&lvl))
+                .await
+                .map_err(|_| "the thinking call stopped".to_string())?
+                .map_err(|error| error.to_string())?;
+            Ok(serde_json::json!({}))
+        }
+        Brain::Harn(session) => {
             session
-                .set_thinking(&level)
+                .set_thinking(level)
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(serde_json::json!({}))
         }
-        DeskCall::Paths(query) => {
-            let paths = session
-                .paths(&query)
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(serde_json::json!({ "paths": paths }))
-        }
     }
 }
 
-pub(super) fn acp_opened_json(opened: &mancer_acp::AcpOpened, agent: &str) -> serde_json::Value {
-    let thread = mancer_protocol::OpenedThread {
-        id: opened.id.clone(),
-        preview: opened.preview.clone(),
+pub(super) fn acp_opened_json(
+    opened: &mancer_acp::AcpOpened,
+    agent: &str,
+    fallback_folder: &Path,
+) -> serde_json::Value {
+    let folder = if opened.folder.is_empty() {
+        Some(fallback_folder.display().to_string())
+    } else {
+        Some(opened.folder.clone())
+    };
+    let thread = OpenedThread {
+        target: TurnSource::Agent {
+            agent: agent.to_string(),
+            thread_id: opened.id.clone(),
+        },
+        folder,
+        title: shown_preview(&opened.preview),
         updated_at: opened.updated_at.clone(),
         model: opened.model.clone(),
         thinking: opened.thinking.clone(),
@@ -410,8 +495,6 @@ pub(super) fn acp_opened_json(opened: &mancer_acp::AcpOpened, agent: &str) -> se
                 })
             })
             .collect(),
-        agent: agent.to_string(),
-        folder: opened.folder.clone(),
     };
     serde_json::to_value(&thread).unwrap_or_else(|_| serde_json::json!({}))
 }
@@ -456,9 +539,9 @@ pub(super) fn project_paths(root: &Path, query: &str) -> Vec<String> {
     if let Some(cached) = cached_paths(root) {
         return filter_paths(&needle, &cached);
     }
-    if !PATH_WALK
+    if PATH_WALK
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-        .is_ok()
+        .is_err()
     {
         return filter_paths(&needle, &cached_paths(root).unwrap_or_default());
     }
@@ -518,9 +601,7 @@ pub(super) fn path_cache() -> &'static Mutex<Option<PathCache>> {
 }
 
 pub(super) fn cached_paths(root: &Path) -> Option<Vec<String>> {
-    let cache = path_cache()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let cache = lock(path_cache());
     let cache = cache.as_ref()?;
     if cache.root == root && cache.at.elapsed() < Duration::from_secs(5) {
         Some(cache.paths.clone())
@@ -530,9 +611,7 @@ pub(super) fn cached_paths(root: &Path) -> Option<Vec<String>> {
 }
 
 pub(super) fn store_paths(root: &Path, paths: &[String]) {
-    *path_cache()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = Some(PathCache {
+    *lock(path_cache()) = Some(PathCache {
         root: root.to_path_buf(),
         paths: paths.to_vec(),
         at: Instant::now(),
@@ -564,47 +643,57 @@ pub(super) fn filter_paths(needle: &str, paths: &[String]) -> Vec<String> {
 }
 
 pub(super) fn config_get(
-    hub: &Hub,
+    hub: &Arc<Hub>,
+    conn_id: ConnId,
     id: u64,
     session: &SessionId,
-    roster: &Mutex<Roster>,
+    roster: &Arc<Mutex<Roster>>,
     section: &str,
 ) {
-    if let Err((code, message)) = hub.ready(session, false) {
-        hub.send_error(Some(id), code, message);
+    if let Err((code, message)) = hub.check_session(conn_id, session) {
+        hub.send_error(conn_id, Some(id), code, message);
         return;
     }
     if section != "agents" {
-        hub.send_error(Some(id), CODE_PARAMS, "unknown section");
+        hub.send_error(conn_id, Some(id), CODE_PARAMS, "unknown section");
         return;
     }
-    agents::wait_boot(roster);
-    hub.send_result(id, &agent_section(&lock(roster)));
+    let worker = Arc::clone(hub);
+    let roster = Arc::clone(roster);
+    tokio::spawn(async move {
+        wait_boot_async(&roster).await;
+        let payload = agent_section(&lock(&roster));
+        worker.send_result(conn_id, id, &payload);
+    });
 }
 
 pub(super) fn config_set(
     hub: &Arc<Hub>,
+    conn_id: ConnId,
     id: u64,
     session: &SessionId,
     roster: &Arc<Mutex<Roster>>,
-    turn_runtime: &Handle,
     section: &str,
     agents: Vec<mancer_protocol::AgentConfig>,
 ) {
-    if let Err((code, message)) = hub.ready(session, true) {
-        hub.send_error(Some(id), code, message);
+    if let Err((code, message)) = hub.check_session(conn_id, session) {
+        hub.send_error(conn_id, Some(id), code, message);
+        return;
+    }
+    if hub.any_turn_busy() {
+        hub.send_error(conn_id, Some(id), CODE_TURN, "a turn is already running");
         return;
     }
     if section != "agents" {
-        hub.send_error(Some(id), CODE_PARAMS, "unknown section");
+        hub.send_error(conn_id, Some(id), CODE_PARAMS, "unknown section");
         return;
     }
     let specs = {
-        let roster = lock(roster);
+        let guard = lock(roster);
         agents
             .into_iter()
             .map(|agent| {
-                let system = roster.system_of(&agent.name);
+                let system = guard.system_of(&agent.name);
                 mancer_lua::AgentSpec {
                     name: agent.name,
                     argv: agent.argv,
@@ -615,35 +704,27 @@ pub(super) fn config_set(
     };
     let roster = Arc::clone(roster);
     let worker = Arc::clone(hub);
-    let turn_runtime = turn_runtime.clone();
-    let spawned = std::thread::Builder::new()
-        .name("mancer-config".to_string())
-        .spawn(move || {
-            let install_errors = agents::install_missing(&roster, &specs);
-            let (tx, rx) = std::sync::mpsc::channel();
-            let saving = Arc::clone(&roster);
-            turn_runtime.spawn(async move {
-                let result = agents::save(&saving, specs, install_errors).await;
-                let _ = tx.send(result);
-            });
-            let result = rx
-                .recv()
-                .unwrap_or_else(|_| Err("the agent update stopped".to_string()));
-            match result {
-                Ok(views) => {
-                    let from_cli = lock(&roster).from_cli();
-                    worker.send_result(id, &agent_section_views(from_cli, &views));
-                }
-                Err(message) => worker.send_error(Some(id), CODE_TURN, &message),
+    tokio::spawn(async move {
+        let r_for_install = Arc::clone(&roster);
+        let specs_for_install = specs.clone();
+        let install_errors = tokio::task::spawn_blocking(move || {
+            agents::install_missing(&r_for_install, &specs_for_install)
+        })
+        .await
+        .unwrap_or_default();
+
+        match agents::save(&roster, specs, install_errors).await {
+            Ok(views) => {
+                let from_cli = lock(&roster).is_from_cli();
+                worker.send_result(conn_id, id, &agent_section_views(from_cli, &views));
             }
-        });
-    if spawned.is_err() {
-        hub.send_error(Some(id), CODE_TURN, "the config call failed");
-    }
+            Err(message) => worker.send_error(conn_id, Some(id), CODE_TURN, &message),
+        }
+    });
 }
 
 pub(super) fn agent_section(roster: &Roster) -> serde_json::Value {
-    agent_section_views(roster.from_cli(), &roster.views())
+    agent_section_views(roster.is_from_cli(), &roster.views())
 }
 
 pub(super) fn agent_section_views(from_cli: bool, views: &[AgentView]) -> serde_json::Value {

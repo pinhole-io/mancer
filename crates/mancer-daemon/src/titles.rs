@@ -15,7 +15,6 @@ use superglue::http::{ClientConfig, HttpClient};
 use superglue::openai::ChatMessage;
 use superglue::providers::ProviderCredentials;
 use superglue::tools::ToolRegistry;
-use tokio::runtime::Handle;
 
 const TITLE_CHARS: usize = 80;
 const SOURCE_CHARS: usize = 500;
@@ -61,10 +60,11 @@ impl Titles {
         }
         let legacy = config_dir.map(|dir| dir.join("titles.json"));
         let names = legacy.as_deref().and_then(read_titles).unwrap_or_default();
-        if !names.is_empty() && write_titles(&path, &names).is_ok() {
-            if let Some(old) = legacy {
-                let _ = fs::remove_file(old);
-            }
+        if !names.is_empty()
+            && write_titles(&path, &names).is_ok()
+            && let Some(old) = legacy
+        {
+            let _ = fs::remove_file(old);
         }
         Self {
             path: Some(path),
@@ -94,44 +94,26 @@ impl Titles {
             let _ = write_titles(path, &names);
         }
     }
-
-    /// The stored title, or a new one from the first message.
-    pub(crate) fn ensure(
-        &self,
-        runtime: &Handle,
-        agent: &str,
-        id: &str,
-        model: &str,
-        source: Option<&str>,
-    ) -> Option<String> {
-        if let Some(title) = self.get(agent, id) {
-            return Some(title);
-        }
-        let source = source.map(str::trim).filter(|text| !text.is_empty())?;
-        let title = runtime.block_on(name_message(model, source))?;
-        self.remember(agent, id, &title);
-        Some(title)
-    }
 }
 
 /// Use a saved title. This does not call the model.
-pub(crate) fn use_saved(titles: &Titles, agent: &str, value: &mut Value) {
-    let Some(id) = value.get("id").and_then(Value::as_str) else {
-        return;
-    };
+pub(crate) fn use_saved(titles: &Titles, agent: &str, id: &str, value: &mut Value) {
     let Some(title) = titles.get(agent, id) else {
         return;
     };
     if let Some(object) = value.as_object_mut() {
-        object.insert("preview".to_string(), Value::String(title));
+        object.insert("title".to_string(), Value::String(title));
     }
 }
 
-pub(crate) fn apply(titles: &Titles, runtime: &Handle, agent: &str, value: &mut Value) {
-    let Some(id) = value.get("id").and_then(Value::as_str).map(str::to_string) else {
-        return;
-    };
+pub(crate) async fn apply_async(titles: &Titles, agent: &str, id: &str, value: &mut Value) {
     if id.is_empty() {
+        return;
+    }
+    if let Some(title) = titles.get(agent, id) {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("title".to_string(), Value::String(title));
+        }
         return;
     }
     let model = value
@@ -139,12 +121,19 @@ pub(crate) fn apply(titles: &Titles, runtime: &Handle, agent: &str, value: &mut 
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let source = value.get("lines").and_then(first_user);
-    let Some(title) = titles.ensure(runtime, agent, &id, &model, source.as_deref()) else {
+    let Some(source) = value
+        .get("lines")
+        .and_then(first_user)
+        .filter(|text| !text.trim().is_empty())
+    else {
         return;
     };
+    let Some(title) = name_message(&model, &source).await else {
+        return;
+    };
+    titles.remember(agent, id, &title);
     if let Some(object) = value.as_object_mut() {
-        object.insert("preview".to_string(), Value::String(title));
+        object.insert("title".to_string(), Value::String(title));
     }
 }
 
@@ -236,6 +225,16 @@ fn key(agent: &str, id: &str) -> String {
     format!("{agent}/{id}")
 }
 
+pub(crate) fn state_dir(config_dir: Option<&Path>) -> PathBuf {
+    match config_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::var_os("MANCER_CONFIG")
+            .filter(|val| !val.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(home_dir),
+    }
+}
+
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
@@ -311,26 +310,28 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_title_is_reused() {
+    fn a_saved_title_is_reused() -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!("mancer-titles-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
         let titles = Titles::open(Some(&dir));
         titles.remember("harn", "t1", "Nick says hello");
         assert_eq!(titles.get("harn", "t1").as_deref(), Some("Nick says hello"));
         let again = Titles::open(Some(&dir));
         assert_eq!(again.get("harn", "t1").as_deref(), Some("Nick says hello"));
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn a_config_copy_moves_into_the_state_directory() {
+    fn a_config_copy_moves_into_the_state_directory() -> Result<(), String> {
         let root = std::env::temp_dir().join(format!("mancer-title-move-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let config = root.join("config");
         let state = root.join("state");
-        std::fs::create_dir_all(&config).expect("config");
-        std::fs::write(config.join("titles.json"), r#"{"harn/t1":"Hello"}"#).expect("old");
+        std::fs::create_dir_all(&config).map_err(|error| error.to_string())?;
+        std::fs::write(config.join("titles.json"), r#"{"harn/t1":"Hello"}"#)
+            .map_err(|error| error.to_string())?;
         let titles = Titles::open_at(&state, Some(&config));
         assert_eq!(titles.get("harn", "t1").as_deref(), Some("Hello"));
         assert!(state.join("titles.json").is_file());
@@ -338,5 +339,6 @@ mod tests {
         let again = Titles::open_at(&state, None);
         assert_eq!(again.get("harn", "t1").as_deref(), Some("Hello"));
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 }

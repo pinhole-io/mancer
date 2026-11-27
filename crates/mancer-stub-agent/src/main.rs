@@ -2,13 +2,18 @@
 //!
 //! On each prompt it asks to execute `echo` plus the prompt text, then replies with that text.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, ContentBlock, ContentChunk, InitializeRequest, InitializeResponse,
     NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
-    PromptResponse, RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate,
-    StopReason, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    PromptResponse, RequestPermissionRequest, SessionCapabilities, SessionId, SessionNotification,
+    SessionSystemPromptCapabilities, SessionUpdate, StopReason, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Stdio, on_receive_request};
+
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -24,16 +29,20 @@ async fn run() -> Result<(), agent_client_protocol::Error> {
         .name("stub")
         .on_receive_request(
             async |request: InitializeRequest, responder, _connection| {
-                responder.respond(
-                    InitializeResponse::new(request.protocol_version)
-                        .agent_capabilities(AgentCapabilities::new()),
-                )
+                let capabilities = AgentCapabilities::new().session_capabilities(
+                    SessionCapabilities::new()
+                        .system_prompt(SessionSystemPromptCapabilities::new()),
+                );
+                responder
+                    .respond(InitializeResponse::new(request.protocol_version).agent_capabilities(capabilities))
             },
             on_receive_request!(),
         )
         .on_receive_request(
             async |_request: NewSessionRequest, responder, _connection| {
-                responder.respond(NewSessionResponse::new(SessionId::new("stub-session")))
+                let seq = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+                let id = format!("stub-{}-{seq}", std::process::id());
+                responder.respond(NewSessionResponse::new(SessionId::new(id)))
             },
             on_receive_request!(),
         )
@@ -56,6 +65,11 @@ async fn run() -> Result<(), agent_client_protocol::Error> {
                         ),
                         vec![
                             PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
+                            PermissionOption::new(
+                                "allow_always",
+                                "Allow Always",
+                                PermissionOptionKind::AllowAlways,
+                            ),
                             PermissionOption::new("deny", "Deny", PermissionOptionKind::RejectOnce),
                         ],
                     ))
@@ -64,7 +78,7 @@ async fn run() -> Result<(), agent_client_protocol::Error> {
                         let allowed = matches!(
                             &permission.outcome,
                             agent_client_protocol::v1::schema::RequestPermissionOutcome::Selected(selected)
-                                if selected.option_id.0.as_ref() == "allow"
+                                if matches!(selected.option_id.0.as_ref(), "allow" | "allow_always")
                         );
                         let text = if allowed {
                             prompt

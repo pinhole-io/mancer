@@ -1,13 +1,14 @@
-//! Settings pane. Agents is the first section. Style is the second.
+//! Settings pane. Agents, Bots, and Style tabs.
 
 use gpui::{Context, Entity, MouseButton, SharedString, div, prelude::*, px};
 use mancer_protocol::{
-    AgentConfig, MAX_AGENT_ARGS, MAX_AGENTS, valid_agent_name, valid_agent_word,
+    AgentConfig, BotSummary, MAX_AGENT_ARGS, MAX_AGENTS, valid_agent_name, valid_agent_word,
 };
 
 use crate::composer::Composer;
 use crate::style::{self, Tone};
 
+use super::bot_builder::{self, BotBuilderPane};
 use super::{Desk, Menu};
 
 /// Which surface fills the main pane.
@@ -17,10 +18,11 @@ pub(crate) enum Pane {
     Settings,
 }
 
-/// Which list is open inside Settings.
+/// Which tab is open inside Settings.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section {
     Agents,
+    Bots,
     Style,
 }
 
@@ -46,20 +48,34 @@ const PRESETS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("add-cursor", "Cursor", "cursor", "agent", &["acp"]),
 ];
 
-/// The settings page. The left list is the section. The right list is the rows.
-pub(crate) fn view(
-    cx: &mut Context<Desk>,
-    drafts: &[AgentDraft],
-    from_cli: bool,
-    error: &str,
-    section: Section,
-) -> impl gpui::IntoElement {
+pub(super) struct SettingsState<'a> {
+    pub(super) drafts: &'a [AgentDraft],
+    pub(super) from_cli: bool,
+    pub(super) error: &'a str,
+    pub(super) bots: &'a [BotSummary],
+    pub(super) bot_builder: &'a BotBuilderPane,
+    pub(super) role_focused: bool,
+    pub(super) section: Section,
+}
+
+/// The settings page. The left list is the section. The right area is the active tab.
+pub(super) fn view(cx: &mut Context<Desk>, state: SettingsState<'_>) -> impl gpui::IntoElement {
+    let SettingsState {
+        drafts,
+        from_cli,
+        error,
+        bots,
+        bot_builder,
+        role_focused,
+        section,
+    } = state;
     let names = drafts
         .iter()
         .map(|draft| draft.name.read(cx).text().trim().to_string())
         .collect::<Vec<_>>();
     let body = match section {
         Section::Agents => agents(cx, drafts, &names, from_cli, error).into_any_element(),
+        Section::Bots => bot_builder::view(cx, bots, bot_builder, role_focused).into_any_element(),
         Section::Style => style_page().into_any_element(),
     };
     div()
@@ -89,6 +105,13 @@ fn sections(cx: &mut Context<Desk>, current: Section) -> impl gpui::IntoElement 
             "section-agents",
             "Agents",
             Section::Agents,
+            current,
+        ))
+        .child(section_row(
+            cx,
+            "section-bots",
+            "Bots",
+            Section::Bots,
             current,
         ))
         .child(section_row(
@@ -129,6 +152,9 @@ fn section_row(
         MouseButton::Left,
         cx.listener(move |desk, _, _, cx| {
             desk.section = section;
+            if section == Section::Bots {
+                desk.link.bots();
+            }
             cx.notify();
         }),
     )
@@ -327,6 +353,7 @@ impl Desk {
             self.fill_drafts(&self.roster.clone(), cx);
         }
         self.link.config_get();
+        self.link.bots();
     }
 
     pub(super) fn show_agents(

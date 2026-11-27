@@ -164,11 +164,8 @@ pub fn accept(repo: &Path, id: &str) -> Result<(), String> {
 
 pub fn toss(repo: &Path, id: &str) -> Result<(), String> {
     let repo = require_git_root(repo)?;
-    let branch = branch_of(id)?;
+    let _ = branch_of(id)?;
     let _ = tree_path(&repo, id)?;
-    if !merged_into_head(&repo, &branch)? {
-        return Err("unmerged branch".to_string());
-    }
     remove_tree(&repo, id)
 }
 
@@ -176,7 +173,7 @@ fn remove_tree(repo: &Path, id: &str) -> Result<(), String> {
     let branch = branch_of(id)?;
     let path = tree_path(repo, id)?;
     let status = host_git(repo)
-        .args(["worktree", "remove"])
+        .args(["worktree", "remove", "--force"])
         .arg(&path)
         .status()
         .map_err(|_| "git worktree remove failed".to_string())?;
@@ -184,7 +181,7 @@ fn remove_tree(repo: &Path, id: &str) -> Result<(), String> {
         return Err("git worktree remove failed".to_string());
     }
     let deleted = host_git(repo)
-        .args(["branch", "-d", &branch])
+        .args(["branch", "-D", &branch])
         .status()
         .map_err(|_| "git branch delete failed".to_string())?;
     if !deleted.success() {
@@ -196,18 +193,6 @@ fn remove_tree(repo: &Path, id: &str) -> Result<(), String> {
             .join(format!("{id}.base")),
     );
     Ok(())
-}
-
-fn merged_into_head(repo: &Path, branch: &str) -> Result<bool, String> {
-    let status = host_git(repo)
-        .args(["merge-base", "--is-ancestor", branch, "HEAD"])
-        .status()
-        .map_err(|_| "git could not read the branch".to_string())?;
-    match status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err("git could not read the branch".to_string()),
-    }
 }
 
 fn require_git_root(repo: &Path) -> Result<PathBuf, String> {
@@ -431,17 +416,21 @@ mod tests {
     }
 
     #[test]
-    fn toss_refuses_an_unmerged_branch() -> Result<(), String> {
+    fn toss_discards_an_unmerged_branch() -> Result<(), String> {
         let root = repo("main")?;
         let row = open(&root)?;
-        commit_file(std::path::Path::new(&row.path), "note.txt", "keep")?;
-        match toss(&root, &row.id) {
-            Err(error) if error == "unmerged branch" => {}
-            Err(error) => return Err(error),
-            Ok(()) => return Err("toss removed an unmerged branch".to_string()),
+        commit_file(std::path::Path::new(&row.path), "note.txt", "discard-me")?;
+        std::fs::write(
+            std::path::Path::new(&row.path).join("dirty.txt"),
+            "untracked",
+        )
+        .map_err(|error| error.to_string())?;
+        toss(&root, &row.id)?;
+        if std::path::Path::new(&row.path).exists() || !list(&root)?.is_empty() {
+            return Err("the unmerged tree was not removed".to_string());
         }
-        if !std::path::Path::new(&row.path).exists() || list(&root)?.len() != 1 {
-            return Err("the unmerged tree was removed".to_string());
+        if root.join("note.txt").exists() {
+            return Err("tossed commit appeared on main".to_string());
         }
         let _ = std::fs::remove_dir_all(&root);
         Ok(())

@@ -161,13 +161,29 @@ pub fn pump(
 ) -> Result<Vec<mancer_protocol::ServerNotice>, String> {
     let mut notices = Vec::new();
     match refresh(lua, supervisor)? {
-        Reload::Failed(message) => notices.push(mancer_protocol::ServerNotice::Error { message }),
+        Reload::Failed(message) => notices.push(mancer_protocol::ServerNotice::Error {
+            source: None,
+            message,
+        }),
         Reload::Same | Reload::Applied => {}
     }
     while let Some(item) = supervisor.poll_notice() {
         notices.push(notice(&item));
     }
     Ok(notices)
+}
+
+impl ServiceHost {
+    pub fn new(supervisor: Supervisor, config_dir: Option<PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            supervisor,
+            config_dir,
+        })
+    }
+
+    pub fn stop_session(&self, session_id: &mancer_protocol::SessionId) {
+        self.supervisor.stop_session(session_id.as_str());
+    }
 }
 
 #[cfg(test)]
@@ -180,32 +196,26 @@ mod tests {
     use super::{ServiceHost, ServiceOp, open, run};
 
     #[test]
-    fn a_service_list_frame_runs_without_a_socket() {
+    fn a_service_list_frame_runs_without_a_socket() -> Result<(), String> {
         let frame = ClientFrame::ServiceList {
             id: 1,
-            session_id: SessionId::new("desk").expect("session"),
+            session_id: SessionId::new("desk").map_err(|error| error.to_string())?,
         };
         let ClientFrame::ServiceList { .. } = frame else {
-            panic!("service list frame");
+            return Err("expected service list frame".to_string());
         };
-        let lua = Runtime::open(None, Arc::new(InMemoryStore::default())).expect("lua");
+        let lua = Runtime::open(None, Arc::new(InMemoryStore::default()))
+            .map_err(|error| error.to_string())?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("runtime");
+            .map_err(|error| error.to_string())?;
         runtime.block_on(async {
-            let host = ServiceHost::new(open(&lua).expect("supervisor"), None);
-            let listed = run(&host, &lua, ServiceOp::List).expect("list");
+            let supervisor = open(&lua).map_err(|error| error.to_string())?;
+            let host = ServiceHost::new(supervisor, None);
+            let listed = run(&host, &lua, ServiceOp::List)?;
             assert!(listed.get("services").is_some());
-        });
-    }
-}
-
-impl ServiceHost {
-    pub fn new(supervisor: Supervisor, config_dir: Option<PathBuf>) -> Arc<Self> {
-        Arc::new(Self {
-            supervisor,
-            config_dir,
+            Ok(())
         })
     }
 }

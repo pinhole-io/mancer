@@ -259,8 +259,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn weekdays_skip_the_weekend() {
-        let schedule = parse("weekdays 08:00").expect("schedule");
+    fn weekdays_skip_the_weekend() -> Result<(), ScheduleError> {
+        let schedule = parse("weekdays 08:00")?;
         let thursday_nine = 9 * 3_600;
         assert_eq!(
             next_after(&schedule, thursday_nine),
@@ -269,18 +269,20 @@ mod tests {
         let friday_nine = 86_400 + 9 * 3_600;
         let monday = 4 * 86_400 + 8 * 3_600;
         assert_eq!(next_after(&schedule, friday_nine), Some(monday));
+        Ok(())
     }
 
     #[test]
-    fn daily_and_every_and_cron_move_forward() {
-        let daily = parse("daily 08:00").expect("daily");
+    fn daily_and_every_and_cron_move_forward() -> Result<(), ScheduleError> {
+        let daily = parse("daily 08:00")?;
         assert_eq!(next_after(&daily, 8 * 3_600), Some(86_400 + 8 * 3_600));
-        let every = parse("every 15m").expect("every");
+        let every = parse("every 15m")?;
         assert_eq!(next_after(&every, 1_000), Some(1_000 + 900));
-        let cron = parse("0 8 * * 1").expect("cron");
+        let cron = parse("0 8 * * 1")?;
         let monday = 4 * 86_400 + 8 * 3_600;
         assert_eq!(next_after(&cron, 0), Some(monday));
         assert!(parse("every 1s").is_err());
         assert!(parse("0 8 * * 1,2").is_err());
+        Ok(())
     }
 }

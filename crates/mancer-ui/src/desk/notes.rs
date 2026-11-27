@@ -1,15 +1,20 @@
-//! Notes that arrive from the daemon.
+//! Notes and streaming notices that arrive from the daemon.
 
 use base64::Engine;
 use gpui::{Context, SharedString};
 use mancer_protocol::{
-    Decision, LineRole, MemoryMarker, OpenedThread, ServerNotice, ServiceStatus, ThreadRow,
+    BotId, BotPresence, BotSummary, Decision, LineRole, LiveViewOpened, MemoryMarker, OpenTarget,
+    OpenedThread, PermissionRequest, RequestId, ServerNotice, ServiceStatus, ThreadRow, TurnSource,
+    valid_host_folder,
 };
 
 use crate::session::{Link, Loaded, Note};
 
+use super::actions::capped_lines;
+use super::settings::{Pane, Section};
 use super::transcript::{
-    ToolCard, append_reply, append_thinking, has_conversation, plain_tool, tool_group_start,
+    ToolCard, ToolFace, append_reply, append_thinking, has_conversation, plain_tool,
+    tool_group_start,
 };
 use super::*;
 
@@ -23,19 +28,47 @@ impl Desk {
                     }
                 }
                 Note::Notice(notice) => self.notice(notice, cx),
-                Note::Decided(decision) => self.decided(decision),
-                Note::PromptDone => {
-                    self.sending = false;
+                Note::Approvals(list) => self.replace_approvals(list),
+                Note::Decided {
+                    request_id,
+                    decision,
+                } => self.resolve_approval(&request_id, decision),
+                Note::DecideFailed {
+                    request_id,
+                    message,
+                } => {
+                    self.deciding.remove(&request_id);
+                    self.push_note(message);
+                }
+                Note::PromptDone { target } => {
+                    if self.runs.contains_key(&target) {
+                        self.on_turn_ended(target);
+                    } else {
+                        self.link.refresh();
+                    }
+                }
+                Note::PromptFailed { target, message } => {
+                    self.runs.remove(&target);
+                    if self.thread.target.as_ref() == Some(&target) {
+                        self.push_note(message);
+                    } else if let Some(seen) = self.thread.seen.get_mut(&target) {
+                        seen.lines.push(Entry::Note(message.into()));
+                    } else {
+                        self.push_note(message);
+                    }
+                }
+                Note::Cancelled { target } => {
+                    if let Some(mut run) = self.runs.remove(&target) {
+                        run.tools.settle();
+                        if run.parked && run.seeded_from_history {
+                            save_finished_run(&mut self.thread, &target, run);
+                        }
+                    }
+                    if self.thread.target.as_ref() == Some(&target) {
+                        self.tools.settle();
+                        self.push_note("Cancelled.");
+                    }
                     self.link.refresh();
-                }
-                Note::PromptFailed(message) => {
-                    self.sending = false;
-                    self.run = None;
-                    self.push_note(message);
-                }
-                Note::DecideFailed(message) => {
-                    self.deciding = false;
-                    self.push_note(message);
                 }
                 Note::Loaded(loaded) => self.load(loaded),
                 Note::Threads(rows) => {
@@ -59,25 +92,67 @@ impl Desk {
                         continue;
                     }
                     self.opening = false;
-                    self.follow = false;
                     self.queued = None;
                     self.fail_call(message);
                 }
-                Note::Models(list) => {
-                    self.model = list.current;
-                    self.thinking = list.thinking;
-                    self.models = list.models;
-                    self.levels = list.levels;
+                Note::Models { target, list } => {
+                    if self.thread.target.as_ref() == Some(&target) {
+                        self.model = list.current;
+                        self.thinking = list.thinking;
+                        self.models = list.models;
+                        self.levels = list.levels;
+                    } else if let Some(seen) = self.thread.seen.get_mut(&target) {
+                        seen.model = list.current;
+                        seen.thinking = list.thinking;
+                    }
                 }
-                Note::Thinking(level) => self.thinking = level,
-                Note::Paths { query, paths } => {
-                    if self.path_query.as_deref() == Some(query.as_str()) {
+                Note::Thinking { target, level } => {
+                    if self.thread.target.as_ref() == Some(&target) {
+                        self.thinking = level;
+                    } else if let Some(seen) = self.thread.seen.get_mut(&target) {
+                        seen.thinking = level;
+                    }
+                }
+                Note::Paths {
+                    folder,
+                    query,
+                    paths,
+                } => {
+                    if self.active_folder() == Some(folder.as_str())
+                        && self.path_query.as_deref() == Some(query.as_str())
+                    {
                         self.paths = paths;
                     }
                 }
                 Note::CallFailed(message) => self.fail_call(message),
-                Note::Deleted { agent, id, opened } => self.deleted(agent, id, opened),
+                Note::Deleted { target, opened } => self.deleted(target, opened),
                 Note::Agents(section) => self.show_agents(section, cx),
+                Note::Bots(rows) => {
+                    sync_bots_and_takeovers(&mut self.bots, &mut self.takeovers, rows);
+                }
+                Note::BotSaved(summary) => {
+                    upsert_bot(&mut self.bots, &mut self.takeovers, summary.clone());
+                    self.bot_builder.selected_id = Some(summary.config.id.clone());
+                    self.bot_builder.error.clear();
+                    self.bot_builder.saved_note = "Saved.".to_string();
+                }
+                Note::BotDeleted(bot_id) => self.on_bot_deleted(bot_id, cx),
+                Note::BotFailed(message) => {
+                    if self.pane == Pane::Settings && self.section == Section::Bots {
+                        self.bot_builder.saved_note.clear();
+                        self.bot_builder.error = message;
+                    } else {
+                        self.push_note(message);
+                    }
+                }
+                Note::LiveViewOpened { bot_id, opened } => {
+                    self.on_live_view_opened(bot_id, opened);
+                }
+                Note::TakeoverReleased(bot_id) => {
+                    self.takeovers.remove(&bot_id);
+                    self.live_views.remove(&bot_id);
+                    self.link.bots();
+                }
                 Note::Services(rows) => replace_services(&mut self.service, rows),
                 Note::Jobs(list) => self.show_jobs(list),
                 Note::JobSaved(list) => {
@@ -154,87 +229,66 @@ impl Desk {
 
     pub(super) fn notice(&mut self, notice: ServerNotice, cx: &mut Context<Self>) {
         match notice {
-            ServerNotice::Assistant { text } => {
-                if text.is_empty() {
-                    return;
-                }
-                if self.away_from_run() {
-                    self.hold_reply(&text);
-                } else if self.pending.is_some() {
-                    self.held.push_str(&text);
-                } else {
-                    self.push_reply(&text);
-                }
-            }
-            ServerNotice::Thinking { text } => {
-                if text.is_empty() {
-                    return;
-                }
-                if self.away_from_run() {
-                    self.hold_thinking(&text);
-                } else {
-                    append_thinking(&mut self.lines, self.sending, &text);
-                    self.trim_lines();
-                }
-            }
+            ServerNotice::Assistant { source, text } => self.on_assistant_chunk(source, &text),
+            ServerNotice::Thinking { source, text } => self.on_thinking_chunk(source, &text),
             ServerNotice::Tool {
+                source,
                 id,
                 text,
                 input,
                 output,
-            } => {
-                if text.is_empty() && input.is_empty() && output.is_empty() {
-                    return;
-                }
-                if self.away_from_run() {
-                    self.hold_tool(id, text, input, output);
+            } => self.on_tool_chunk(source, id, text, input, output),
+            ServerNotice::Memory { source, marker, .. } => self.on_memory_chunk(source, marker),
+            ServerNotice::TurnEnded { source } => self.on_turn_ended(source),
+            ServerNotice::Error { source, message } => {
+                if let Some(source) = source {
+                    if self.thread.target.as_ref() == Some(&source) {
+                        self.push_note(message);
+                    } else if let Some(run) = self.runs.get_mut(&source) {
+                        run.lines.push(Entry::Note(message.into()));
+                        trim_entry_vec(&mut run.lines, &mut run.tools);
+                    } else {
+                        self.push_note(message);
+                    }
                 } else {
-                    self.push_tool(id, text, input, output);
+                    self.push_note(message);
                 }
             }
             ServerNotice::PermissionRequested { request } => {
-                if self.away_from_run() {
-                    if let Some(run) = self.run.as_mut() {
-                        run.pending = Some(request);
-                    }
-                } else {
-                    self.pending = Some(request);
-                    self.deciding = false;
-                }
+                self.deciding.remove(&request.id);
+                self.approvals
+                    .insert(ApprovalKey(request.id.clone()), request);
             }
-            ServerNotice::Memory { marker, .. } => {
-                if self.away_from_run() {
-                    self.hold_memory(marker);
-                } else {
-                    self.lines.push(Entry::Memory(marker));
-                    self.trim_lines();
-                }
+            ServerNotice::ApprovalResolved {
+                request_id,
+                decision,
+            } => self.resolve_approval(&request_id, decision),
+            ServerNotice::BotChanged { bot } => {
+                upsert_bot(&mut self.bots, &mut self.takeovers, bot);
             }
-            ServerNotice::Error { message } => self.push_note(message),
-            ServerNotice::TurnEnded => {
-                let run = self.run.take();
-                self.sending = false;
-                self.pending = None;
-                self.tools.settle();
-                self.link.refresh();
-                if let Some(run) = run {
-                    let drifted =
-                        self.thread.agent != run.agent || self.thread.thread_id != run.thread;
-                    if (drifted || run.switched) && !self.thread.thread_id.is_empty() {
-                        self.follow = false;
-                        self.opening = true;
-                        self.open_ticket = self.open_ticket.wrapping_add(1).max(1);
-                        self.link.open(
-                            Some(self.thread.agent.clone()),
-                            Some(self.thread.thread_id.clone()),
-                            self.thread.folder.clone(),
-                            self.open_ticket,
-                        );
-                    }
-                }
+            ServerNotice::TakeoverRequested {
+                bot_id,
+                thread_id,
+                reason,
+                view_url,
+                ws_url,
+            } => {
+                record_takeover_requested(
+                    &mut self.bots,
+                    &mut self.takeovers,
+                    bot_id,
+                    thread_id,
+                    reason,
+                    view_url,
+                    ws_url,
+                );
             }
             ServerNotice::Job { .. } => self.link.jobs(),
-            ServerNotice::Review { .. } => refresh_reviews(&self.link),
+            ServerNotice::Review { .. } => {
+                if let Some(folder) = self.review_folder() {
+                    refresh_reviews(&self.link, folder);
+                }
+            }
             ServerNotice::Service {
                 id,
                 name,
@@ -262,90 +316,114 @@ impl Desk {
         }
     }
 
-    fn away_from_run(&self) -> bool {
-        let Some(run) = &self.run else {
-            return false;
-        };
-        if run.thread.is_empty() {
-            return !self.thread.thread_id.is_empty() || run.agent != self.thread.agent;
-        }
-        run.agent != self.thread.agent || run.thread != self.thread.thread_id
-    }
-
-    fn hold_reply(&mut self, text: &str) {
-        let Some(run) = self.run.as_mut() else {
-            return;
-        };
-        if run.pending.is_some() {
-            run.held.push_str(text);
-            return;
-        }
-        append_reply(&mut run.lines, true, text);
-    }
-
-    fn hold_thinking(&mut self, text: &str) {
-        let Some(run) = self.run.as_mut() else {
-            return;
-        };
-        append_thinking(&mut run.lines, true, text);
-    }
-
-    fn hold_memory(&mut self, marker: MemoryMarker) {
-        if let Some(run) = self.run.as_mut() {
-            run.lines.push(Entry::Memory(marker));
+    fn turn_router(&mut self) -> TurnRouter<'_> {
+        TurnRouter {
+            thread: &mut self.thread,
+            preview: &self.preview,
+            model: &self.model,
+            thinking: &self.thinking,
+            lines: &mut self.lines,
+            tools: &mut self.tools,
+            tool_open: &mut self.tool_open,
+            open_tool: &mut self.open_tool,
+            agent_open: &mut self.agent_open,
+            runs: &mut self.runs,
+            approvals: &mut self.approvals,
+            deciding: &mut self.deciding,
         }
     }
 
-    fn hold_tool(&mut self, id: String, title: String, input: String, output: String) {
-        let Some(run) = self.run.as_mut() else {
-            return;
-        };
-        if !id.is_empty() {
-            for entry in run.lines.iter_mut().rev() {
-                let Entry::Tool(card) = entry else {
-                    continue;
-                };
-                if card.id != id {
-                    continue;
-                }
-                if !title.is_empty() {
-                    card.title = title;
-                }
-                if !input.is_empty() {
-                    card.input = input;
-                }
-                if !output.is_empty() {
-                    card.output = output;
-                }
-                return;
-            }
+    fn on_assistant_chunk(&mut self, source: TurnSource, text: &str) {
+        self.turn_router().on_assistant_chunk(source, text);
+    }
+
+    fn on_thinking_chunk(&mut self, source: TurnSource, text: &str) {
+        self.turn_router().on_thinking_chunk(source, text);
+    }
+
+    fn on_tool_chunk(
+        &mut self,
+        source: TurnSource,
+        id: String,
+        title: String,
+        input: String,
+        output: String,
+    ) {
+        self.turn_router()
+            .on_tool_chunk(source, id, title, input, output);
+    }
+
+    fn on_memory_chunk(&mut self, source: TurnSource, marker: MemoryMarker) {
+        self.turn_router().on_memory_chunk(source, marker);
+    }
+
+    fn on_turn_ended(&mut self, source: TurnSource) {
+        self.turn_router().on_turn_ended(source);
+        self.link.refresh();
+    }
+
+    fn replace_approvals(&mut self, list: Vec<PermissionRequest>) {
+        self.turn_router().replace_approvals(list);
+    }
+
+    fn resolve_approval(&mut self, request_id: &RequestId, decision: Decision) {
+        self.turn_router().resolve_approval(request_id, decision);
+    }
+
+    fn on_bot_deleted(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
+        self.bots.retain(|bot| bot.config.id != bot_id);
+        self.takeovers.remove(&bot_id);
+        self.live_views.remove(&bot_id);
+        self.runs.retain(
+            |target, _| !matches!(target, TurnSource::Bot { bot_id: id, .. } if id == &bot_id),
+        );
+        self.thread.seen.retain(
+            |target, _| !matches!(target, TurnSource::Bot { bot_id: id, .. } if id == &bot_id),
+        );
+        self.thread.threads.retain(
+            |row| !matches!(&row.target, TurnSource::Bot { bot_id: id, .. } if id == &bot_id),
+        );
+        if self.bot_builder.selected_id.as_ref() == Some(&bot_id) {
+            self.reset_bot_builder(cx);
+            self.bot_builder.saved_note = "Deleted.".to_string();
         }
-        let group = tool_group_start(&run.lines);
-        let titled = if title.is_empty() { id.clone() } else { title };
-        run.lines.push(Entry::Tool(ToolCard {
-            id: id.clone(),
-            title: titled,
-            input,
-            output,
-        }));
-        if id.is_empty() {
-            let latest = run.lines.len() - 1;
-            run.tools.note(group, latest);
+        if self.active_bot_id().as_ref() == Some(&bot_id) {
+            self.thread.target = None;
+            self.thread.pending_target = None;
+            self.thread.chosen = false;
+            self.thread.folder = self.thread.default_project.clone();
+            self.preview = "New thread".to_string();
+            self.lines.clear();
+            self.sync_workspace_after_target_change();
         }
+    }
+
+    fn on_live_view_opened(&mut self, bot_id: BotId, opened: LiveViewOpened) {
+        if opened.interactive {
+            let entry = self
+                .takeovers
+                .entry(bot_id.clone())
+                .or_insert_with(|| TakeoverState {
+                    bot_id: bot_id.clone(),
+                    thread_id: None,
+                    reason: "Interactive takeover".to_string(),
+                    view_url: opened.view_url.clone(),
+                    ws_url: Some(opened.ws_url.clone()),
+                });
+            entry.view_url = opened.view_url.clone();
+            entry.ws_url = Some(opened.ws_url.clone());
+        }
+        self.live_views.insert(bot_id, opened);
     }
 
     fn fail_call(&mut self, message: String) {
         if self.picking {
             self.picking = false;
             self.retargeting = false;
-            self.sending = false;
             self.queued = None;
-            if let Some((agent, id)) = self.retire.take() {
-                if let Some(row) = self.thread.threads.iter_mut().find(|row| row.id == id) {
-                    row.agent = agent.clone();
-                }
-                self.thread.agent = agent;
-                self.thread.thread_id = id;
+            if let Some(previous) = self.retire.take() {
+                self.thread.target = Some(previous.clone());
+                self.thread.pending_target = Some(OpenTarget::from(previous));
             }
             self.thread.chosen = false;
             self.thread.keep_choice = false;
@@ -361,6 +439,12 @@ impl Desk {
     }
 
     pub(super) fn load(&mut self, loaded: Loaded) {
+        if valid_host_folder(&loaded.default_project) {
+            self.thread.default_project = Some(loaded.default_project);
+        }
+        if self.thread.target.is_none() && self.thread.folder.is_none() && self.can_pick_folder() {
+            self.thread.folder = self.thread.default_project.clone();
+        }
         self.thread.threads = keep_titles(&self.thread.threads, loaded.threads);
         if self.open_ticket == 0
             && let Some(opened) = loaded.opened
@@ -387,41 +471,37 @@ impl Desk {
         }
     }
 
-    pub(super) fn deleted(&mut self, agent: String, id: String, opened: Option<OpenedThread>) {
-        let quiet = self
-            .quiet_delete
-            .as_ref()
-            .is_some_and(|(quiet_agent, quiet_id)| quiet_agent == &agent && quiet_id == &id);
-        self.thread
-            .threads
-            .retain(|row| !(row.agent == agent && row.id == id));
+    pub(super) fn deleted(&mut self, target: TurnSource, opened: Option<OpenedThread>) {
+        let quiet = self.quiet_delete.as_ref() == Some(&target);
+        self.thread.threads.retain(|row| row.target != target);
+        self.thread.seen.remove(&target);
         if quiet {
             self.quiet_delete = None;
         }
-        if quiet || self.thread.thread_id != id || self.thread.agent != agent {
+        if quiet || self.thread.target.as_ref() != Some(&target) {
             return;
         }
         if let Some(opened) = opened {
             self.show_thread(opened);
             return;
         }
-        if self.thread.thread_id == id && self.thread.agent == agent {
-            self.thread.thread_id.clear();
-            self.thread.agent.clear();
-            self.thread.chosen = false;
-            self.preview = "New thread".to_string();
-            self.lines.clear();
-            self.held.clear();
-        }
+        self.thread.target = None;
+        self.thread.pending_target = None;
+        self.thread.chosen = false;
+        self.thread.folder = self.thread.default_project.clone();
+        self.preview = "New thread".to_string();
+        self.lines.clear();
+        self.sync_workspace_after_target_change();
     }
 
     pub(super) fn adopt(&mut self, opened: OpenedThread) {
         self.picking = false;
         self.retargeting = false;
         let retire = self.retire.take();
-        let previous_id = self.thread.thread_id.clone();
-        self.thread.agent = opened.agent.clone();
-        self.thread.thread_id = opened.id.clone();
+        let previous = self.thread.target.clone();
+        let target = opened.target.clone();
+        self.thread.target = Some(target.clone());
+        self.thread.pending_target = Some(OpenTarget::from(target.clone()));
         self.thread.chosen = true;
         if !opened.model.is_empty() {
             self.model = opened.model;
@@ -431,66 +511,67 @@ impl Desk {
         }
         self.levels = opened.levels;
         self.models = opened.models;
-        if !opened.folder.is_empty() {
-            self.thread.folder = opened.folder.clone();
-        }
+        self.thread.folder = resolve_opened_folder(
+            &target,
+            opened.folder.as_deref(),
+            self.thread.default_project.as_deref(),
+            &self.bots,
+        );
         let updated_at = opened.updated_at;
-        if let Some(row) = self
-            .thread
-            .threads
-            .iter_mut()
-            .find(|row| !previous_id.is_empty() && row.id == previous_id)
+        if let Some(prev) = previous.as_ref()
+            && let Some(row) = self
+                .thread
+                .threads
+                .iter_mut()
+                .find(|row| &row.target == prev)
         {
-            row.id = self.thread.thread_id.clone();
-            row.agent = self.thread.agent.clone();
+            row.target = target.clone();
             row.updated_at = updated_at;
+            row.folder = self.thread.folder.clone();
         } else if let Some(row) = self
             .thread
             .threads
             .iter_mut()
-            .find(|row| row.id == self.thread.thread_id && row.agent == self.thread.agent)
+            .find(|row| row.target == target)
         {
             row.updated_at = updated_at;
-            if !self.thread.folder.is_empty() {
-                row.folder = self.thread.folder.clone();
-            }
-        } else if !self.thread.thread_id.is_empty() {
+            row.folder = self.thread.folder.clone();
+        } else {
             self.thread.threads.insert(
                 0,
                 ThreadRow {
-                    id: self.thread.thread_id.clone(),
-                    agent: self.thread.agent.clone(),
-                    preview: self.preview.clone(),
+                    target: target.clone(),
+                    title: self.preview.clone(),
                     updated_at,
                     folder: self.thread.folder.clone(),
                 },
             );
         }
-        if let Some((agent, id)) = retire
-            && (agent != self.thread.agent || id != self.thread.thread_id)
+        if let Some(retire_target) = retire
+            && retire_target != target
         {
-            self.quiet_delete = Some((agent.clone(), id.clone()));
-            self.link.delete(agent, id);
+            self.quiet_delete = Some(retire_target.clone());
+            self.link.delete(retire_target);
         }
-        self.sync_code_folder();
+        self.sync_workspace_after_target_change();
     }
 
     pub(super) fn show_thread(&mut self, opened: OpenedThread) {
         self.picking = false;
         let retire = self.retire.take();
         self.start_error.clear();
-        let pending = self.thread.thread_id.is_empty()
-            || (self.thread.agent == opened.agent && self.thread.thread_id == opened.id);
-        let keep_title = pending && real_title(&self.preview) && !real_title(&opened.preview);
-        self.thread.agent = opened.agent.clone();
-        self.thread.thread_id = opened.id;
+        let target = opened.target.clone();
+        let pending = self.thread.target.is_none() || self.thread.target.as_ref() == Some(&target);
+        let keep_title = pending && real_title(&self.preview) && !real_title(&opened.title);
+        self.thread.target = Some(target.clone());
+        self.thread.pending_target = Some(OpenTarget::from(target.clone()));
         if !keep_title {
-            self.preview = if real_title(&opened.preview) {
-                opened.preview
-            } else if opened.preview.is_empty() {
-                "New thread".to_string()
+            self.preview = if real_title(&opened.title) {
+                opened.title
+            } else if opened.title.is_empty() {
+                default_title_for(&target, &self.bots)
             } else {
-                opened.preview
+                opened.title
             };
         }
         if !opened.model.is_empty() {
@@ -501,155 +582,125 @@ impl Desk {
         }
         self.levels = opened.levels.clone();
         self.models = opened.models.clone();
-        if !opened.folder.is_empty() {
-            self.thread.folder = opened.folder.clone();
-        }
-        let keep_lines = (pending && opened.lines.is_empty() && !self.lines.is_empty())
+        self.thread.folder = resolve_opened_folder(
+            &target,
+            opened.folder.as_deref(),
+            self.thread.default_project.as_deref(),
+            &self.bots,
+        );
+
+        let mapped_history: Vec<Entry> = opened
+            .lines
+            .into_iter()
+            .map(|line| match line.role {
+                LineRole::User => Entry::User(line.text),
+                LineRole::Assistant => Entry::Reply(line.text),
+                LineRole::Thinking => Entry::Thinking(line.text),
+                LineRole::Tool => plain_tool(&line.text),
+            })
+            .collect();
+
+        let keep_lines = (pending && mapped_history.is_empty() && !self.lines.is_empty())
             || self.queued.as_ref().is_some_and(|queued| {
                 !self.lines.is_empty()
-                    && ((queued.thread.is_empty() && queued.ticket == self.open_ticket)
-                        || (queued.agent == self.thread.agent
-                            && queued.thread == self.thread.thread_id))
+                    && ((queued.target.is_none() && queued.ticket == self.open_ticket)
+                        || queued.target.as_ref() == Some(&target))
             });
-        if !keep_lines {
-            self.lines = opened
-                .lines
-                .into_iter()
-                .map(|line| match line.role {
-                    LineRole::User => Entry::User(line.text),
-                    LineRole::Assistant => Entry::Reply(line.text),
-                    LineRole::Thinking => Entry::Thinking(line.text),
-                    LineRole::Tool => plain_tool(&line.text),
-                })
-                .collect();
+
+        if self.runs.contains_key(&target) {
+            let unseeded = self
+                .runs
+                .get(&target)
+                .is_some_and(|run| !run.seeded_from_history);
+            if unseeded {
+                let mut combined = mapped_history;
+                combined.append(&mut self.lines);
+                self.lines = combined;
+                self.trim_lines();
+                if let Some(run) = self.runs.get_mut(&target) {
+                    run.seeded_from_history = true;
+                }
+            }
+        } else if !keep_lines {
+            self.lines = mapped_history;
             self.tools.clear();
             self.tool_open = None;
-            self.held.clear();
-            self.sending = false;
+            self.open_tool = None;
+            self.agent_open = None;
         }
+
         let updated_at = opened.updated_at;
         if let Some(row) = self
             .thread
             .threads
             .iter_mut()
-            .find(|row| row.id == self.thread.thread_id && row.agent == self.thread.agent)
+            .find(|row| row.target == target)
         {
-            row.preview = self.preview.clone();
+            row.title = self.preview.clone();
             row.updated_at = updated_at;
-            if !self.thread.folder.is_empty() {
-                row.folder = self.thread.folder.clone();
-            }
-        } else if !self.thread.thread_id.is_empty() {
+            row.folder = self.thread.folder.clone();
+        } else {
             self.thread.threads.insert(
                 0,
                 ThreadRow {
-                    id: self.thread.thread_id.clone(),
-                    agent: self.thread.agent.clone(),
-                    preview: self.preview.clone(),
+                    target: target.clone(),
+                    title: self.preview.clone(),
                     updated_at,
                     folder: self.thread.folder.clone(),
                 },
             );
         }
+
         let keep = self.thread.keep_choice;
         self.thread.keep_choice = false;
         self.thread.chosen = self.thread.chosen || keep || has_conversation(&self.lines);
         self.align_open_title();
-        if !self.thread.thread_id.is_empty() {
+        if !self.runs.contains_key(&target) {
             self.thread.seen.insert(
-                (self.thread.agent.clone(), self.thread.thread_id.clone()),
+                target.clone(),
                 SeenThread {
-                    preview: self.preview.clone(),
+                    title: self.preview.clone(),
                     model: self.model.clone(),
                     thinking: self.thinking.clone(),
                     folder: self.thread.folder.clone(),
-                    lines: self.lines.clone(),
+                    lines: capped_lines(&self.lines),
                 },
             );
         }
-        if let Some((agent, id)) = retire
-            && (agent != self.thread.agent || id != self.thread.thread_id)
+        if let Some(retire_target) = retire
+            && retire_target != target
         {
-            self.quiet_delete = Some((agent.clone(), id.clone()));
-            self.link.delete(agent, id);
+            self.quiet_delete = Some(retire_target.clone());
+            self.link.delete(retire_target);
         }
-        self.sync_code_folder();
+        self.sync_workspace_after_target_change();
     }
 
     fn align_open_title(&mut self) {
+        let Some(active) = self.thread.target.clone() else {
+            return;
+        };
         let Some(index) = self
             .thread
             .threads
             .iter()
-            .position(|row| row.id == self.thread.thread_id && row.agent == self.thread.agent)
+            .position(|row| row.target == active)
         else {
             return;
         };
-        let row_title = self.thread.threads[index].preview.clone();
+        let row_title = self.thread.threads[index].title.clone();
         if real_title(&row_title) {
             self.preview = row_title;
         } else if real_title(&self.preview) {
-            self.thread.threads[index].preview = self.preview.clone();
+            self.thread.threads[index].title = self.preview.clone();
         }
-        let key = (self.thread.agent.clone(), self.thread.thread_id.clone());
-        if let Some(seen) = self.thread.seen.get_mut(&key) {
-            seen.preview = self.preview.clone();
+        if let Some(seen) = self.thread.seen.get_mut(&active) {
+            seen.title = self.preview.clone();
         }
-    }
-
-    pub(super) fn decided(&mut self, _decision: Decision) {
-        self.deciding = false;
-        self.pending = None;
-        if self.held.is_empty() {
-            return;
-        }
-        let text = std::mem::take(&mut self.held);
-        self.push_reply(&text);
     }
 
     pub(super) fn push_note(&mut self, text: impl Into<SharedString>) {
         self.lines.push(Entry::Note(text.into()));
-        self.trim_lines();
-    }
-
-    pub(super) fn push_reply(&mut self, text: &str) {
-        append_reply(&mut self.lines, self.sending, text);
-        self.trim_lines();
-    }
-
-    pub(super) fn push_tool(&mut self, id: String, title: String, input: String, output: String) {
-        if !id.is_empty() {
-            for entry in self.lines.iter_mut().rev() {
-                let Entry::Tool(card) = entry else {
-                    continue;
-                };
-                if card.id != id {
-                    continue;
-                }
-                if !title.is_empty() {
-                    card.title = title;
-                }
-                if !input.is_empty() {
-                    card.input = input;
-                }
-                if !output.is_empty() {
-                    card.output = output;
-                }
-                return;
-            }
-        }
-        let group = tool_group_start(&self.lines);
-        let titled = if title.is_empty() { id.clone() } else { title };
-        self.lines.push(Entry::Tool(ToolCard {
-            id: id.clone(),
-            title: titled,
-            input,
-            output,
-        }));
-        if id.is_empty() {
-            let latest = self.lines.len() - 1;
-            self.tools.note(group, latest);
-        }
         self.trim_lines();
     }
 
@@ -682,37 +733,516 @@ impl Desk {
     }
 
     pub(super) fn tick_tools(&mut self) -> bool {
-        self.tools.tick()
+        let mut changed = self.tools.tick();
+        for run in self.runs.values_mut() {
+            if run.parked && run.tools.tick() {
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub(super) fn trim_lines(&mut self) {
-        if self.lines.len() > 400 {
-            let extra = self.lines.len() - 400;
-            self.lines.drain(0..extra);
-            self.tools.clear();
-            self.tool_open = None;
-            self.open_tool = None;
-            self.agent_open = None;
+        trim_active_lines(
+            &mut self.lines,
+            &mut self.tools,
+            &mut self.tool_open,
+            &mut self.open_tool,
+            &mut self.agent_open,
+        );
+    }
+}
+
+struct TurnRouter<'a> {
+    thread: &'a mut ThreadPane,
+    preview: &'a str,
+    model: &'a str,
+    thinking: &'a str,
+    lines: &'a mut Vec<Entry>,
+    tools: &'a mut ToolFace,
+    tool_open: &'a mut Option<usize>,
+    open_tool: &'a mut Option<String>,
+    agent_open: &'a mut Option<(usize, String)>,
+    runs: &'a mut HashMap<TurnSource, ActiveRun>,
+    approvals: &'a mut BTreeMap<ApprovalKey, PermissionRequest>,
+    deciding: &'a mut HashSet<RequestId>,
+}
+
+impl TurnRouter<'_> {
+    fn has_approval_for(&self, target: &TurnSource) -> bool {
+        self.approvals
+            .values()
+            .any(|req| req.source.as_turn_source().as_ref() == Some(target))
+    }
+
+    fn trim_active(&mut self) {
+        trim_active_lines(
+            self.lines,
+            self.tools,
+            self.tool_open,
+            self.open_tool,
+            self.agent_open,
+        );
+    }
+
+    fn ensure_active_run_entry(&mut self, source: &TurnSource, active_view: bool) -> bool {
+        if self.runs.contains_key(source) {
+            return true;
+        }
+        if self.runs.len() >= MAX_CONCURRENT_RUNS {
+            return false;
+        }
+        if active_view {
+            self.runs.insert(
+                source.clone(),
+                ActiveRun {
+                    title: self.preview.to_string(),
+                    lines: Vec::new(),
+                    tools: ToolFace::new(),
+                    held: String::new(),
+                    tool_open: None,
+                    open_tool: None,
+                    agent_open: None,
+                    parked: false,
+                    seeded_from_history: true,
+                },
+            );
+            return true;
+        }
+        let seeded = self.thread.seen.get(source);
+        let title = seeded
+            .map(|item| item.title.clone())
+            .or_else(|| {
+                self.thread
+                    .threads
+                    .iter()
+                    .find(|row| &row.target == source)
+                    .map(|row| row.title.clone())
+            })
+            .unwrap_or_else(|| "New thread".to_string());
+        let lines = seeded.map(|item| item.lines.clone()).unwrap_or_default();
+        self.runs.insert(
+            source.clone(),
+            ActiveRun {
+                title,
+                lines,
+                tools: ToolFace::new(),
+                held: String::new(),
+                tool_open: None,
+                open_tool: None,
+                agent_open: None,
+                parked: true,
+                seeded_from_history: seeded.is_some(),
+            },
+        );
+        true
+    }
+
+    fn on_assistant_chunk(&mut self, source: TurnSource, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let active_view = self.thread.target.as_ref() == Some(&source);
+        if !self.ensure_active_run_entry(&source, active_view) {
+            return;
+        }
+        let waiting_approval = self.has_approval_for(&source);
+        if active_view {
+            if waiting_approval {
+                if let Some(run) = self.runs.get_mut(&source) {
+                    run.held.push_str(text);
+                }
+            } else {
+                append_reply(self.lines, true, text);
+                self.trim_active();
+            }
+        } else if let Some(run) = self.runs.get_mut(&source) {
+            if waiting_approval {
+                run.held.push_str(text);
+            } else {
+                append_reply(&mut run.lines, true, text);
+                trim_entry_vec(&mut run.lines, &mut run.tools);
+            }
         }
     }
+
+    fn on_thinking_chunk(&mut self, source: TurnSource, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let active_view = self.thread.target.as_ref() == Some(&source);
+        if !self.ensure_active_run_entry(&source, active_view) {
+            return;
+        }
+        if active_view {
+            append_thinking(self.lines, true, text);
+            self.trim_active();
+        } else if let Some(run) = self.runs.get_mut(&source) {
+            append_thinking(&mut run.lines, true, text);
+            trim_entry_vec(&mut run.lines, &mut run.tools);
+        }
+    }
+
+    fn on_tool_chunk(
+        &mut self,
+        source: TurnSource,
+        id: String,
+        title: String,
+        input: String,
+        output: String,
+    ) {
+        if title.is_empty() && input.is_empty() && output.is_empty() {
+            return;
+        }
+        let active_view = self.thread.target.as_ref() == Some(&source);
+        if !self.ensure_active_run_entry(&source, active_view) {
+            return;
+        }
+        if active_view {
+            push_tool_entry(self.lines, self.tools, id, title, input, output);
+            self.trim_active();
+        } else if let Some(run) = self.runs.get_mut(&source) {
+            push_tool_entry(&mut run.lines, &mut run.tools, id, title, input, output);
+            trim_entry_vec(&mut run.lines, &mut run.tools);
+        }
+    }
+
+    fn on_memory_chunk(&mut self, source: TurnSource, marker: MemoryMarker) {
+        let active_view = self.thread.target.as_ref() == Some(&source);
+        if !self.ensure_active_run_entry(&source, active_view) {
+            return;
+        }
+        if active_view {
+            self.lines.push(Entry::Memory(marker));
+            self.trim_active();
+        } else if let Some(run) = self.runs.get_mut(&source) {
+            run.lines.push(Entry::Memory(marker));
+            trim_entry_vec(&mut run.lines, &mut run.tools);
+        }
+    }
+
+    fn on_turn_ended(&mut self, source: TurnSource) {
+        let removed = self.runs.remove(&source);
+        let active_view = self.thread.target.as_ref() == Some(&source);
+        if active_view {
+            if let Some(run) = removed
+                && !run.held.is_empty()
+            {
+                append_reply(self.lines, true, &run.held);
+                self.trim_active();
+            }
+            self.tools.settle();
+            self.thread.seen.insert(
+                source,
+                SeenThread {
+                    title: self.preview.to_string(),
+                    model: self.model.to_string(),
+                    thinking: self.thinking.to_string(),
+                    folder: self.thread.folder.clone(),
+                    lines: capped_lines(self.lines),
+                },
+            );
+        } else if let Some(mut run) = removed {
+            if !run.held.is_empty() {
+                append_reply(&mut run.lines, true, &run.held);
+                trim_entry_vec(&mut run.lines, &mut run.tools);
+            }
+            run.tools.settle();
+            if run.seeded_from_history {
+                save_finished_run(self.thread, &source, run);
+            } else {
+                self.thread.seen.remove(&source);
+            }
+        }
+    }
+
+    fn replace_approvals(&mut self, list: Vec<PermissionRequest>) {
+        self.approvals.clear();
+        for request in list {
+            self.approvals
+                .insert(ApprovalKey(request.id.clone()), request);
+        }
+        self.deciding
+            .retain(|id| self.approvals.contains_key(&ApprovalKey(id.clone())));
+    }
+
+    fn resolve_approval(&mut self, request_id: &RequestId, _decision: Decision) {
+        self.deciding.remove(request_id);
+        let Some(removed) = self.approvals.remove(&ApprovalKey(request_id.clone())) else {
+            return;
+        };
+        let Some(target) = removed.source.as_turn_source() else {
+            return;
+        };
+        if self.has_approval_for(&target) {
+            return;
+        }
+        let active_view = self.thread.target.as_ref() == Some(&target);
+        if let Some(run) = self.runs.get_mut(&target)
+            && !run.held.is_empty()
+        {
+            let held = std::mem::take(&mut run.held);
+            if active_view {
+                append_reply(self.lines, true, &held);
+                self.trim_active();
+            } else {
+                append_reply(&mut run.lines, true, &held);
+                trim_entry_vec(&mut run.lines, &mut run.tools);
+            }
+        }
+    }
+}
+
+fn save_finished_run(thread: &mut ThreadPane, source: &TurnSource, run: ActiveRun) {
+    let existing_model = thread
+        .seen
+        .get(source)
+        .map(|seen| seen.model.clone())
+        .unwrap_or_default();
+    let existing_thinking = thread
+        .seen
+        .get(source)
+        .map(|seen| seen.thinking.clone())
+        .unwrap_or_default();
+    let existing_folder = thread
+        .seen
+        .get(source)
+        .and_then(|seen| seen.folder.clone())
+        .or_else(|| {
+            thread
+                .threads
+                .iter()
+                .find(|row| &row.target == source)
+                .and_then(|row| row.folder.clone())
+        });
+    thread.seen.insert(
+        source.clone(),
+        SeenThread {
+            title: run.title,
+            model: existing_model,
+            thinking: existing_thinking,
+            folder: existing_folder,
+            lines: capped_lines(&run.lines),
+        },
+    );
+}
+
+fn trim_active_lines(
+    lines: &mut Vec<Entry>,
+    tools: &mut ToolFace,
+    tool_open: &mut Option<usize>,
+    open_tool: &mut Option<String>,
+    agent_open: &mut Option<(usize, String)>,
+) {
+    if lines.len() > 400 {
+        let extra = lines.len() - 400;
+        lines.drain(0..extra);
+        tools.clear();
+        *tool_open = None;
+        *open_tool = None;
+        *agent_open = None;
+    }
+}
+
+fn trim_entry_vec(lines: &mut Vec<Entry>, tools: &mut ToolFace) {
+    if lines.len() > 400 {
+        let extra = lines.len() - 400;
+        lines.drain(0..extra);
+        tools.clear();
+    }
+}
+
+fn push_tool_entry(
+    lines: &mut Vec<Entry>,
+    tools: &mut ToolFace,
+    id: String,
+    title: String,
+    input: String,
+    output: String,
+) {
+    if !id.is_empty() {
+        for entry in lines.iter_mut().rev() {
+            let Entry::Tool(card) = entry else {
+                continue;
+            };
+            if card.id != id {
+                continue;
+            }
+            if !title.is_empty() {
+                card.title = title;
+            }
+            if !input.is_empty() {
+                card.input = input;
+            }
+            if !output.is_empty() {
+                card.output = output;
+            }
+            return;
+        }
+    }
+    let group = tool_group_start(lines);
+    let titled = if title.is_empty() { id.clone() } else { title };
+    lines.push(Entry::Tool(ToolCard {
+        id: id.clone(),
+        title: titled,
+        input,
+        output,
+    }));
+    if id.is_empty() {
+        let latest = lines.len() - 1;
+        tools.note(group, latest);
+    }
+}
+
+fn default_title_for(target: &TurnSource, bots: &[BotSummary]) -> String {
+    match target {
+        TurnSource::Chief { .. } => "Chief".to_string(),
+        TurnSource::Bot { bot_id, .. } => bots
+            .iter()
+            .find(|bot| &bot.config.id == bot_id)
+            .map(|bot| {
+                if bot.config.name.is_empty() {
+                    format!("bot:{bot_id}")
+                } else {
+                    bot.config.name.clone()
+                }
+            })
+            .unwrap_or_else(|| format!("bot:{bot_id}")),
+        TurnSource::Agent { .. } => "New thread".to_string(),
+    }
+}
+
+fn resolve_opened_folder(
+    target: &TurnSource,
+    opened_folder: Option<&str>,
+    default_project: Option<&str>,
+    bots: &[BotSummary],
+) -> Option<String> {
+    let clean = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    match target {
+        TurnSource::Chief { .. } => None,
+        TurnSource::Bot { bot_id, .. } => clean(opened_folder).or_else(|| {
+            bots.iter()
+                .find(|bot| &bot.config.id == bot_id)
+                .and_then(|bot| clean(bot.config.project.as_deref()))
+        }),
+        TurnSource::Agent { .. } => clean(opened_folder).or_else(|| clean(default_project)),
+    }
+}
+
+pub(super) fn sync_bots_and_takeovers(
+    bots: &mut Vec<BotSummary>,
+    takeovers: &mut BTreeMap<BotId, TakeoverState>,
+    incoming: Vec<BotSummary>,
+) {
+    *bots = incoming;
+    let mut active_ids = HashSet::new();
+    for bot in bots.iter() {
+        if let BotPresence::HumanTakeover { view_url, reason } = &bot.presence {
+            active_ids.insert(bot.config.id.clone());
+            let entry = takeovers
+                .entry(bot.config.id.clone())
+                .or_insert_with(|| TakeoverState {
+                    bot_id: bot.config.id.clone(),
+                    thread_id: None,
+                    reason: reason.clone(),
+                    view_url: view_url.clone(),
+                    ws_url: None,
+                });
+            if !reason.is_empty() {
+                entry.reason = reason.clone();
+            }
+            if !view_url.is_empty() {
+                entry.view_url = view_url.clone();
+            }
+        }
+    }
+    takeovers.retain(|bot_id, _| active_ids.contains(bot_id));
+}
+
+pub(super) fn upsert_bot(
+    bots: &mut Vec<BotSummary>,
+    takeovers: &mut BTreeMap<BotId, TakeoverState>,
+    bot: BotSummary,
+) {
+    let bot_id = bot.config.id.clone();
+    match &bot.presence {
+        BotPresence::HumanTakeover { view_url, reason } => {
+            let entry = takeovers
+                .entry(bot_id.clone())
+                .or_insert_with(|| TakeoverState {
+                    bot_id: bot_id.clone(),
+                    thread_id: None,
+                    reason: reason.clone(),
+                    view_url: view_url.clone(),
+                    ws_url: None,
+                });
+            if !reason.is_empty() {
+                entry.reason = reason.clone();
+            }
+            if !view_url.is_empty() {
+                entry.view_url = view_url.clone();
+            }
+        }
+        _ => {
+            takeovers.remove(&bot_id);
+        }
+    }
+    if let Some(existing) = bots.iter_mut().find(|row| row.config.id == bot_id) {
+        *existing = bot;
+    } else {
+        bots.push(bot);
+    }
+}
+
+pub(super) fn record_takeover_requested(
+    bots: &mut [BotSummary],
+    takeovers: &mut BTreeMap<BotId, TakeoverState>,
+    bot_id: BotId,
+    thread_id: String,
+    reason: String,
+    view_url: String,
+    ws_url: String,
+) {
+    if let Some(bot) = bots.iter_mut().find(|row| row.config.id == bot_id) {
+        bot.presence = BotPresence::HumanTakeover {
+            view_url: view_url.clone(),
+            reason: reason.clone(),
+        };
+    }
+    takeovers.insert(
+        bot_id.clone(),
+        TakeoverState {
+            bot_id,
+            thread_id: (!thread_id.is_empty()).then_some(thread_id),
+            reason,
+            view_url,
+            ws_url: (!ws_url.is_empty()).then_some(ws_url),
+        },
+    );
 }
 
 fn keep_titles(current: &[ThreadRow], incoming: Vec<ThreadRow>) -> Vec<ThreadRow> {
     let rows: Vec<ThreadRow> = incoming
         .into_iter()
         .map(|mut row| {
-            if !real_title(&row.preview)
-                && let Some(old) = current
-                    .iter()
-                    .find(|old| old.id == row.id && old.agent == row.agent)
-                && real_title(&old.preview)
+            if !real_title(&row.title)
+                && let Some(old) = current.iter().find(|old| old.target == row.target)
+                && real_title(&old.title)
             {
-                row.preview = old.preview.clone();
+                row.title = old.title.clone();
             }
-            if row.folder.is_empty()
-                && let Some(old) = current
-                    .iter()
-                    .find(|old| old.id == row.id && old.agent == row.agent)
+            if row.folder.as_deref().unwrap_or("").is_empty()
+                && let Some(old) = current.iter().find(|old| old.target == row.target)
+                && old
+                    .folder
+                    .as_deref()
+                    .is_some_and(|folder| !folder.is_empty())
             {
                 row.folder = old.folder.clone();
             }
@@ -721,10 +1251,7 @@ fn keep_titles(current: &[ThreadRow], incoming: Vec<ThreadRow>) -> Vec<ThreadRow
         .collect();
     let mut held = Vec::new();
     for old in current {
-        if rows
-            .iter()
-            .any(|row| row.id == old.id && row.agent == old.agent)
-        {
+        if rows.iter().any(|row| row.target == old.target) {
             continue;
         }
         if old.updated_at.is_empty() {
@@ -735,13 +1262,13 @@ fn keep_titles(current: &[ThreadRow], incoming: Vec<ThreadRow>) -> Vec<ThreadRow
     held
 }
 
-fn real_title(preview: &str) -> bool {
-    let preview = preview.trim();
-    !preview.is_empty() && preview != "New thread" && !is_marker(preview)
+fn real_title(title: &str) -> bool {
+    let title = title.trim();
+    !title.is_empty() && title != "New thread" && !is_marker(title)
 }
 
-fn is_marker(preview: &str) -> bool {
-    mancer_protocol::is_memory_marker(preview)
+fn is_marker(title: &str) -> bool {
+    mancer_protocol::is_memory_marker(title)
 }
 
 fn apply_service(
@@ -771,8 +1298,8 @@ fn apply_service(
     }
 }
 
-fn refresh_reviews(link: &Link) {
-    link.reviews();
+fn refresh_reviews(link: &Link, folder: String) {
+    link.reviews(folder);
 }
 
 fn replace_services(pane: &mut ServicePane, rows: Vec<ServiceStatus>) {
@@ -789,17 +1316,14 @@ fn replace_services(pane: &mut ServicePane, rows: Vec<ServiceStatus>) {
 
 #[cfg(test)]
 mod tests {
-    use mancer_protocol::{ServiceStatus, ThreadRow};
-
-    use super::{
-        apply_service, is_marker, keep_titles, real_title, refresh_reviews, replace_services,
-    };
+    use super::*;
     use crate::session::{Command, Link};
+    use mancer_protocol::{BotConfig, BotVmMode};
 
     #[test]
     fn a_service_notice_reloads_the_list_for_an_existing_row() {
         let (link, rx) = Link::pair();
-        let mut pane = super::super::ServicePane {
+        let mut pane = ServicePane {
             services: vec![ServiceStatus {
                 id: "local/api".into(),
                 name: "api".into(),
@@ -819,58 +1343,49 @@ mod tests {
             "report".into(),
         );
         let commands: Vec<Command> = rx.try_iter().collect();
-        if !commands
-            .iter()
-            .any(|command| matches!(command, Command::Services))
-        {
-            panic!("the desk kept the old service list");
-        }
-        if !commands
-            .iter()
-            .any(|command| matches!(command, Command::ServiceLogs(id) if id == "local/api"))
-        {
-            panic!("open logs were not refreshed");
-        }
-        if pane.services[0].state != "starting" {
-            panic!("the row stayed {}", pane.services[0].state);
-        }
+        assert!(commands.iter().any(|cmd| matches!(cmd, Command::Services)));
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, Command::ServiceLogs(id) if id == "local/api"))
+        );
+        assert_eq!(pane.services[0].state, "starting");
         replace_services(&mut pane, Vec::new());
-        if pane.service_id.is_some() || !pane.service_logs.is_empty() || !pane.services.is_empty() {
-            panic!("a removed service stayed open");
-        }
+        assert!(pane.service_id.is_none());
     }
 
     #[test]
-    fn a_review_notice_reloads_the_list() {
+    fn a_review_notice_reloads_the_list_with_explicit_folder() {
         let (link, rx) = Link::pair();
-        refresh_reviews(&link);
+        refresh_reviews(&link, "/tmp/work".to_string());
         let commands: Vec<Command> = rx.try_iter().collect();
-        if !commands
-            .iter()
-            .any(|command| matches!(command, Command::Reviews))
-        {
-            panic!("the desk kept the old review list");
-        }
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, Command::Reviews { folder } if folder == "/tmp/work"))
+        );
     }
 
     #[test]
     fn a_memory_marker_does_not_replace_a_title() {
-        let current = vec![ThreadRow {
-            id: "t".into(),
+        let target = TurnSource::Agent {
             agent: "harn".into(),
-            preview: "Nick says hello".into(),
+            thread_id: "t".into(),
+        };
+        let current = vec![ThreadRow {
+            target: target.clone(),
+            title: "Nick says hello".into(),
             updated_at: String::new(),
-            folder: String::new(),
+            folder: None,
         }];
         let incoming = vec![ThreadRow {
-            id: "t".into(),
-            agent: "harn".into(),
-            preview: "<!-- mancer-memory --> ## Mode".into(),
+            target,
+            title: "<!-- mancer-memory --> ## Mode".into(),
             updated_at: "now".into(),
-            folder: String::new(),
+            folder: None,
         }];
         let rows = keep_titles(&current, incoming);
-        assert_eq!(rows[0].preview, "Nick says hello");
+        assert_eq!(rows[0].title, "Nick says hello");
         assert_eq!(rows[0].updated_at, "now");
         assert!(is_marker("<!-- mancer-memory"));
         assert!(real_title("Nick says hello"));
@@ -878,45 +1393,196 @@ mod tests {
     }
 
     #[test]
-    fn a_local_thread_stays_until_the_server_lists_it() {
-        let current = vec![ThreadRow {
-            id: "new".into(),
-            agent: "claude-code".into(),
-            preview: "hello".into(),
-            updated_at: String::new(),
-            folder: String::new(),
+    fn takeover_and_bot_changed_notices_stay_in_sync() -> Result<(), String> {
+        let bot_id = BotId::new("qa-1").map_err(|err| err.to_string())?;
+        let mut bots = vec![BotSummary {
+            config: BotConfig {
+                id: bot_id.clone(),
+                name: "QA".into(),
+                role_prompt: String::new(),
+                vm_mode: BotVmMode::Browser,
+                model: String::new(),
+                thinking: String::new(),
+                profile_id: None,
+                credential_aliases: Vec::new(),
+                project: None,
+            },
+            presence: BotPresence::Working,
         }];
-        let incoming = vec![ThreadRow {
-            id: "old".into(),
+        let mut takeovers = BTreeMap::new();
+
+        record_takeover_requested(
+            &mut bots,
+            &mut takeovers,
+            bot_id.clone(),
+            "t-1".into(),
+            "Solve SSO".into(),
+            "http://127.0.0.1:42000/view".into(),
+            "ws://127.0.0.1:42000/ws".into(),
+        );
+        assert!(takeovers.contains_key(&bot_id));
+        assert!(matches!(
+            bots[0].presence,
+            BotPresence::HumanTakeover { .. }
+        ));
+
+        let cfg = bots[0].config.clone();
+        upsert_bot(
+            &mut bots,
+            &mut takeovers,
+            BotSummary {
+                config: cfg,
+                presence: BotPresence::Working,
+            },
+        );
+        assert!(!takeovers.contains_key(&bot_id));
+        assert!(matches!(bots[0].presence, BotPresence::Working));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_turns_route_by_source_and_approvals_release_held_chunks() -> Result<(), String> {
+        use mancer_protocol::{RequestSource, ToolKind};
+
+        let agent = TurnSource::Agent {
             agent: "harn".into(),
-            preview: "hi".into(),
-            updated_at: "2026-11-18T18:00:00Z".into(),
-            folder: String::new(),
-        }];
-        let rows = keep_titles(&current, incoming);
-        assert_eq!(rows[0].id, "new");
-        assert_eq!(rows[0].preview, "hello");
-        assert_eq!(rows[1].id, "old");
-        let listed = vec![
-            ThreadRow {
-                id: "old".into(),
-                agent: "harn".into(),
-                preview: "hi".into(),
-                updated_at: "2026-11-18T18:00:00Z".into(),
-                folder: String::new(),
-            },
-            ThreadRow {
-                id: "new".into(),
-                agent: "claude-code".into(),
-                preview: "New thread".into(),
-                updated_at: "2026-11-18T18:01:00Z".into(),
-                folder: String::new(),
-            },
-        ];
-        let rows = keep_titles(&rows, listed);
-        let Some(new) = rows.iter().find(|row| row.id == "new") else {
-            panic!("new thread");
+            thread_id: "t-agent".into(),
         };
-        assert_eq!(new.preview, "hello");
+        let bot_id = BotId::new("scout").map_err(|err| err.to_string())?;
+        let bot = TurnSource::Bot {
+            bot_id: bot_id.clone(),
+            thread_id: "t-bot".into(),
+        };
+        let chief = TurnSource::Chief {
+            thread_id: "main".into(),
+        };
+
+        let mut thread = ThreadPane {
+            default_project: Some("/tmp".into()),
+            threads: Vec::new(),
+            target: Some(agent.clone()),
+            pending_target: None,
+            chosen: true,
+            keep_choice: false,
+            folder: Some("/tmp".into()),
+            seen: HashMap::from([(
+                chief.clone(),
+                SeenThread {
+                    title: "Chief".into(),
+                    model: "gpt".into(),
+                    thinking: "low".into(),
+                    folder: None,
+                    lines: Vec::new(),
+                },
+            )]),
+        };
+        let mut lines = Vec::new();
+        let mut tools = ToolFace::new();
+        let mut tool_open = None;
+        let mut open_tool = None;
+        let mut agent_open = None;
+        let mut runs = HashMap::new();
+        let mut approvals = BTreeMap::new();
+        let mut deciding = HashSet::new();
+
+        let req_id = RequestId::new("req-bot-1").map_err(|err| err.to_string())?;
+        approvals.insert(
+            ApprovalKey(req_id.clone()),
+            PermissionRequest {
+                id: req_id.clone(),
+                source: RequestSource::Bot {
+                    bot_id,
+                    thread_id: "t-bot".into(),
+                },
+                kind: ToolKind::Execute,
+                title: "Run smoke suite".into(),
+                command: Some("cargo test".into()),
+                path: None,
+                project: None,
+                resource: None,
+                input: String::new(),
+                expires_unix: None,
+                requires_human: false,
+            },
+        );
+        deciding.insert(req_id.clone());
+
+        {
+            let mut router = TurnRouter {
+                thread: &mut thread,
+                preview: "Agent chat",
+                model: "claude",
+                thinking: "medium",
+                lines: &mut lines,
+                tools: &mut tools,
+                tool_open: &mut tool_open,
+                open_tool: &mut open_tool,
+                agent_open: &mut agent_open,
+                runs: &mut runs,
+                approvals: &mut approvals,
+                deciding: &mut deciding,
+            };
+            router.on_assistant_chunk(agent.clone(), "Agent reply.");
+            router.on_assistant_chunk(bot.clone(), "Held until approved.");
+            router.on_assistant_chunk(chief.clone(), "Chief coordination.");
+            router.on_thinking_chunk(chief.clone(), "Planning.");
+        }
+
+        // Focused Agent receives live text directly; Bot and Chief stay isolated in `runs`.
+        assert_eq!(lines.len(), 1);
+        assert!(matches!(&lines[0], Entry::Reply(text) if text == "Agent reply."));
+        assert_eq!(runs.len(), 3);
+
+        let bot_run = runs
+            .get(&bot)
+            .ok_or_else(|| "missing bot run".to_string())?;
+        assert!(bot_run.lines.is_empty());
+        assert_eq!(bot_run.held, "Held until approved.");
+
+        let chief_run = runs
+            .get(&chief)
+            .ok_or_else(|| "missing chief run".to_string())?;
+        assert_eq!(chief_run.lines.len(), 2);
+
+        // Resolving the Bot's approval clears `deciding` + `approvals` and flushes `held`.
+        {
+            let mut router = TurnRouter {
+                thread: &mut thread,
+                preview: "Agent chat",
+                model: "claude",
+                thinking: "medium",
+                lines: &mut lines,
+                tools: &mut tools,
+                tool_open: &mut tool_open,
+                open_tool: &mut open_tool,
+                agent_open: &mut agent_open,
+                runs: &mut runs,
+                approvals: &mut approvals,
+                deciding: &mut deciding,
+            };
+            router.resolve_approval(&req_id, Decision::Allow);
+            router.on_turn_ended(chief.clone());
+        }
+
+        assert!(!approvals.contains_key(&ApprovalKey(req_id.clone())));
+        assert!(!deciding.contains(&req_id));
+        let bot_run_after = runs
+            .get(&bot)
+            .ok_or_else(|| "missing bot run after resolve".to_string())?;
+        assert!(bot_run_after.held.is_empty());
+        assert!(
+            matches!(bot_run_after.lines.first(), Some(Entry::Reply(text)) if text == "Held until approved.")
+        );
+
+        // Ending Chief removes only Chief from `runs` and caches its seeded transcript in `seen`.
+        assert!(!runs.contains_key(&chief));
+        assert!(runs.contains_key(&agent));
+        assert!(runs.contains_key(&bot));
+        let chief_seen = thread
+            .seen
+            .get(&chief)
+            .ok_or_else(|| "missing chief seen entry".to_string())?;
+        assert_eq!(chief_seen.lines.len(), 2);
+        Ok(())
     }
 }

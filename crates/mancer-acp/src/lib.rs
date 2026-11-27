@@ -3,23 +3,23 @@
 //! The client advertises permission requests. It does not advertise file or
 //! terminal capabilities.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AuthMethod, AuthenticateRequest, ClientCapabilities, ContentBlock, DeleteSessionRequest,
-    FileSystemCapabilities, Implementation, InitializeRequest, ListSessionsRequest,
-    LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOption,
-    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, SystemPrompt, SystemPromptMode, TextContent,
-    ToolCallContent, ToolKind as AcpToolKind,
+    AuthMethod, AuthenticateRequest, CancelNotification, ClientCapabilities, ContentBlock,
+    DeleteSessionRequest, FileSystemCapabilities, Implementation, InitializeRequest,
+    ListSessionsRequest, LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest,
+    PermissionOption, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SystemPrompt,
+    SystemPromptMode, TextContent, ToolCallContent, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
-    AcpAgent, Client, Protocol, on_receive_notification, on_receive_request,
+    AcpAgent, Client, ConnectTo, Protocol, on_receive_notification, on_receive_request,
 };
 use mancer_protocol::{Decision, ToolKind};
 use thiserror::Error;
@@ -134,8 +134,37 @@ pub struct PermissionAsk {
     pub kind: ToolKind,
     pub command: Option<String>,
     pub paths: Vec<String>,
-    pub allow_id: String,
+    pub input: String,
+    pub allow_once_id: String,
+    pub allow_always_id: String,
     pub deny_id: String,
+}
+
+impl PermissionAsk {
+    /// Select the ACP option ID for `decision`.
+    ///
+    /// `Decision::AllowAlways` selects `allow_always_id` and falls back to
+    /// `allow_once_id` when the ACP server only offered `AllowOnce`.
+    #[must_use]
+    pub fn select_option(&self, decision: Decision) -> &str {
+        match decision {
+            Decision::Allow => {
+                if !self.allow_once_id.is_empty() {
+                    &self.allow_once_id
+                } else {
+                    &self.allow_always_id
+                }
+            }
+            Decision::AllowAlways => {
+                if !self.allow_always_id.is_empty() {
+                    &self.allow_always_id
+                } else {
+                    &self.allow_once_id
+                }
+            }
+            Decision::Deny => &self.deny_id,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,14 +216,72 @@ pub struct TurnOutput {
     pub assistant: String,
 }
 
+enum UpdateSink {
+    Sync(Sender<AgentUpdate>),
+    Async(async_mpsc::UnboundedSender<AgentUpdate>),
+}
+
+impl UpdateSink {
+    fn send(&self, update: AgentUpdate) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.send(update);
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(update);
+            }
+        }
+    }
+}
+
+enum PromptReply {
+    Sync(Sender<Result<TurnOutput, AcpError>>),
+    Async(oneshot::Sender<Result<TurnOutput, AcpError>>),
+}
+
+impl PromptReply {
+    fn send(self, result: Result<TurnOutput, AcpError>) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.send(result);
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(result);
+            }
+        }
+    }
+}
+
+enum CancelReply {
+    Sync(Sender<Result<(), AcpError>>),
+    Async(oneshot::Sender<Result<(), AcpError>>),
+}
+
+impl CancelReply {
+    fn send(self, result: Result<(), AcpError>) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.send(result);
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(result);
+            }
+        }
+    }
+}
+
 struct PromptJob {
     text: String,
-    updates: Sender<AgentUpdate>,
-    done: Sender<Result<TurnOutput, AcpError>>,
+    updates: UpdateSink,
+    done: PromptReply,
 }
 
 enum Work {
     Prompt(PromptJob),
+    Cancel {
+        session_id: Option<String>,
+        done: CancelReply,
+    },
     Desk(desk::DeskJob),
 }
 
@@ -235,7 +322,23 @@ impl AgentHandle {
         if argv.is_empty() {
             return Err(AcpError::Message("the agent argv is empty".to_string()));
         }
-        let (jobs_tx, jobs_rx) = async_mpsc::channel::<Work>(8);
+        let agent =
+            AcpAgent::from_args(argv).map_err(|error| AcpError::Message(error.to_string()))?;
+        Self::launch_transport(agent, cwd, mcp, system, on_permission).await
+    }
+
+    async fn launch_transport<T, F>(
+        transport: T,
+        cwd: PathBuf,
+        mcp: Option<McpCommand>,
+        system: String,
+        on_permission: F,
+    ) -> Result<Self, AcpError>
+    where
+        T: ConnectTo<Client> + 'static,
+        F: Fn(PermissionAsk) -> Decision + Send + Sync + 'static,
+    {
+        let (jobs_tx, jobs_rx) = async_mpsc::channel::<Work>(32);
         let (ready_tx, ready_rx) = oneshot::channel();
         let ready = Arc::new(Mutex::new(Some(ready_tx)));
         let ready_task = Arc::clone(&ready);
@@ -246,11 +349,13 @@ impl AgentHandle {
         let policy_task = Arc::clone(&policy);
         let task = tokio::spawn(async move {
             let result = drive(
-                argv,
-                cwd,
-                mcp,
-                system,
-                policy_task,
+                transport,
+                DriveSpec {
+                    cwd,
+                    mcp,
+                    system,
+                    policy: policy_task,
+                },
                 on_permission,
                 jobs_rx,
                 Arc::clone(&ready_task),
@@ -298,8 +403,8 @@ impl AgentHandle {
         self.jobs
             .blocking_send(Work::Prompt(PromptJob {
                 text: text.to_string(),
-                updates: updates_tx,
-                done: done_tx,
+                updates: UpdateSink::Sync(updates_tx),
+                done: PromptReply::Sync(done_tx),
             }))
             .map_err(|_| AcpError::Message("the agent stopped".to_string()))?;
         let updates = std::thread::spawn(move || {
@@ -314,8 +419,75 @@ impl AgentHandle {
         result
     }
 
+    /// Run a prompt from an async task without blocking a Tokio worker thread.
+    pub async fn prompt_async<F>(
+        &self,
+        text: &str,
+        mut on_update: F,
+    ) -> Result<TurnOutput, AcpError>
+    where
+        F: FnMut(AgentUpdate) + Send,
+    {
+        let (updates_tx, mut updates_rx) = async_mpsc::unbounded_channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        self.jobs
+            .send(Work::Prompt(PromptJob {
+                text: text.to_string(),
+                updates: UpdateSink::Async(updates_tx),
+                done: PromptReply::Async(done_tx),
+            }))
+            .await
+            .map_err(|_| AcpError::Message("the agent stopped".to_string()))?;
+        while let Some(update) = updates_rx.recv().await {
+            on_update(update);
+        }
+        done_rx
+            .await
+            .map_err(|_| AcpError::Message("the agent stopped during the turn".to_string()))?
+    }
+
+    /// Send an ACP `CancelNotification` immediately, even while a `PromptRequest` is in flight.
+    ///
+    /// When `session_id` is `None` or empty, cancels the active session on this handle.
+    pub async fn cancel_turn(&self, session_id: Option<&str>) -> Result<(), AcpError> {
+        let session_id = session_id.map(str::to_string).filter(|id| !id.is_empty());
+        let (done_tx, done_rx) = oneshot::channel();
+        self.jobs
+            .send(Work::Cancel {
+                session_id,
+                done: CancelReply::Async(done_tx),
+            })
+            .await
+            .map_err(|_| AcpError::Message("the agent stopped".to_string()))?;
+        done_rx
+            .await
+            .map_err(|_| AcpError::Message("the agent stopped".to_string()))?
+    }
+
+    /// Synchronous counterpart to [`Self::cancel_turn`] for non-Tokio callers.
+    pub fn cancel(&self, session_id: Option<&str>) -> Result<(), AcpError> {
+        let session_id = session_id.map(str::to_string).filter(|id| !id.is_empty());
+        let (done_tx, done_rx) = mpsc::channel();
+        self.jobs
+            .blocking_send(Work::Cancel {
+                session_id,
+                done: CancelReply::Sync(done_tx),
+            })
+            .map_err(|_| AcpError::Message("the agent stopped".to_string()))?;
+        done_rx
+            .recv()
+            .map_err(|_| AcpError::Message("the agent stopped".to_string()))?
+    }
+
     pub fn threads(&self) -> Result<Vec<AcpThread>, AcpError> {
         match self.desk(desk::DeskOp::Threads)? {
+            desk::DeskOut::Threads(rows) => Ok(rows),
+            _ => Err(AcpError::Message("the thread list was empty".to_string())),
+        }
+    }
+
+    pub async fn threads_async(&self) -> Result<Vec<AcpThread>, AcpError> {
+        match self.desk_async(desk::DeskOp::Threads).await? {
             desk::DeskOut::Threads(rows) => Ok(rows),
             _ => Err(AcpError::Message("the thread list was empty".to_string())),
         }
@@ -324,6 +496,13 @@ impl AgentHandle {
     /// The open thread. Creates one when none is open.
     pub fn ensure_thread(&self) -> Result<String, AcpError> {
         match self.desk(desk::DeskOp::Ensure)? {
+            desk::DeskOut::Thread(id) => Ok(id),
+            _ => Err(AcpError::Message("the thread did not open".to_string())),
+        }
+    }
+
+    pub async fn ensure_thread_async(&self) -> Result<String, AcpError> {
+        match self.desk_async(desk::DeskOp::Ensure).await? {
             desk::DeskOut::Thread(id) => Ok(id),
             _ => Err(AcpError::Message("the thread did not open".to_string())),
         }
@@ -340,6 +519,24 @@ impl AgentHandle {
         }
     }
 
+    pub async fn open_async(
+        &self,
+        id: Option<&str>,
+        folder: &std::path::Path,
+    ) -> Result<AcpOpened, AcpError> {
+        let id = id.map(str::to_string).filter(|id| !id.is_empty());
+        match self
+            .desk_async(desk::DeskOp::Open {
+                id,
+                folder: folder.to_path_buf(),
+            })
+            .await?
+        {
+            desk::DeskOut::Opened(opened) => Ok(opened),
+            _ => Err(AcpError::Message("the thread did not open".to_string())),
+        }
+    }
+
     pub fn models(&self) -> Result<AcpModels, AcpError> {
         match self.desk(desk::DeskOp::Models)? {
             desk::DeskOut::Models(models) => Ok(models),
@@ -347,8 +544,25 @@ impl AgentHandle {
         }
     }
 
+    pub async fn models_async(&self) -> Result<AcpModels, AcpError> {
+        match self.desk_async(desk::DeskOp::Models).await? {
+            desk::DeskOut::Models(models) => Ok(models),
+            _ => Err(AcpError::Message("the model list was empty".to_string())),
+        }
+    }
+
     pub fn set_model(&self, model: &str) -> Result<AcpModels, AcpError> {
         match self.desk(desk::DeskOp::Model(model.to_string()))? {
+            desk::DeskOut::Models(models) => Ok(models),
+            _ => Err(AcpError::Message("the model was not set".to_string())),
+        }
+    }
+
+    pub async fn set_model_async(&self, model: &str) -> Result<AcpModels, AcpError> {
+        match self
+            .desk_async(desk::DeskOp::Model(model.to_string()))
+            .await?
+        {
             desk::DeskOut::Models(models) => Ok(models),
             _ => Err(AcpError::Message("the model was not set".to_string())),
         }
@@ -363,8 +577,30 @@ impl AgentHandle {
         }
     }
 
+    pub async fn set_thinking_async(&self, level: &str) -> Result<(), AcpError> {
+        match self
+            .desk_async(desk::DeskOp::Thinking(level.to_string()))
+            .await?
+        {
+            desk::DeskOut::Levels => Ok(()),
+            _ => Err(AcpError::Message(
+                "the thinking level was not set".to_string(),
+            )),
+        }
+    }
+
     pub fn delete(&self, id: &str) -> Result<Option<AcpOpened>, AcpError> {
         match self.desk(desk::DeskOp::Delete(id.to_string()))? {
+            desk::DeskOut::MaybeOpened(opened) => Ok(opened),
+            _ => Err(AcpError::Message("the thread was not deleted".to_string())),
+        }
+    }
+
+    pub async fn delete_async(&self, id: &str) -> Result<Option<AcpOpened>, AcpError> {
+        match self
+            .desk_async(desk::DeskOp::Delete(id.to_string()))
+            .await?
+        {
             desk::DeskOut::MaybeOpened(opened) => Ok(opened),
             _ => Err(AcpError::Message("the thread was not deleted".to_string())),
         }
@@ -373,10 +609,27 @@ impl AgentHandle {
     fn desk(&self, op: desk::DeskOp) -> Result<desk::DeskOut, AcpError> {
         let (done_tx, done_rx) = mpsc::channel();
         self.jobs
-            .blocking_send(Work::Desk(desk::DeskJob { op, done: done_tx }))
+            .blocking_send(Work::Desk(desk::DeskJob {
+                op,
+                done: desk::DeskReply::Sync(done_tx),
+            }))
             .map_err(|_| AcpError::Message("the agent stopped".to_string()))?;
         done_rx
             .recv()
+            .map_err(|_| AcpError::Message("the agent stopped".to_string()))?
+    }
+
+    async fn desk_async(&self, op: desk::DeskOp) -> Result<desk::DeskOut, AcpError> {
+        let (done_tx, done_rx) = oneshot::channel();
+        self.jobs
+            .send(Work::Desk(desk::DeskJob {
+                op,
+                done: desk::DeskReply::Async(done_tx),
+            }))
+            .await
+            .map_err(|_| AcpError::Message("the agent stopped".to_string()))?;
+        done_rx
+            .await
             .map_err(|_| AcpError::Message("the agent stopped".to_string()))?
     }
 }
@@ -395,7 +648,7 @@ fn send_ready(slot: &ReadySlot, result: Result<(), AcpError>) {
 
 enum Feed {
     Idle,
-    Prompt(Sender<AgentUpdate>),
+    Prompt(UpdateSink),
     Capture,
 }
 
@@ -421,20 +674,30 @@ struct SessionPolicy {
     offers_system_prompt: bool,
 }
 
-async fn drive<F>(
-    argv: Vec<String>,
+struct DriveSpec {
     cwd: PathBuf,
     mcp: Option<McpCommand>,
     system: String,
     policy: Arc<Mutex<SessionPolicy>>,
+}
+
+async fn drive<T, F>(
+    transport: T,
+    spec: DriveSpec,
     on_permission: F,
     mut jobs: async_mpsc::Receiver<Work>,
     ready: ReadySlot,
 ) -> Result<(), AcpError>
 where
+    T: ConnectTo<Client> + 'static,
     F: Fn(PermissionAsk) -> Decision + Send + Sync + 'static,
 {
-    let agent = AcpAgent::from_args(argv).map_err(|error| AcpError::Message(error.to_string()))?;
+    let DriveSpec {
+        cwd,
+        mcp,
+        system,
+        policy,
+    } = spec;
     let on_permission = Arc::new(on_permission);
     let ready_for_session = Arc::clone(&ready);
     let feed = Arc::new(Mutex::new(FeedBox {
@@ -451,9 +714,7 @@ where
                     if let Some(update) = note_to_update(&notification) {
                         let mut feed = lock(&feed);
                         match &feed.mode {
-                            Feed::Prompt(sender) => {
-                                let _ = sender.send(update);
-                            }
+                            Feed::Prompt(sender) => sender.send(update),
                             Feed::Capture => feed.captured.push(update),
                             Feed::Idle => {}
                         }
@@ -466,14 +727,14 @@ where
         .on_receive_request(
             {
                 let on_permission = Arc::clone(&on_permission);
-                async move |request: RequestPermissionRequest, responder, _connection| {
+                async move |request: RequestPermissionRequest, responder, connection| {
                     let on_permission = Arc::clone(&on_permission);
-                    answer_permission(request, responder, on_permission).await
+                    connection.spawn(answer_permission(request, responder, on_permission))
                 }
             },
             on_receive_request!(),
         )
-        .connect_with(agent, async move |connection| {
+        .connect_with(transport, async move |connection| {
             let init = InitializeRequest::new(ProtocolVersion::V1)
                 .client_capabilities(
                     ClientCapabilities::new()
@@ -503,30 +764,63 @@ where
                 system,
                 send_system,
             };
-            while let Some(work) = jobs.recv().await {
+            let mut pending: VecDeque<Work> = VecDeque::new();
+            loop {
+                let next_work = match pending.pop_front() {
+                    Some(work) => Some(work),
+                    None => jobs.recv().await,
+                };
+                let Some(work) = next_work else {
+                    break;
+                };
                 match work {
                     Work::Prompt(job) => {
                         if open.id.is_none()
                             && let Err(error) =
                                 create_thread(&connection, &cwd, mcp.as_ref(), &mut open).await
                         {
-                            let _ = job.done.send(Err(error));
+                            job.done.send(Err(error));
                             continue;
                         }
                         let Some(session_id) = open.id.clone() else {
-                            let _ = job
-                                .done
+                            job.done
                                 .send(Err(AcpError::Message("open a thread first".to_string())));
                             continue;
                         };
                         lock(&feed).mode = Feed::Prompt(job.updates);
-                        let response = connection
+                        let prompt_fut = connection
                             .send_request(PromptRequest::new(
-                                session_id,
+                                session_id.clone(),
                                 vec![ContentBlock::Text(TextContent::new(job.text))],
                             ))
-                            .block_task()
-                            .await;
+                            .block_task();
+                        tokio::pin!(prompt_fut);
+                        let response = loop {
+                            tokio::select! {
+                                biased;
+                                res = &mut prompt_fut => break res,
+                                incoming = jobs.recv() => {
+                                    match incoming {
+                                        Some(Work::Cancel { session_id: target, done }) => {
+                                            let cancel_id = target
+                                                .map(SessionId::new)
+                                                .unwrap_or_else(|| session_id.clone());
+                                            let sent = connection
+                                                .send_notification(CancelNotification::new(cancel_id))
+                                                .map_err(acp_message);
+                                            done.send(sent);
+                                        }
+                                        Some(other) => pending.push_back(other),
+                                        None => {
+                                            let _ = connection.send_notification(
+                                                CancelNotification::new(session_id.clone()),
+                                            );
+                                            break prompt_fut.await;
+                                        }
+                                    }
+                                }
+                            }
+                        };
                         lock(&feed).mode = Feed::Idle;
                         let result = match response {
                             Ok(_) => Ok(TurnOutput {
@@ -534,13 +828,23 @@ where
                             }),
                             Err(error) => Err(AcpError::Message(error.to_string())),
                         };
-                        let _ = job.done.send(result);
+                        job.done.send(result);
+                    }
+                    Work::Cancel { session_id, done } => {
+                        let target = session_id.map(SessionId::new).or_else(|| open.id.clone());
+                        let sent = match target {
+                            Some(target) => connection
+                                .send_notification(CancelNotification::new(target))
+                                .map_err(acp_message),
+                            None => Ok(()),
+                        };
+                        done.send(sent);
                     }
                     Work::Desk(job) => {
                         let result =
                             desk_op(&connection, &cwd, mcp.as_ref(), &feed, &mut open, job.op)
                                 .await;
-                        let _ = job.done.send(result);
+                        job.done.send(result);
                     }
                 }
             }
@@ -791,22 +1095,20 @@ where
     P: Protocol,
 {
     let ask = permission_ask(&request);
-    let allow_id = ask.allow_id.clone();
-    let deny_id = ask.deny_id.clone();
-    let decision = tokio::task::spawn_blocking(move || on_permission(ask))
+    let ask_for_cb = ask.clone();
+    let decision = tokio::task::spawn_blocking(move || on_permission(ask_for_cb))
         .await
         .unwrap_or(Decision::Deny);
-    let option_id = match decision {
-        Decision::Allow => allow_id,
-        Decision::Deny => deny_id,
-    };
+    let option_id = ask.select_option(decision);
     if option_id.is_empty() {
         responder.respond(RequestPermissionResponse::new(
             RequestPermissionOutcome::Cancelled,
         ))
     } else {
         responder.respond(RequestPermissionResponse::new(
-            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id)),
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                option_id.to_string(),
+            )),
         ))
     }
 }
@@ -834,13 +1136,9 @@ fn permission_ask(request: &RequestPermissionRequest) -> PermissionAsk {
                     .collect()
             })
             .unwrap_or_default(),
-        allow_id: option_id(
-            &request.options,
-            &[
-                PermissionOptionKind::AllowOnce,
-                PermissionOptionKind::AllowAlways,
-            ],
-        ),
+        input: json_body(fields.raw_input.as_ref()),
+        allow_once_id: option_id(&request.options, &[PermissionOptionKind::AllowOnce]),
+        allow_always_id: option_id(&request.options, &[PermissionOptionKind::AllowAlways]),
         deny_id: option_id(
             &request.options,
             &[
@@ -1008,17 +1306,23 @@ fn offers_cursor_login(methods: &[AuthMethod]) -> bool {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
 
     use super::{
-        McpCommand, compose_system, load_session_request, mancer_stdio, new_session_request,
-        offers_cursor_login, offers_system_prompt, supports_delete, system_prompt,
-        unsupported_method,
+        AcpError, AgentHandle, McpCommand, compose_system, load_session_request, lock,
+        mancer_stdio, new_session_request, offers_cursor_login, offers_system_prompt,
+        permission_ask, supports_delete, system_prompt, unsupported_method,
     };
-    use agent_client_protocol::v1::schema::McpServer;
     use agent_client_protocol::v1::schema::{
-        AgentCapabilities, AuthMethod, AuthMethodAgent, SessionCapabilities,
-        SessionDeleteCapabilities,
+        AgentCapabilities, AuthMethod, AuthMethodAgent, CancelNotification, ContentBlock,
+        InitializeRequest, InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse,
+        PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
+        RequestPermissionOutcome, RequestPermissionRequest, SessionCapabilities,
+        SessionDeleteCapabilities, StopReason, ToolCallUpdate, ToolCallUpdateFields,
     };
+    use agent_client_protocol::{Agent, on_receive_notification, on_receive_request};
+    use mancer_protocol::Decision;
+    use tokio::sync::Notify;
 
     #[test]
     fn cursor_login_is_the_only_auth_call() {
@@ -1039,7 +1343,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_request_includes_the_mancer_server() {
+    fn a_session_request_includes_the_mancer_server() -> Result<(), String> {
         let mcp = McpCommand {
             command: PathBuf::from("/usr/lib/mancer/mancer-mcp"),
             socket: PathBuf::from("/run/user/1000/mancer/mancerd.sock"),
@@ -1047,8 +1351,8 @@ mod tests {
         let created = new_session_request(std::path::Path::new("/work"), Some(&mcp), None);
         let loaded =
             load_session_request("thread", std::path::Path::new("/work"), Some(&mcp), None);
-        assert_mancer(&created.mcp_servers, "/usr/lib/mancer/mancer-mcp");
-        assert_mancer(&loaded.mcp_servers, "/usr/lib/mancer/mancer-mcp");
+        assert_mancer(&created.mcp_servers, "/usr/lib/mancer/mancer-mcp")?;
+        assert_mancer(&loaded.mcp_servers, "/usr/lib/mancer/mancer-mcp")?;
         assert!(created.system_prompt.is_none());
         assert!(loaded.system_prompt.is_none());
         assert!(
@@ -1057,12 +1361,13 @@ mod tests {
                 .is_empty()
         );
         assert!(mancer_stdio(std::path::Path::new("mancer-mcp"), &mcp.socket).is_none());
+        Ok(())
     }
 
-    fn assert_mancer(servers: &[McpServer], command: &str) {
+    fn assert_mancer(servers: &[McpServer], command: &str) -> Result<(), String> {
         assert_eq!(servers.len(), 1);
         let McpServer::Stdio(stdio) = &servers[0] else {
-            panic!("the server is not stdio");
+            return Err("the server is not stdio".to_string());
         };
         assert_eq!(stdio.name, "mancer");
         assert!(stdio.command.is_absolute());
@@ -1071,10 +1376,11 @@ mod tests {
             stdio.args,
             vec!["/run/user/1000/mancer/mancerd.sock".to_string()]
         );
+        Ok(())
     }
 
     #[test]
-    fn a_session_request_carries_the_system_prompt_when_asked() {
+    fn a_session_request_carries_the_system_prompt_when_asked() -> Result<(), String> {
         let text = compose_system("Prefer small diffs.");
         assert!(text.contains("The desk is the Mancer window this chat is in."));
         assert!(text.contains("retrieved reference"));
@@ -1082,14 +1388,15 @@ mod tests {
         assert!(text.contains("`mancer_reviews`"));
         assert!(text.contains("Prefer small diffs."));
         assert!(!compose_system("  ").contains("Prefer small diffs."));
-        let prompt = system_prompt(Some(&text)).expect("prompt");
+        let Some(prompt) = system_prompt(Some(&text)) else {
+            return Err("missing system prompt".to_string());
+        };
         assert_eq!(
             prompt.mode,
             agent_client_protocol::v1::schema::SystemPromptMode::Append
         );
-        let agent_client_protocol::v1::schema::ContentBlock::Text(block) = &prompt.content[0]
-        else {
-            panic!("the block is not text");
+        let ContentBlock::Text(block) = &prompt.content[0] else {
+            return Err("the block is not text".to_string());
         };
         assert!(block.text.contains("Prefer small diffs."));
         let created = new_session_request(std::path::Path::new("/work"), None, Some(&text));
@@ -1106,6 +1413,7 @@ mod tests {
             ),
         );
         assert!(offers_system_prompt(&advertised));
+        Ok(())
     }
 
     #[test]
@@ -1116,5 +1424,163 @@ mod tests {
         assert!(!unsupported_method(
             &agent_client_protocol::Error::internal_error()
         ));
+    }
+
+    #[test]
+    fn permission_ask_retains_allow_once_and_allow_always_with_fallback() {
+        let call = ToolCallUpdate::new(
+            "call-1",
+            ToolCallUpdateFields::new()
+                .title("Run command")
+                .raw_input(serde_json::json!({ "command": "cargo test" })),
+        );
+        let full = RequestPermissionRequest::new(
+            "s-1",
+            call.clone(),
+            vec![
+                PermissionOption::new("opt-once", "Allow once", PermissionOptionKind::AllowOnce),
+                PermissionOption::new(
+                    "opt-always",
+                    "Allow always",
+                    PermissionOptionKind::AllowAlways,
+                ),
+                PermissionOption::new("opt-deny", "Deny", PermissionOptionKind::RejectOnce),
+            ],
+        );
+        let ask = permission_ask(&full);
+        assert_eq!(ask.allow_once_id, "opt-once");
+        assert_eq!(ask.allow_always_id, "opt-always");
+        assert_eq!(ask.deny_id, "opt-deny");
+        assert_eq!(ask.command.as_deref(), Some("cargo test"));
+        assert!(ask.input.contains("cargo test"));
+        assert_eq!(ask.select_option(Decision::Allow), "opt-once");
+        assert_eq!(ask.select_option(Decision::AllowAlways), "opt-always");
+        assert_eq!(ask.select_option(Decision::Deny), "opt-deny");
+
+        let once_only = RequestPermissionRequest::new(
+            "s-1",
+            call,
+            vec![
+                PermissionOption::new("opt-once", "Allow once", PermissionOptionKind::AllowOnce),
+                PermissionOption::new("opt-deny", "Deny", PermissionOptionKind::RejectOnce),
+            ],
+        );
+        let fallback_ask = permission_ask(&once_only);
+        assert_eq!(fallback_ask.allow_once_id, "opt-once");
+        assert!(fallback_ask.allow_always_id.is_empty());
+        assert_eq!(
+            fallback_ask.select_option(Decision::AllowAlways),
+            "opt-once"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_turn_sends_cancel_notification_while_prompt_is_in_flight()
+    -> Result<(), AcpError> {
+        let prompt_started = Arc::new(Notify::new());
+        let cancelled = Arc::new(Notify::new());
+        let cancelled_session = Arc::new(Mutex::new(String::new()));
+
+        let agent = Agent
+            .v1()
+            .on_receive_request(
+                async |init: InitializeRequest, responder, _cx| {
+                    responder.respond(InitializeResponse::new(init.protocol_version))
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async |_req: NewSessionRequest, responder, _cx| {
+                    responder.respond(NewSessionResponse::new("thread-live"))
+                },
+                on_receive_request!(),
+            )
+            .on_receive_notification(
+                {
+                    let cancelled = Arc::clone(&cancelled);
+                    let cancelled_session = Arc::clone(&cancelled_session);
+                    async move |note: CancelNotification, _cx| {
+                        *lock(&cancelled_session) = note.session_id.0.to_string();
+                        cancelled.notify_waiters();
+                        Ok(())
+                    }
+                },
+                on_receive_notification!(),
+            )
+            .on_receive_request(
+                {
+                    let prompt_started = Arc::clone(&prompt_started);
+                    let cancelled = Arc::clone(&cancelled);
+                    async move |req: PromptRequest, responder, cx| {
+                        let prompt_started = Arc::clone(&prompt_started);
+                        let cancelled = Arc::clone(&cancelled);
+                        let inner_cx = cx.clone();
+                        cx.spawn(async move {
+                            let ask = RequestPermissionRequest::new(
+                                req.session_id.clone(),
+                                ToolCallUpdate::new(
+                                    "tc-1",
+                                    ToolCallUpdateFields::new().title("Run check"),
+                                ),
+                                vec![
+                                    PermissionOption::new(
+                                        "once",
+                                        "Once",
+                                        PermissionOptionKind::AllowOnce,
+                                    ),
+                                    PermissionOption::new(
+                                        "always",
+                                        "Always",
+                                        PermissionOptionKind::AllowAlways,
+                                    ),
+                                    PermissionOption::new(
+                                        "deny",
+                                        "Deny",
+                                        PermissionOptionKind::RejectOnce,
+                                    ),
+                                ],
+                            );
+                            let perm = inner_cx.send_request(ask).block_task().await?;
+                            if perm.outcome
+                                != RequestPermissionOutcome::Selected(
+                                    agent_client_protocol::v1::schema::SelectedPermissionOutcome::new(
+                                        "always",
+                                    ),
+                                )
+                            {
+                                return Err(agent_client_protocol::Error::internal_error());
+                            }
+                            let waiter = cancelled.notified();
+                            prompt_started.notify_waiters();
+                            waiter.await;
+                            responder.respond(PromptResponse::new(StopReason::Cancelled))
+                        })
+                    }
+                },
+                on_receive_request!(),
+            );
+
+        let handle = AgentHandle::launch_transport(
+            agent,
+            PathBuf::from("/tmp"),
+            None,
+            String::new(),
+            |_ask| Decision::AllowAlways,
+        )
+        .await?;
+
+        let started_waiter = prompt_started.notified();
+        let prompt_handle = handle.clone();
+        let prompt_task =
+            tokio::spawn(async move { prompt_handle.prompt_async("hold open", |_u| {}).await });
+
+        started_waiter.await;
+        handle.cancel_turn(Some("thread-live")).await?;
+        let out = prompt_task
+            .await
+            .map_err(|error| AcpError::Message(error.to_string()))??;
+        assert!(out.assistant.is_empty());
+        assert_eq!(lock(&cancelled_session).as_str(), "thread-live");
+        Ok(())
     }
 }

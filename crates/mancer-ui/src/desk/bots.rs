@@ -1,0 +1,1067 @@
+//! Chief row, Bots rail, bot header bar, and multi-approval / takeover banners.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use gpui::{AnyElement, Context, Div, MouseButton, SharedString, div, prelude::*, px};
+use mancer_protocol::{
+    BotId, BotPresence, BotSummary, BotVmMode, Decision, LiveViewOpened, OpenTarget,
+    PermissionRequest, RequestId, RequestSource, TurnSource,
+};
+
+use crate::session::safe_browser_url;
+use crate::style::{self, Tone};
+
+use super::settings::Pane;
+use super::transcript::describe;
+use super::{ActiveRun, ApprovalKey, Desk, TakeoverState};
+
+/// Compact badge label for a bot's VM mode.
+pub(super) fn vm_mode_badge(mode: BotVmMode) -> &'static str {
+    match mode {
+        BotVmMode::Coding => "code",
+        BotVmMode::Browser => "browser",
+        BotVmMode::Hybrid => "hybrid",
+    }
+}
+
+/// Short single-word status for dense rail rows.
+pub(super) fn presence_short(presence: &BotPresence) -> &'static str {
+    match presence {
+        BotPresence::Idle => "idle",
+        BotPresence::BootingVm => "booting",
+        BotPresence::Working => "working",
+        BotPresence::WaitingApproval => "approval",
+        BotPresence::HumanTakeover { .. } => "takeover",
+        BotPresence::Sleeping { .. } => "sleeping",
+        BotPresence::Failed { .. } => "failed",
+    }
+}
+
+/// Detailed status string for the bot header bar.
+pub(super) fn presence_detail(presence: &BotPresence) -> String {
+    match presence {
+        BotPresence::Idle => "Idle".to_string(),
+        BotPresence::BootingVm => "Booting VM".to_string(),
+        BotPresence::Working => "Working".to_string(),
+        BotPresence::WaitingApproval => "Waiting for approval".to_string(),
+        BotPresence::HumanTakeover { reason, .. } => {
+            if reason.trim().is_empty() {
+                "Human takeover".to_string()
+            } else {
+                format!("Human takeover: {}", reason.trim())
+            }
+        }
+        BotPresence::Sleeping { note, .. } => {
+            if note.trim().is_empty() {
+                "Sleeping".to_string()
+            } else {
+                format!("Sleeping ({})", note.trim())
+            }
+        }
+        BotPresence::Failed { error } => {
+            if error.trim().is_empty() {
+                "Failed".to_string()
+            } else {
+                format!("Failed: {}", error.trim())
+            }
+        }
+    }
+}
+
+pub(super) fn bot_is_running_presence(presence: &BotPresence) -> bool {
+    matches!(presence, BotPresence::Working | BotPresence::BootingVm)
+}
+
+pub(super) fn bot_in_takeover(
+    bot_id: &BotId,
+    bot: Option<&BotSummary>,
+    takeovers: &BTreeMap<BotId, TakeoverState>,
+) -> bool {
+    takeovers.contains_key(bot_id)
+        || bot.is_some_and(|summary| matches!(summary.presence, BotPresence::HumanTakeover { .. }))
+}
+
+pub(super) fn active_bot_view_url(
+    bot_id: &BotId,
+    bot: Option<&BotSummary>,
+    takeovers: &BTreeMap<BotId, TakeoverState>,
+    live_views: &BTreeMap<BotId, LiveViewOpened>,
+) -> Option<String> {
+    if let Some(takeover) = takeovers.get(bot_id)
+        && !takeover.view_url.is_empty()
+    {
+        return Some(takeover.view_url.clone());
+    }
+    if let Some(BotSummary {
+        presence: BotPresence::HumanTakeover { view_url, .. },
+        ..
+    }) = bot
+        && !view_url.is_empty()
+    {
+        return Some(view_url.clone());
+    }
+    live_views
+        .get(bot_id)
+        .filter(|opened| !opened.view_url.is_empty())
+        .map(|opened| opened.view_url.clone())
+}
+
+pub(super) fn presence_icon(presence: &BotPresence, running_turn: bool, phase: u8) -> AnyElement {
+    if running_turn || matches!(presence, BotPresence::Working | BotPresence::BootingVm) {
+        let diameter = style::work_size(phase);
+        return div()
+            .flex_none()
+            .w(px(12.))
+            .h(px(12.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(diameter))
+                    .h(px(diameter))
+                    .rounded_full()
+                    .bg(style::focus_border()),
+            )
+            .into_any_element();
+    }
+    let mapped = match presence {
+        BotPresence::Idle => "stopped",
+        BotPresence::BootingVm => "starting",
+        BotPresence::Working => "running",
+        BotPresence::WaitingApproval => "unhealthy",
+        BotPresence::HumanTakeover { .. } => "backing_off",
+        BotPresence::Sleeping { .. } => "starting",
+        BotPresence::Failed { .. } => "failed",
+    };
+    style::status_icon(mapped)
+}
+
+pub(super) fn bot_needs_attention(
+    bot: &BotSummary,
+    approvals: &BTreeMap<ApprovalKey, PermissionRequest>,
+    takeovers: &BTreeMap<BotId, TakeoverState>,
+) -> bool {
+    matches!(
+        bot.presence,
+        BotPresence::WaitingApproval | BotPresence::HumanTakeover { .. }
+    ) || takeovers.contains_key(&bot.config.id)
+        || approvals.values().any(
+            |req| matches!(&req.source, RequestSource::Bot { bot_id, .. } if bot_id == &bot.config.id),
+        )
+}
+
+pub(super) fn chief_needs_attention(approvals: &BTreeMap<ApprovalKey, PermissionRequest>) -> bool {
+    approvals
+        .values()
+        .any(|req| matches!(req.source, RequestSource::Chief { .. }))
+}
+
+/// Whether `Allow Always` may be offered for this request.
+pub(super) fn approval_allows_always(request: &PermissionRequest) -> bool {
+    !request.requires_human
+}
+
+/// Whether a permission request should render inline on the currently focused chat view.
+pub(super) fn approval_is_focused(
+    request: &PermissionRequest,
+    target: Option<&TurnSource>,
+    pending: Option<&OpenTarget>,
+) -> bool {
+    match &request.source {
+        RequestSource::Mcp { .. } => true,
+        RequestSource::Agent { .. } | RequestSource::Chief { .. } => {
+            request.source.as_turn_source().as_ref() == target
+                || matches!(
+                    (&request.source, pending),
+                    (RequestSource::Chief { .. }, Some(OpenTarget::Chief { .. }))
+                )
+        }
+        RequestSource::Bot { bot_id, thread_id } => {
+            if let Some(TurnSource::Bot {
+                bot_id: active_bot,
+                thread_id: active_thread,
+            }) = target
+            {
+                return active_bot == bot_id
+                    && (active_thread == thread_id || active_thread.is_empty());
+            }
+            matches!(
+                pending,
+                Some(OpenTarget::Bot {
+                    bot_id: pending_bot,
+                    ..
+                }) if pending_bot == bot_id
+            )
+        }
+    }
+}
+
+pub(super) fn source_label(source: &RequestSource, bots: &[BotSummary]) -> String {
+    match source {
+        RequestSource::Chief { .. } => "Chief".to_string(),
+        RequestSource::Agent { agent, .. } => agent.clone(),
+        RequestSource::Bot { bot_id, .. } => bots
+            .iter()
+            .find(|bot| &bot.config.id == bot_id)
+            .map(|bot| {
+                if bot.config.name.is_empty() {
+                    format!("bot:{bot_id}")
+                } else {
+                    bot.config.name.clone()
+                }
+            })
+            .unwrap_or_else(|| format!("bot:{bot_id}")),
+        RequestSource::Mcp { caller } => format!("mcp:{caller}"),
+    }
+}
+
+/// Top row in the left rail giving one-click access to the Chief coordinator.
+pub(super) fn chief_rail_row(
+    cx: &mut Context<Desk>,
+    selected: bool,
+    working: Option<u8>,
+    attention: bool,
+) -> impl IntoElement + use<> {
+    let rest = if selected {
+        style::selected()
+    } else {
+        style::rail()
+    };
+    let hover = if selected {
+        style::selected_hover()
+    } else {
+        style::row_hover()
+    };
+    let pressed = if selected {
+        style::selected_pressed()
+    } else {
+        style::row_pressed()
+    };
+    let edge = if selected {
+        style::focus_border()
+    } else {
+        style::rail()
+    };
+    let mut row = div()
+        .id("rail-chief")
+        .w_full()
+        .h(style::bar())
+        .min_h(style::bar())
+        .max_h(style::bar())
+        .flex()
+        .items_center()
+        .gap_2()
+        .pl_3()
+        .pr_3()
+        .border_l(px(2.))
+        .border_color(edge)
+        .bg(rest)
+        .cursor_pointer()
+        .hover(move |item| item.bg(hover))
+        .active(move |item| item.bg(pressed))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|desk, _, _, cx| {
+                desk.open_chief();
+                cx.notify();
+            }),
+        );
+    if let Some(phase) = working {
+        let diameter = style::work_size(phase);
+        row = row.child(
+            div()
+                .flex_none()
+                .w(px(12.))
+                .h(px(12.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(diameter))
+                        .h(px(diameter))
+                        .rounded_full()
+                        .bg(style::focus_border()),
+                ),
+        );
+    }
+    row = row.child(
+        style::line_ink("Chief")
+            .flex_1()
+            .min_w(px(0.))
+            .text_sm()
+            .text_color(style::text())
+            .truncate(),
+    );
+    if attention {
+        row = row.child(attention_pill("approval"));
+    } else {
+        row = row.child(style::meta("coordinator"));
+    }
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(style::border())
+        .child(row)
+}
+
+/// Bots section in the left rail above `Threads`.
+pub(super) fn bots_rail_pane(
+    cx: &mut Context<Desk>,
+    bots: &[BotSummary],
+    active_bot: Option<&BotId>,
+    approvals: &BTreeMap<ApprovalKey, PermissionRequest>,
+    takeovers: &BTreeMap<BotId, TakeoverState>,
+    runs: &HashMap<TurnSource, ActiveRun>,
+    phase: u8,
+) -> impl IntoElement + use<> {
+    let mut block = div()
+        .id("rail-bots")
+        .flex_shrink_0()
+        .max_h(px(220.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_2()
+        .py_2()
+        .border_b_1()
+        .border_color(style::border())
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_1()
+                .child(style::meta("Bots"))
+                .child(style::mark_button(
+                    "bot-new",
+                    "+",
+                    false,
+                    cx.listener(|desk, _, _, cx| {
+                        desk.open_bot_builder_new(cx);
+                        cx.notify();
+                    }),
+                )),
+        );
+    if bots.is_empty() {
+        return block.child(div().px_1().child(style::meta("No bots configured.")));
+    }
+    for bot in bots {
+        let bot_id = bot.config.id.clone();
+        let selected = active_bot == Some(&bot_id);
+        let running_turn = runs
+            .keys()
+            .any(|target| matches!(target, TurnSource::Bot { bot_id: id, .. } if id == &bot_id));
+        let in_takeover = bot_in_takeover(&bot_id, Some(bot), takeovers);
+        let attention = bot_needs_attention(bot, approvals, takeovers);
+        let is_active = running_turn || bot_is_running_presence(&bot.presence);
+        let display_name: SharedString = if bot.config.name.is_empty() {
+            bot_id.as_str().to_string().into()
+        } else {
+            bot.config.name.clone().into()
+        };
+        let mode_label: SharedString = vm_mode_badge(bot.config.vm_mode).into();
+        let state_label: SharedString = presence_short(&bot.presence).into();
+
+        let open_id = bot_id.clone();
+        let edit_id = bot_id.clone();
+        let wake_id = bot_id.clone();
+        let watch_id = bot_id.clone();
+        let take_id = bot_id.clone();
+        let release_id = bot_id.clone();
+
+        let top_bg = if selected {
+            style::selected()
+        } else {
+            style::rail()
+        };
+        let top_hover = if selected {
+            style::selected_hover()
+        } else {
+            style::row_hover()
+        };
+
+        let mut head = div()
+            .id(SharedString::from(format!("bot-open-{bot_id}")))
+            .w_full()
+            .min_w(px(0.))
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .bg(top_bg)
+            .cursor_pointer()
+            .hover(move |row| row.bg(top_hover))
+            .flex()
+            .items_center()
+            .gap_1()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |desk, _, _, cx| {
+                    desk.open_bot(open_id.clone());
+                    cx.notify();
+                }),
+            )
+            .child(presence_icon(&bot.presence, running_turn, phase))
+            .child(
+                style::line_ink(display_name)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_xs()
+                    .text_color(style::text())
+                    .truncate(),
+            )
+            .child(mode_pill(mode_label));
+        if attention {
+            head = head.child(attention_pill(state_label));
+        } else {
+            head = head.child(style::meta(state_label));
+        }
+
+        let mut actions = div()
+            .w_full()
+            .pl_4()
+            .pr_1()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1();
+        if is_active {
+            actions = actions.child(style::text_line(
+                SharedString::from(format!("bot-pause-{bot_id}")),
+                "Pause".into(),
+                cx.listener(move |desk, _, _, cx| {
+                    desk.pause_bot(wake_id.clone());
+                    cx.notify();
+                }),
+            ));
+        } else {
+            actions = actions.child(style::text_line(
+                SharedString::from(format!("bot-wake-{bot_id}")),
+                "Wake".into(),
+                cx.listener(move |desk, _, _, cx| {
+                    desk.wake_bot(wake_id.clone(), None);
+                    cx.notify();
+                }),
+            ));
+        }
+        actions = actions.child(style::text_line(
+            SharedString::from(format!("bot-watch-{bot_id}")),
+            "Watch".into(),
+            cx.listener(move |desk, _, _, cx| {
+                desk.watch_bot(watch_id.clone());
+                cx.notify();
+            }),
+        ));
+        if in_takeover {
+            actions = actions.child(style::text_line(
+                SharedString::from(format!("bot-handback-{bot_id}")),
+                "Hand Back".into(),
+                cx.listener(move |desk, _, _, cx| {
+                    desk.release_bot_takeover(release_id.clone());
+                    cx.notify();
+                }),
+            ));
+        } else {
+            actions = actions.child(style::text_line(
+                SharedString::from(format!("bot-takeover-{bot_id}")),
+                "Take Over".into(),
+                cx.listener(move |desk, _, _, cx| {
+                    desk.take_over_bot(take_id.clone());
+                    cx.notify();
+                }),
+            ));
+        }
+        actions = actions.child(style::mark_button(
+            SharedString::from(format!("bot-edit-{bot_id}")),
+            "✎",
+            false,
+            cx.listener(move |desk, _, _, cx| {
+                desk.open_bot_builder_for(&edit_id, cx);
+                cx.notify();
+            }),
+        ));
+
+        block = block.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(head)
+                .child(actions),
+        );
+    }
+    block
+}
+
+/// Compact bot header bar rendered under the main thread bar when viewing a Bot.
+pub(super) fn bot_header_bar(
+    cx: &mut Context<Desk>,
+    bot_id: &BotId,
+    bot: Option<&BotSummary>,
+    takeovers: &BTreeMap<BotId, TakeoverState>,
+    live_views: &BTreeMap<BotId, LiveViewOpened>,
+    running_turn: bool,
+    phase: u8,
+) -> Div {
+    let name = bot
+        .map(|summary| {
+            if summary.config.name.is_empty() {
+                bot_id.as_str().to_string()
+            } else {
+                format!("{} ({bot_id})", summary.config.name)
+            }
+        })
+        .unwrap_or_else(|| format!("bot:{bot_id}"));
+    let mode_text: SharedString = bot
+        .map(|summary| vm_mode_badge(summary.config.vm_mode))
+        .unwrap_or("vm")
+        .into();
+    let presence = bot.map(|summary| &summary.presence);
+    let status_text: SharedString = match (takeovers.get(bot_id), presence) {
+        (Some(takeover), _) if !takeover.reason.trim().is_empty() => {
+            format!("Human takeover: {}", takeover.reason.trim()).into()
+        }
+        (Some(_), _) => "Human takeover".into(),
+        (None, Some(state)) => presence_detail(state).into(),
+        (None, None) => "Idle".into(),
+    };
+    let in_takeover = bot_in_takeover(bot_id, bot, takeovers);
+    let is_active = running_turn || presence.is_some_and(bot_is_running_presence);
+    let view_url = active_bot_view_url(bot_id, bot, takeovers, live_views);
+
+    let icon = match presence {
+        Some(state) => presence_icon(state, running_turn, phase),
+        None => presence_icon(&BotPresence::Idle, running_turn, phase),
+    };
+
+    let mut left = div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(icon)
+        .child(
+            style::line_ink(SharedString::from(name))
+                .text_xs()
+                .text_color(style::text())
+                .flex_shrink_0(),
+        )
+        .child(mode_pill(mode_text))
+        .child(
+            style::line_ink(status_text)
+                .text_xs()
+                .text_color(if in_takeover {
+                    style::danger()
+                } else {
+                    style::muted()
+                })
+                .min_w(px(0.))
+                .truncate(),
+        );
+
+    if let Some(url) = view_url {
+        let label: SharedString = url.clone().into();
+        if let Some(clean_url) = safe_browser_url(&url) {
+            left = left.child(
+                div()
+                    .id("bot-live-url")
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(style::focus_border())
+                    .underline()
+                    .min_w(px(0.))
+                    .truncate()
+                    .hover(|mark| mark.text_color(style::text()))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.open_url(&clean_url);
+                    })
+                    .child(style::line_ink(label).truncate()),
+            );
+        } else {
+            left = left.child(style::meta(label).truncate());
+        }
+    }
+
+    let wake_id = bot_id.clone();
+    let watch_id = bot_id.clone();
+    let take_id = bot_id.clone();
+    let release_id = bot_id.clone();
+
+    let mut right = div().flex_none().flex().items_center().gap_1();
+    if is_active {
+        right = right.child(style::button(
+            "bot-bar-pause",
+            "Pause",
+            Tone::Ghost,
+            cx.listener(move |desk, _, _, cx| {
+                desk.pause_bot(wake_id.clone());
+                cx.notify();
+            }),
+        ));
+    } else {
+        right = right.child(style::button(
+            "bot-bar-wake",
+            "Wake",
+            Tone::Ghost,
+            cx.listener(move |desk, _, _, cx| {
+                desk.wake_bot(wake_id.clone(), None);
+                cx.notify();
+            }),
+        ));
+    }
+    right = right
+        .child(style::button(
+            "bot-bar-watch",
+            "Watch VM",
+            Tone::Ghost,
+            cx.listener(move |desk, _, _, cx| {
+                desk.watch_bot(watch_id.clone());
+                cx.notify();
+            }),
+        ))
+        .child(style::button(
+            "bot-bar-takeover",
+            "Take Over",
+            Tone::Ghost,
+            cx.listener(move |desk, _, _, cx| {
+                desk.take_over_bot(take_id.clone());
+                cx.notify();
+            }),
+        ));
+    if in_takeover {
+        right = right.child(style::button(
+            "bot-bar-handback",
+            "Hand Back to Bot",
+            Tone::Allow,
+            cx.listener(move |desk, _, _, cx| {
+                desk.release_bot_takeover(release_id.clone());
+                cx.notify();
+            }),
+        ));
+    }
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px_3()
+        .py_1()
+        .border_b_1()
+        .border_color(style::border())
+        .bg(style::raised())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(left)
+        .child(right)
+}
+
+/// Inline approval cards for the focused target (and any direct MCP requests).
+pub(super) fn focused_approval_cards(
+    cx: &mut Context<Desk>,
+    requests: &[PermissionRequest],
+    deciding: &HashSet<RequestId>,
+    bots: &[BotSummary],
+) -> Div {
+    let mut stack = div().w_full().flex().flex_col().gap_2();
+    for request in requests {
+        let req_id = request.id.clone();
+        let busy = deciding.contains(&req_id);
+        let prefix = match &request.source {
+            RequestSource::Mcp { .. } => format!("{}: ", source_label(&request.source, bots)),
+            _ => String::new(),
+        };
+        let label: SharedString = format!("{prefix}{}", describe(request)).into();
+        let allow_id = req_id.clone();
+        let always_id = req_id.clone();
+        let deny_id = req_id.clone();
+        let key = req_id.as_str();
+
+        let mut card = style::notice().child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(style::line_ink(label).whitespace_normal()),
+        );
+        if busy {
+            card = card.child(style::meta("Sending..."));
+        } else {
+            card = card.child(style::button(
+                SharedString::from(format!("allow-{key}")),
+                "Allow",
+                Tone::Allow,
+                cx.listener(move |desk, _, _, cx| {
+                    desk.choose_approval(allow_id.clone(), Decision::Allow);
+                    cx.notify();
+                }),
+            ));
+            if approval_allows_always(request) {
+                card = card.child(style::button(
+                    SharedString::from(format!("allow-always-{key}")),
+                    "Allow Always",
+                    Tone::Primary,
+                    cx.listener(move |desk, _, _, cx| {
+                        desk.choose_approval(always_id.clone(), Decision::AllowAlways);
+                        cx.notify();
+                    }),
+                ));
+            }
+            card = card.child(style::button(
+                SharedString::from(format!("deny-{key}")),
+                "Deny",
+                Tone::Deny,
+                cx.listener(move |desk, _, _, cx| {
+                    desk.choose_approval(deny_id.clone(), Decision::Deny);
+                    cx.notify();
+                }),
+            ));
+        }
+        stack = stack.child(card);
+    }
+    stack
+}
+
+/// Clickable banners for waiting approvals or human takeovers on background targets.
+pub(super) fn background_attention_banners(
+    cx: &mut Context<Desk>,
+    approvals: &[PermissionRequest],
+    takeovers: &[TakeoverState],
+    bots: &[BotSummary],
+) -> Div {
+    let mut stack = div().w_full().flex().flex_col().gap_2();
+    for takeover in takeovers {
+        let bot_id = takeover.bot_id.clone();
+        let open_bot_id = bot_id.clone();
+        let handback_bot_id = bot_id.clone();
+        let bot_name = bots
+            .iter()
+            .find(|bot| bot.config.id == bot_id)
+            .map(|bot| {
+                if bot.config.name.is_empty() {
+                    format!("bot:{bot_id}")
+                } else {
+                    bot.config.name.clone()
+                }
+            })
+            .unwrap_or_else(|| format!("bot:{bot_id}"));
+        let summary: SharedString = if takeover.reason.trim().is_empty() {
+            format!("{bot_name} needs human takeover").into()
+        } else {
+            format!("{bot_name} takeover: {}", takeover.reason.trim()).into()
+        };
+        let mut row = style::notice().child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(style::alarm(summary))
+                .children((!takeover.view_url.is_empty()).then(|| {
+                    let url_text: SharedString = takeover.view_url.clone().into();
+                    style::meta(url_text)
+                })),
+        );
+        if let Some(clean_url) = safe_browser_url(&takeover.view_url) {
+            row = row.child(style::button(
+                SharedString::from(format!("banner-view-{bot_id}")),
+                "Open View",
+                Tone::Ghost,
+                move |_, _, cx| {
+                    cx.open_url(&clean_url);
+                },
+            ));
+        }
+        row = row
+            .child(style::button(
+                SharedString::from(format!("banner-open-bot-{bot_id}")),
+                "Open Bot",
+                Tone::Ghost,
+                cx.listener(move |desk, _, _, cx| {
+                    desk.open_bot(open_bot_id.clone());
+                    cx.notify();
+                }),
+            ))
+            .child(style::button(
+                SharedString::from(format!("banner-handback-{bot_id}")),
+                "Hand Back",
+                Tone::Allow,
+                cx.listener(move |desk, _, _, cx| {
+                    desk.release_bot_takeover(handback_bot_id.clone());
+                    cx.notify();
+                }),
+            ));
+        stack = stack.child(row);
+    }
+
+    if let Some(first) = approvals.first()
+        && let Some(turn_source) = first.source.as_turn_source()
+    {
+        let count = approvals.len();
+        let who = source_label(&first.source, bots);
+        let text: SharedString = if count == 1 {
+            format!("Approval waiting on {who}: {}", describe(first)).into()
+        } else {
+            format!(
+                "{count} approvals waiting — next on {who}: {}",
+                describe(first)
+            )
+            .into()
+        };
+        let open_target = OpenTarget::from(turn_source);
+        stack = stack.child(
+            style::notice()
+                .id("background-approval-banner")
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |desk, _, _, cx| {
+                        desk.open_target(open_target.clone(), None);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div().flex_1().min_w(px(0.)).child(
+                        style::line_ink(text)
+                            .text_xs()
+                            .text_color(style::danger())
+                            .truncate(),
+                    ),
+                )
+                .child(style::meta("Review →")),
+        );
+    }
+    stack
+}
+
+fn mode_pill(label: SharedString) -> Div {
+    div()
+        .flex_none()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(style::chip())
+        .text_xs()
+        .text_color(style::muted())
+        .child(style::line_ink(label))
+}
+
+fn attention_pill(label: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(style::danger_hover())
+        .text_xs()
+        .text_color(style::danger())
+        .child(style::line_ink(label.into()))
+}
+
+impl Desk {
+    pub(super) fn open_chief(&mut self) {
+        self.pane = Pane::Chat;
+        self.open_target(OpenTarget::Chief { thread_id: None }, None);
+    }
+
+    pub(super) fn open_bot(&mut self, bot_id: BotId) {
+        self.pane = Pane::Chat;
+        let folder = self.bot_project(&bot_id);
+        self.open_target(
+            OpenTarget::Bot {
+                bot_id,
+                thread_id: None,
+            },
+            folder,
+        );
+    }
+
+    pub(super) fn bot_project(&self, bot_id: &BotId) -> Option<String> {
+        self.bots
+            .iter()
+            .find(|bot| &bot.config.id == bot_id)
+            .and_then(|bot| bot.config.project.clone())
+            .filter(|path| !path.trim().is_empty())
+    }
+
+    pub(super) fn active_bot_id(&self) -> Option<BotId> {
+        if let Some(TurnSource::Bot { bot_id, .. }) = &self.thread.target {
+            return Some(bot_id.clone());
+        }
+        if let Some(OpenTarget::Bot { bot_id, .. }) = &self.thread.pending_target {
+            return Some(bot_id.clone());
+        }
+        None
+    }
+
+    pub(super) fn is_viewing_chief(&self) -> bool {
+        self.pane == Pane::Chat
+            && (matches!(self.thread.target, Some(TurnSource::Chief { .. }))
+                || (self.thread.target.is_none()
+                    && matches!(self.thread.pending_target, Some(OpenTarget::Chief { .. }))))
+    }
+
+    pub(super) fn wake_bot(&mut self, bot_id: BotId, prompt: Option<String>) {
+        self.link.bot_wake(bot_id, prompt);
+    }
+
+    pub(super) fn pause_bot(&mut self, bot_id: BotId) {
+        self.link.bot_pause(bot_id);
+    }
+
+    pub(super) fn watch_bot(&mut self, bot_id: BotId) {
+        self.link.bot_live_view(bot_id, false);
+    }
+
+    pub(super) fn take_over_bot(&mut self, bot_id: BotId) {
+        self.link.bot_live_view(bot_id, true);
+    }
+
+    pub(super) fn release_bot_takeover(&mut self, bot_id: BotId) {
+        self.takeovers.remove(&bot_id);
+        self.live_views.remove(&bot_id);
+        self.link.bot_release_takeover(bot_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mancer_protocol::{BotConfig, ToolKind};
+
+    fn sample_bot(id: &str, mode: BotVmMode, presence: BotPresence) -> Result<BotSummary, String> {
+        let bot_id = BotId::new(id).map_err(|err| err.to_string())?;
+        Ok(BotSummary {
+            config: BotConfig {
+                id: bot_id,
+                name: "QA".to_string(),
+                role_prompt: "Test".to_string(),
+                vm_mode: mode,
+                model: String::new(),
+                thinking: String::new(),
+                profile_id: None,
+                credential_aliases: Vec::new(),
+                project: None,
+            },
+            presence,
+        })
+    }
+
+    #[test]
+    fn vm_mode_badges_and_presence_labels_cover_every_variant() -> Result<(), String> {
+        assert_eq!(vm_mode_badge(BotVmMode::Coding), "code");
+        assert_eq!(vm_mode_badge(BotVmMode::Browser), "browser");
+        assert_eq!(vm_mode_badge(BotVmMode::Hybrid), "hybrid");
+
+        let states = [
+            (BotPresence::Idle, "idle"),
+            (BotPresence::BootingVm, "booting"),
+            (BotPresence::Working, "working"),
+            (BotPresence::WaitingApproval, "approval"),
+            (
+                BotPresence::HumanTakeover {
+                    view_url: "http://127.0.0.1:9000".to_string(),
+                    reason: "captcha".to_string(),
+                },
+                "takeover",
+            ),
+            (
+                BotPresence::Sleeping {
+                    wake_unix: 100,
+                    note: "cooldown".to_string(),
+                },
+                "sleeping",
+            ),
+            (
+                BotPresence::Failed {
+                    error: "boom".to_string(),
+                },
+                "failed",
+            ),
+        ];
+        for (presence, expected) in states {
+            assert_eq!(presence_short(&presence), expected);
+            assert!(!presence_detail(&presence).is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn allow_always_is_hidden_when_requires_human_is_set() -> Result<(), String> {
+        let id = RequestId::new("req-human").map_err(|err| err.to_string())?;
+        let mut req = PermissionRequest {
+            id,
+            source: RequestSource::Chief {
+                thread_id: "main".to_string(),
+            },
+            kind: ToolKind::Execute,
+            title: "Publish release".to_string(),
+            command: None,
+            path: None,
+            project: None,
+            resource: None,
+            input: String::new(),
+            expires_unix: None,
+            requires_human: true,
+        };
+        assert!(!approval_allows_always(&req));
+        req.requires_human = false;
+        assert!(approval_allows_always(&req));
+        Ok(())
+    }
+
+    #[test]
+    fn bot_attention_tracks_approvals_and_takeovers() -> Result<(), String> {
+        let bot = sample_bot("qa-bot", BotVmMode::Browser, BotPresence::Idle)?;
+        let mut approvals = BTreeMap::new();
+        let mut takeovers = BTreeMap::new();
+        assert!(!bot_needs_attention(&bot, &approvals, &takeovers));
+
+        let req_id = RequestId::new("r-1").map_err(|err| err.to_string())?;
+        approvals.insert(
+            ApprovalKey(req_id.clone()),
+            PermissionRequest {
+                id: req_id,
+                source: RequestSource::Bot {
+                    bot_id: bot.config.id.clone(),
+                    thread_id: "t-1".to_string(),
+                },
+                kind: ToolKind::Fetch,
+                title: "Fetch staging".to_string(),
+                command: None,
+                path: None,
+                project: None,
+                resource: None,
+                input: String::new(),
+                expires_unix: None,
+                requires_human: false,
+            },
+        );
+        assert!(bot_needs_attention(&bot, &approvals, &takeovers));
+        approvals.clear();
+
+        takeovers.insert(
+            bot.config.id.clone(),
+            TakeoverState {
+                bot_id: bot.config.id.clone(),
+                thread_id: Some("t-1".to_string()),
+                reason: "2FA".to_string(),
+                view_url: "http://127.0.0.1:42000/view".to_string(),
+                ws_url: None,
+            },
+        );
+        assert!(bot_needs_attention(&bot, &approvals, &takeovers));
+        assert_eq!(
+            active_bot_view_url(&bot.config.id, Some(&bot), &takeovers, &BTreeMap::new())
+                .as_deref(),
+            Some("http://127.0.0.1:42000/view")
+        );
+        Ok(())
+    }
+}

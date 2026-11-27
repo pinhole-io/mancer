@@ -13,8 +13,8 @@ mod socket;
 
 pub use client::Client;
 pub use codec::{
-    ClientFrame, cap, chmod_socket, decode_client_frame, encode_error, encode_event, encode_result,
-    read_frame, write_frame,
+    ClientFrame, ServerLine, cap, chmod_socket, decode_client_frame, decode_server_line,
+    encode_error, encode_event, encode_request, encode_result, read_frame, write_frame,
 };
 pub use error::{
     CODE_INTERNAL, CODE_INVALID, CODE_METHOD, CODE_NO_PERMISSION, CODE_NO_SESSION, CODE_PARAMS,
@@ -25,22 +25,27 @@ pub use memory::{
     strip_system, wrap_system,
 };
 pub use message::{
-    AgentConfig, AgentSection, Decision, FsEntry, FsEntryKind, FsFile, FsListing, FsWritten,
-    JobList, JobRun, JobSave, JobStatus, LineRole, MAX_AGENT_ARG_BYTES, MAX_AGENT_ARGS, MAX_AGENTS,
-    MAX_FS_BYTES, MAX_FS_PATH, MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, MAX_TERMINAL_WRITE,
-    METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT,
-    METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_LIST, METHOD_JOB_PAUSE,
-    METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL,
-    METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
-    METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST,
-    METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
-    METHOD_SERVICE_STOP, METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN,
-    METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREADS,
-    MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS, MemoryMarker, ModelList, OpenedThread, PathList,
-    PermissionRequest, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList,
-    ServiceLogs, ServiceStatus, SessionId, TerminalOpened, ThreadList, ThreadRow, ToolKind,
-    TranscriptLine, agent_name_from_program, valid_agent_name, valid_agent_word,
-    valid_terminal_grid, valid_terminal_id, valid_workspace_path,
+    AgentConfig, AgentSection, ApprovalList, BotConfig, BotId, BotList, BotPresence, BotSummary,
+    BotVmMode, Decision, DeletedThread, FsEntry, FsEntryKind, FsFile, FsListing, FsWritten,
+    JobList, JobRun, JobSave, JobStatus, LineRole, LiveViewOpened, MAX_AGENT_ARG_BYTES,
+    MAX_AGENT_ARGS, MAX_AGENTS, MAX_FS_BYTES, MAX_FS_PATH, MAX_HOST_FOLDER, MAX_TERMINAL_COLS,
+    MAX_TERMINAL_ROWS, MAX_TERMINAL_WRITE, METHOD_APPROVAL_LIST, METHOD_BOT_DELETE,
+    METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER,
+    METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
+    METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE,
+    METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN,
+    METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT,
+    METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS,
+    METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART,
+    METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START, METHOD_TERMINAL_CLOSE,
+    METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING,
+    METHOD_THREADS, MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS, MemoryMarker, ModelList, OpenTarget,
+    OpenedThread, PathList, PermissionRequest, RequestId, RequestSource, ReviewDiff, ReviewList,
+    ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId, SessionStarted,
+    TerminalOpened, ThreadList, ThreadRow, ToolKind, TranscriptLine, TurnSource,
+    agent_name_from_program, valid_agent_name, valid_agent_word, valid_bot_id, valid_host_folder,
+    valid_job_target, valid_terminal_grid, valid_terminal_id, valid_thread_id,
+    valid_workspace_path,
 };
 pub use schedule::{
     ScheduleLabel, daily_label, every_label, hourly_label, rate_label, read_schedule_label,
@@ -56,22 +61,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_regular_file_is_not_unlinked() {
+    fn a_regular_file_is_not_unlinked() -> Result<(), ProtocolError> {
         let path = std::env::temp_dir().join(format!("mancer-not-sock-{}", std::process::id()));
-        std::fs::write(&path, b"keep").expect("write");
-        let error = replace_socket(&path).expect_err("file");
+        std::fs::write(&path, b"keep").map_err(|source| ProtocolError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let Err(error) = replace_socket(&path) else {
+            let _ = std::fs::remove_file(&path);
+            return Err(ProtocolError::Message(
+                "regular file was unlinked".to_string(),
+            ));
+        };
         assert!(error.to_string().contains("not a socket"));
-        assert_eq!(std::fs::read(&path).expect("read"), b"keep");
+        let contents = std::fs::read(&path).map_err(|source| ProtocolError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        assert_eq!(contents, b"keep");
         let _ = std::fs::remove_file(&path);
+        Ok(())
     }
 
     #[test]
     fn ui_crate_does_not_name_closed_crates() -> Result<(), ProtocolError> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mancer-ui/Cargo.toml");
-        let text = std::fs::read_to_string(&path).map_err(|source| ProtocolError::Io {
-            path: path.clone(),
-            source,
-        })?;
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifests = [
+            ("mancer-ui", manifest_dir.join("../mancer-ui/Cargo.toml")),
+            ("mancer-protocol", manifest_dir.join("./Cargo.toml")),
+        ];
         let forbidden = [
             "mancer-daemon",
             "mancer-mcp",
@@ -80,14 +98,30 @@ mod tests {
             "mancer-services",
             "mancer-schedule",
             "mancer-stub-agent",
+            "coven",
+            "coven-tools",
+            "kevin",
+            "kevin-proto",
+            "charlotte",
+            "lockbox",
+            "porque",
+            "jig",
+            "superglue",
+            "harn",
         ];
-        for line in text.lines() {
-            let code = line.split('#').next().unwrap_or("");
-            for name in forbidden {
-                if code.contains(name) {
-                    return Err(ProtocolError::Message(format!(
-                        "mancer-ui names closed crate {name}"
-                    )));
+        for (crate_name, path) in manifests {
+            let text = std::fs::read_to_string(&path).map_err(|source| ProtocolError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            for line in text.lines() {
+                let code = line.split('#').next().unwrap_or("");
+                for name in forbidden {
+                    if code.contains(name) {
+                        return Err(ProtocolError::Message(format!(
+                            "{crate_name} names closed crate {name}"
+                        )));
+                    }
                 }
             }
         }
@@ -95,13 +129,16 @@ mod tests {
     }
 
     #[test]
-    fn every_method_is_in_the_protocol_doc() {
+    fn every_method_is_in_the_protocol_doc() -> Result<(), ProtocolError> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/protocol.md");
-        let text = std::fs::read_to_string(&path).expect("protocol doc");
+        let text =
+            std::fs::read_to_string(&path).map_err(|source| ProtocolError::Io { path, source })?;
         let methods = [
             METHOD_START,
             METHOD_PROMPT,
+            METHOD_CANCEL,
             METHOD_DECIDE,
+            METHOD_APPROVAL_LIST,
             METHOD_THREADS,
             METHOD_OPEN,
             METHOD_MODELS,
@@ -125,6 +162,13 @@ mod tests {
             METHOD_JOB_RESUME,
             METHOD_JOB_SAVE,
             METHOD_JOB_REMOVE,
+            METHOD_BOT_LIST,
+            METHOD_BOT_SAVE,
+            METHOD_BOT_DELETE,
+            METHOD_BOT_WAKE,
+            METHOD_BOT_PAUSE,
+            METHOD_BOT_LIVE_VIEW,
+            METHOD_BOT_RELEASE_TAKEOVER,
             METHOD_CONFIG_GET,
             METHOD_CONFIG_SET,
             METHOD_FS_LIST,
@@ -142,17 +186,35 @@ mod tests {
                 "{method} is missing from the protocol doc"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn notices_round_trip() -> Result<(), ProtocolError> {
+    fn notices_and_sources_round_trip() -> Result<(), ProtocolError> {
+        let bot_turn = TurnSource::Bot {
+            bot_id: BotId::new("qa-bot")?,
+            thread_id: "t-42".to_string(),
+        };
+        let req_source = RequestSource::from(bot_turn.clone());
+        assert_eq!(req_source.as_turn_source(), Some(bot_turn));
+        let mcp_source = RequestSource::Mcp {
+            caller: "claude".to_string(),
+        };
+        assert_eq!(mcp_source.as_turn_source(), None);
+
         let notice = ServerNotice::PermissionRequested {
             request: PermissionRequest {
                 id: RequestId::new("req-1")?,
+                source: req_source,
                 kind: ToolKind::Execute,
                 title: "Run echo hello".to_string(),
                 command: Some("echo hello".to_string()),
                 path: None,
+                project: Some("/tmp/proj".to_string()),
+                resource: None,
+                input: "{\"command\":\"echo hello\"}".to_string(),
+                expires_unix: Some(1_700_000_030),
+                requires_human: true,
             },
         };
         let bytes = encode_event(&notice)?;
@@ -162,15 +224,40 @@ mod tests {
         assert!(parsed.get("id").is_none());
         assert_eq!(parsed["params"]["type"], "permission_requested");
         assert_eq!(parsed["params"]["request"]["kind"], "execute");
-        let review = ServerNotice::Review {
-            id: "abc".to_string(),
+        assert_eq!(parsed["params"]["request"]["source"]["kind"], "bot");
+        assert_eq!(parsed["params"]["request"]["source"]["bot_id"], "qa-bot");
+
+        let resolved = ServerNotice::ApprovalResolved {
+            request_id: RequestId::new("req-1")?,
+            decision: Decision::AllowAlways,
         };
-        let bytes = encode_event(&review)?;
-        match crate::codec::decode_server_line(&bytes)? {
-            crate::codec::ServerLine::Event(ServerNotice::Review { id }) if id == "abc" => {}
+        let bytes = encode_event(&resolved)?;
+        match decode_server_line(&bytes)? {
+            ServerLine::Event(ServerNotice::ApprovalResolved {
+                request_id,
+                decision: Decision::AllowAlways,
+            }) if request_id.as_str() == "req-1" => {}
             other => {
                 return Err(ProtocolError::Message(format!(
-                    "review event did not round-trip: {other:?}"
+                    "approval_resolved did not round-trip: {other:?}"
+                )));
+            }
+        }
+
+        let takeover = ServerNotice::TakeoverRequested {
+            bot_id: BotId::new("qa-bot")?,
+            thread_id: "t-42".to_string(),
+            reason: "Solve login challenge".to_string(),
+            view_url: "http://127.0.0.1:42000/view".to_string(),
+            ws_url: "ws://127.0.0.1:42000/ws".to_string(),
+        };
+        let bytes = encode_event(&takeover)?;
+        match decode_server_line(&bytes)? {
+            ServerLine::Event(ServerNotice::TakeoverRequested { bot_id, .. })
+                if bot_id.as_str() == "qa-bot" => {}
+            other => {
+                return Err(ProtocolError::Message(format!(
+                    "takeover_requested did not round-trip: {other:?}"
                 )));
             }
         }

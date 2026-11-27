@@ -7,6 +7,7 @@ use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions,
 };
 use std::sync::mpsc::Sender;
+use tokio::sync::oneshot;
 
 use crate::{AgentUpdate, UpdateKind};
 
@@ -71,9 +72,27 @@ pub(crate) enum DeskOut {
     MaybeOpened(Option<AcpOpened>),
 }
 
+pub(crate) enum DeskReply {
+    Sync(Sender<Result<DeskOut, crate::AcpError>>),
+    Async(oneshot::Sender<Result<DeskOut, crate::AcpError>>),
+}
+
+impl DeskReply {
+    pub(crate) fn send(self, result: Result<DeskOut, crate::AcpError>) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.send(result);
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(result);
+            }
+        }
+    }
+}
+
 pub(crate) struct DeskJob {
     pub op: DeskOp,
-    pub done: Sender<Result<DeskOut, crate::AcpError>>,
+    pub done: DeskReply,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

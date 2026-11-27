@@ -34,11 +34,27 @@ pub struct Run {
     pub done: bool,
     #[serde(default)]
     pub worktree: bool,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub project: String,
 }
 
 pub struct Stopped {
     pub again: bool,
     pub run: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Finish<'a> {
+    pub name: &'a str,
+    pub result: &'a str,
+    pub message: &'a str,
+    pub agent: &'a str,
+    pub project: &'a str,
+    pub worktree: bool,
+    pub done: bool,
+    pub now: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +73,8 @@ pub struct Row {
     pub rate: String,
     pub prompt: String,
     pub project: String,
+    pub agent: String,
+    pub worktree: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +92,8 @@ struct Slot {
 const RUN_CAP: usize = 32;
 const RUN_TEXT: usize = 500;
 const REPLY_TEXT: usize = 4_000;
+const AGENT_TEXT: usize = 128;
+const PROJECT_TEXT: usize = 4_096;
 
 #[derive(Clone, Debug, Default)]
 pub struct Board {
@@ -206,8 +226,34 @@ impl Board {
         done: bool,
         now: u64,
     ) -> Stopped {
+        let (agent, project, worktree) = self
+            .slots
+            .iter()
+            .find(|slot| slot.spec.name == name)
+            .map(|slot| {
+                (
+                    slot.spec.agent.clone(),
+                    slot.spec.project.clone(),
+                    slot.spec.worktree,
+                )
+            })
+            .unwrap_or_default();
+        self.finish_run(Finish {
+            name,
+            result,
+            message,
+            agent: &agent,
+            project: &project,
+            worktree,
+            done,
+            now,
+        })
+    }
+
+    /// Ends one Lua fire and records the target `agent`, `project`, and `worktree` on the run.
+    pub fn finish_run(&mut self, finish: Finish<'_>) -> Stopped {
         let again = {
-            let Some(slot) = self.slot_mut(name) else {
+            let Some(slot) = self.slot_mut(finish.name) else {
                 return Stopped {
                     again: false,
                     run: None,
@@ -218,15 +264,15 @@ impl Board {
             if slot.spec.catch_up == CatchUp::All && slot.due_unix != 0 {
                 slot.last_unix = slot.due_unix;
             } else {
-                slot.last_unix = now;
+                slot.last_unix = finish.now;
             }
             slot.due_unix = 0;
-            slot.fired_unix = now;
-            slot.last_result = result.chars().take(180).collect();
+            slot.fired_unix = finish.now;
+            slot.last_result = finish.result.chars().take(180).collect();
             !(slot.paused || slot.queued == 0 || slot.running > 0)
-                && gate::rate_ready(previous, now, slot.spec.rate_secs)
+                && gate::rate_ready(previous, finish.now, slot.spec.rate_secs)
         };
-        let run = self.keep_run(name, now, message, done);
+        let run = self.keep_run(&finish);
         Stopped {
             again,
             run: Some(run),
@@ -236,6 +282,13 @@ impl Board {
     pub fn set_worktree(&mut self, id: u64, worktree: bool) {
         if let Some(run) = self.runs.iter_mut().find(|run| run.id == id) {
             run.worktree = worktree;
+        }
+    }
+
+    pub fn set_target(&mut self, id: u64, agent: &str, project: &str) {
+        if let Some(run) = self.runs.iter_mut().find(|run| run.id == id) {
+            run.agent = agent.chars().take(AGENT_TEXT).collect();
+            run.project = project.chars().take(PROJECT_TEXT).collect();
         }
     }
 
@@ -268,26 +321,30 @@ impl Board {
                 run.message = run.message.chars().take(RUN_TEXT).collect();
                 run.response = run.response.chars().take(REPLY_TEXT).collect();
                 run.thread = run.thread.chars().take(128).collect();
+                run.agent = run.agent.chars().take(AGENT_TEXT).collect();
+                run.project = run.project.chars().take(PROJECT_TEXT).collect();
                 run
             })
             .collect();
         self.next_run = self.runs.iter().map(|run| run.id).max().unwrap_or(0);
     }
 
-    fn keep_run(&mut self, name: &str, unix: u64, message: &str, done: bool) -> u64 {
+    fn keep_run(&mut self, finish: &Finish<'_>) -> u64 {
         self.next_run = self.next_run.saturating_add(1);
         let id = self.next_run;
         self.runs.insert(
             0,
             Run {
                 id,
-                name: name.to_string(),
-                unix,
-                message: message.chars().take(RUN_TEXT).collect(),
+                name: finish.name.to_string(),
+                unix: finish.now,
+                message: finish.message.chars().take(RUN_TEXT).collect(),
                 response: String::new(),
                 thread: String::new(),
-                done,
-                worktree: false,
+                done: finish.done,
+                worktree: finish.worktree,
+                agent: finish.agent.chars().take(AGENT_TEXT).collect(),
+                project: finish.project.chars().take(PROJECT_TEXT).collect(),
             },
         );
         self.runs.truncate(RUN_CAP);
@@ -340,7 +397,6 @@ impl Board {
                 Admit::Skip => slot.last_result = "skipped".to_string(),
             }
         }
-        let _ = now;
         names
     }
 
@@ -365,6 +421,8 @@ impl Board {
                 rate: when::rate_label(slot.spec.rate_secs),
                 prompt: slot.spec.prompt.clone(),
                 project: slot.spec.project.clone(),
+                agent: slot.spec.agent.clone(),
+                worktree: slot.spec.worktree,
             })
             .collect()
     }
@@ -478,6 +536,8 @@ fn spec(name: String, when: When, policy: Policy, origin: Origin) -> Result<Spec
         reason: origin.reason,
         prompt: String::new(),
         project: String::new(),
+        agent: String::new(),
+        worktree: false,
     })
 }
 
@@ -486,10 +546,10 @@ mod tests {
     use super::*;
     use crate::when::parse;
 
-    fn schedule(name: &str, catch_up: CatchUp, overlap: Overlap) -> Spec {
+    fn schedule(name: &str, catch_up: CatchUp, overlap: Overlap) -> Result<Spec, ScheduleError> {
         schedule_spec(
             name.to_string(),
-            parse("every 60s").expect("schedule"),
+            parse("every 60s")?,
             Policy {
                 catch_up,
                 overlap,
@@ -502,38 +562,79 @@ mod tests {
                 reason: String::new(),
             },
         )
-        .expect("spec")
     }
 
     #[test]
-    fn the_first_sight_anchors_and_a_later_tick_fires_once() {
+    fn the_first_sight_anchors_and_a_later_tick_fires_once() -> Result<(), ScheduleError> {
         let mut board = Board::default();
-        board.reconcile(vec![schedule("triage", CatchUp::Once, Overlap::Skip)], &[]);
+        board.reconcile(vec![schedule("triage", CatchUp::Once, Overlap::Skip)?], &[]);
         assert!(board.tick(1_000).is_empty());
         assert!(board.tick(1_030).is_empty());
         assert_eq!(board.tick(1_070), vec!["triage".to_string()]);
-        board.begin("triage", 1_070, false).expect("begin");
+        board.begin("triage", 1_070, false)?;
         assert!(board.begin("triage", 1_070, true).is_err());
-        let stopped = board.finish("triage", "session agent=mine", "hello", false, 1_070);
+        let stopped = board.finish_run(Finish {
+            name: "triage",
+            result: "session agent=bot:qa",
+            message: "hello",
+            agent: "bot:qa",
+            project: "/work/acme",
+            worktree: true,
+            done: false,
+            now: 1_070,
+        });
         assert!(!stopped.again);
-        assert_eq!(board.rows(1_070)[0].last_result, "session agent=mine");
+        assert_eq!(board.rows(1_070)[0].last_result, "session agent=bot:qa");
         assert_eq!(board.runs()[0].message, "hello");
         assert_eq!(board.runs()[0].name, "triage");
+        assert_eq!(board.runs()[0].agent, "bot:qa");
+        assert_eq!(board.runs()[0].project, "/work/acme");
+        assert!(board.runs()[0].worktree);
         assert!(!board.runs()[0].done);
-        let id = stopped.run.expect("run");
+        let Some(id) = stopped.run else {
+            return Err(ScheduleError::message("missing run id"));
+        };
         assert!(board.answer(id, "world"));
         assert_eq!(board.runs()[0].response, "world");
         assert!(board.runs()[0].done);
+        Ok(())
     }
 
     #[test]
-    fn pause_blocks_the_tick_and_a_forced_run_still_starts() {
+    fn runs_keep_agent_and_project_across_restarts() -> Result<(), ScheduleError> {
         let mut board = Board::default();
-        board.reconcile(vec![schedule("triage", CatchUp::Once, Overlap::Queue)], &[]);
+        board.reconcile(vec![schedule("watch", CatchUp::Once, Overlap::Skip)?], &[]);
+        board.begin("watch", 1_000, true)?;
+        let stopped = board.finish("watch", "session agent=mine", "check", false, 1_000);
+        let Some(id) = stopped.run else {
+            return Err(ScheduleError::message("missing run id"));
+        };
+        board.set_target(id, "bot:researcher", "/home/user/acme");
+        board.set_worktree(id, true);
+
+        let restored = board.runs().to_vec();
+        let mut restarted = Board::default();
+        restarted.set_runs(restored);
+        assert_eq!(restarted.runs().len(), 1);
+        assert_eq!(restarted.runs()[0].id, id);
+        assert_eq!(restarted.runs()[0].agent, "bot:researcher");
+        assert_eq!(restarted.runs()[0].project, "/home/user/acme");
+        assert!(restarted.runs()[0].worktree);
+        assert!(!restarted.runs()[0].done);
+        Ok(())
+    }
+
+    #[test]
+    fn pause_blocks_the_tick_and_a_forced_run_still_starts() -> Result<(), ScheduleError> {
+        let mut board = Board::default();
+        board.reconcile(
+            vec![schedule("triage", CatchUp::Once, Overlap::Queue)?],
+            &[],
+        );
         board.tick(1_000);
-        board.pause("triage").expect("pause");
+        board.pause("triage")?;
         assert!(board.tick(1_200).is_empty());
-        board.begin("triage", 1_200, true).expect("run now");
+        board.begin("triage", 1_200, true)?;
         let event = event_spec(
             "on-crash".to_string(),
             "service.crashed".to_string(),
@@ -548,10 +649,9 @@ mod tests {
                 session: "thread-1".to_string(),
                 reason: "watch crashes".to_string(),
             },
-        )
-        .expect("event");
+        )?;
         board.reconcile(
-            vec![schedule("triage", CatchUp::Once, Overlap::Queue), event],
+            vec![schedule("triage", CatchUp::Once, Overlap::Queue)?, event],
             &board.saved(),
         );
         assert!(
@@ -561,5 +661,6 @@ mod tests {
         );
         assert_eq!(board.rows(2_000)[1].last_result.as_str(), "chain cap");
         assert!(board.rows(2_000)[0].paused);
+        Ok(())
     }
 }

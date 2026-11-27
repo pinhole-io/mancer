@@ -1,6 +1,8 @@
 //! Closed daemon. The window talks to this process over the local socket.
 
 mod agents;
+mod bots;
+mod chief;
 mod fs;
 mod jobs;
 mod mcp;
@@ -43,12 +45,73 @@ pub enum DaemonError {
     },
 }
 
+/// Startup configuration for `mancerd`.
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub agent: Vec<String>,
     pub config_dir: Option<PathBuf>,
     pub project: PathBuf,
     pub socket: PathBuf,
+    /// Optional Unix socket path override for `kevind`.
+    pub kevin_socket: Option<PathBuf>,
+    /// Optional pre-connected `kevin::Client` (used by integration tests).
+    pub kevin_client: Option<kevin::Client>,
+    /// Optional OpenAI-compatible gateway base URL override for bots and the chief.
+    pub model_base_url: Option<String>,
+    /// Optional API key override for bots and the chief in test environments.
+    pub model_api_key: Option<String>,
+}
+
+impl Settings {
+    /// Creates settings with default optional overrides.
+    pub fn new(project: PathBuf, socket: PathBuf) -> Self {
+        Self {
+            agent: Vec::new(),
+            config_dir: None,
+            project,
+            socket,
+            kevin_socket: None,
+            kevin_client: None,
+            model_base_url: None,
+            model_api_key: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_agent(mut self, agent: Vec<String>) -> Self {
+        self.agent = agent;
+        self
+    }
+
+    #[must_use]
+    pub fn with_config_dir(mut self, config_dir: Option<PathBuf>) -> Self {
+        self.config_dir = config_dir;
+        self
+    }
+
+    #[must_use]
+    pub fn with_kevin_socket(mut self, kevin_socket: PathBuf) -> Self {
+        self.kevin_socket = Some(kevin_socket);
+        self
+    }
+
+    #[must_use]
+    pub fn with_kevin_client(mut self, kevin_client: kevin::Client) -> Self {
+        self.kevin_client = Some(kevin_client);
+        self
+    }
+
+    #[must_use]
+    pub fn with_model_base_url(mut self, url: impl Into<String>) -> Self {
+        self.model_base_url = Some(url.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_model_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.model_api_key = Some(api_key.into());
+        self
+    }
 }
 
 pub struct Daemon {
@@ -121,8 +184,12 @@ pub fn exec_clean_agent_env() -> ! {
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, DaemonError> {
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .max(4);
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(workers)
         .enable_all()
         .build()
         .map_err(|source| DaemonError::Io {

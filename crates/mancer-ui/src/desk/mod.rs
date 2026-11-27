@@ -1,6 +1,8 @@
 //! The desk. State lives here. Views live in the child modules.
 
 mod actions;
+mod bot_builder;
+mod bots;
 mod code;
 mod notes;
 mod pane;
@@ -11,7 +13,7 @@ mod settings;
 mod transcript;
 mod view;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -21,7 +23,8 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
 };
 use mancer_protocol::{
-    AgentConfig, JobRun, JobStatus, PermissionRequest, ReviewRow, ServiceStatus, ThreadRow,
+    AgentConfig, BotId, BotSummary, JobRun, JobStatus, LiveViewOpened, OpenTarget,
+    PermissionRequest, RequestId, ReviewRow, ServiceStatus, ThreadRow, TurnSource,
     default_socket_path,
 };
 
@@ -31,35 +34,147 @@ use crate::composer::{
 use crate::mention::Mention;
 use crate::session::Link;
 use crate::workspace::{CodeEditor, EditorEvent, FileTree, TerminalEvent, TerminalView};
+use bot_builder::{BotBuilderFields, BotBuilderPane};
 use settings::{AgentDraft, Pane, Section};
 use transcript::{Entry, ToolFace};
 
-pub(super) struct RunHold {
-    agent: String,
-    thread: String,
-    preview: String,
+const MAX_CONCURRENT_RUNS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ApprovalKey(RequestId);
+
+impl PartialOrd for ApprovalKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ApprovalKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.as_str().cmp(other.0.as_str())
+    }
+}
+
+struct ActiveRun {
+    title: String,
     lines: Vec<Entry>,
     tools: ToolFace,
-    pending: Option<PermissionRequest>,
     held: String,
     tool_open: Option<usize>,
     open_tool: Option<String>,
-    switched: bool,
+    agent_open: Option<(usize, String)>,
+    parked: bool,
+    seeded_from_history: bool,
 }
 
-pub(super) struct HeldPrompt {
-    agent: String,
-    thread: String,
+struct HeldPrompt {
+    target: Option<TurnSource>,
     ticket: u64,
     text: String,
 }
 
-pub(super) struct SeenThread {
-    preview: String,
+struct SeenThread {
+    title: String,
     model: String,
     thinking: String,
-    folder: String,
+    folder: Option<String>,
     lines: Vec<Entry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TakeoverState {
+    bot_id: BotId,
+    thread_id: Option<String>,
+    reason: String,
+    view_url: String,
+    ws_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NewChatChoice {
+    Chief,
+    Bot { bot_id: BotId, name: String },
+    Agent(String),
+}
+
+impl NewChatChoice {
+    pub(super) fn menu_label(&self) -> String {
+        match self {
+            Self::Chief => "+ Chief".to_string(),
+            Self::Bot { bot_id, name } => {
+                if name.is_empty() || name == bot_id.as_str() {
+                    format!("bot:{bot_id}")
+                } else {
+                    format!("{name} (bot:{bot_id})")
+                }
+            }
+            Self::Agent(name) => name.clone(),
+        }
+    }
+
+    pub(super) fn start_label(&self) -> String {
+        match self {
+            Self::Chief => "Chief".to_string(),
+            Self::Bot { bot_id, name } => {
+                if name.is_empty() || name == bot_id.as_str() {
+                    format!("Bot: {bot_id}")
+                } else {
+                    format!("{name} (bot:{bot_id})")
+                }
+            }
+            Self::Agent(name) => name.clone(),
+        }
+    }
+
+    pub(super) fn row_key(&self) -> String {
+        match self {
+            Self::Chief => "chief".to_string(),
+            Self::Bot { bot_id, .. } => format!("bot-{bot_id}"),
+            Self::Agent(name) => format!("agent-{name}"),
+        }
+    }
+
+    pub(super) fn to_open_target(&self) -> OpenTarget {
+        match self {
+            Self::Chief => OpenTarget::Chief { thread_id: None },
+            Self::Bot { bot_id, .. } => OpenTarget::Bot {
+                bot_id: bot_id.clone(),
+                thread_id: None,
+            },
+            Self::Agent(name) => OpenTarget::Agent {
+                agent: Some(name.clone()),
+                thread_id: None,
+            },
+        }
+    }
+
+    pub(super) fn matches_query(&self, query: &str) -> bool {
+        let needle = query.trim().to_lowercase();
+        needle.is_empty()
+            || self.menu_label().to_lowercase().contains(&needle)
+            || self.start_label().to_lowercase().contains(&needle)
+    }
+
+    pub(super) fn matches_current(
+        &self,
+        target: Option<&TurnSource>,
+        pending: Option<&OpenTarget>,
+    ) -> bool {
+        match self {
+            Self::Chief => {
+                matches!(target, Some(TurnSource::Chief { .. }))
+                    || matches!(pending, Some(OpenTarget::Chief { .. }))
+            }
+            Self::Bot { bot_id, .. } => {
+                matches!(target, Some(TurnSource::Bot { bot_id: active, .. }) if active == bot_id)
+                    || matches!(pending, Some(OpenTarget::Bot { bot_id: active, .. }) if active == bot_id)
+            }
+            Self::Agent(name) => {
+                matches!(target, Some(TurnSource::Agent { agent, .. }) if agent == name)
+                    || matches!(pending, Some(OpenTarget::Agent { agent: Some(agent), .. }) if agent == name)
+            }
+        }
+    }
 }
 
 pub(super) const RAIL_MIN: f32 = 180.;
@@ -89,14 +204,14 @@ impl Render for DragGhost {
 }
 
 pub(super) struct JobFields {
-    name: Entity<Composer>,
-    project: Entity<Composer>,
-    prompt: Entity<Composer>,
-    hour_scroll: ScrollHandle,
-    minute_scroll: ScrollHandle,
+    pub(super) name: Entity<Composer>,
+    pub(super) project: Entity<Composer>,
+    pub(super) prompt: Entity<Composer>,
+    pub(super) hour_scroll: ScrollHandle,
+    pub(super) minute_scroll: ScrollHandle,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum JobKind {
     Daily,
     Weekdays,
@@ -104,7 +219,7 @@ pub(super) enum JobKind {
     Every,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum JobMenu {
     Closed,
     Kind,
@@ -113,29 +228,33 @@ pub(super) enum JobMenu {
     Rate,
     CatchUp,
     Overlap,
+    Target,
 }
 
 #[derive(Clone)]
 pub(super) struct JobForm {
-    previous: String,
-    kind: JobKind,
-    hour: u8,
-    minute: u8,
-    every: String,
-    rate: String,
-    catch_up: String,
-    overlap: String,
-    menu: JobMenu,
+    pub(super) previous: String,
+    pub(super) kind: JobKind,
+    pub(super) hour: u8,
+    pub(super) minute: u8,
+    pub(super) every: String,
+    pub(super) rate: String,
+    pub(super) catch_up: String,
+    pub(super) overlap: String,
+    pub(super) agent: String,
+    pub(super) worktree: bool,
+    pub(super) menu: JobMenu,
 }
 
-pub(super) struct ThreadPane {
-    pub(super) threads: Vec<ThreadRow>,
-    pub(super) thread_id: String,
-    pub(super) agent: String,
-    pub(super) chosen: bool,
-    pub(super) keep_choice: bool,
-    pub(super) folder: String,
-    pub(super) seen: HashMap<(String, String), SeenThread>,
+struct ThreadPane {
+    default_project: Option<String>,
+    threads: Vec<ThreadRow>,
+    target: Option<TurnSource>,
+    pending_target: Option<OpenTarget>,
+    chosen: bool,
+    keep_choice: bool,
+    folder: Option<String>,
+    seen: HashMap<TurnSource, SeenThread>,
 }
 
 pub(super) struct SchedulePane {
@@ -172,8 +291,8 @@ pub(super) struct Desk {
     picking: bool,
     retargeting: bool,
     queued: Option<HeldPrompt>,
-    retire: Option<(String, String)>,
-    quiet_delete: Option<(String, String)>,
+    retire: Option<TurnSource>,
+    quiet_delete: Option<TurnSource>,
     start_error: String,
     roster: Vec<AgentConfig>,
     drafts: Vec<AgentDraft>,
@@ -182,6 +301,10 @@ pub(super) struct Desk {
     settings_error: String,
     settings_from_cli: bool,
     expect_roster: bool,
+    bots: Vec<BotSummary>,
+    takeovers: BTreeMap<BotId, TakeoverState>,
+    live_views: BTreeMap<BotId, LiveViewOpened>,
+    bot_builder: BotBuilderPane,
     filter: String,
     model: String,
     thinking: String,
@@ -200,13 +323,10 @@ pub(super) struct Desk {
     tool_open: Option<usize>,
     open_tool: Option<String>,
     agent_open: Option<(usize, String)>,
-    pending: Option<PermissionRequest>,
-    held: String,
-    run: Option<RunHold>,
+    approvals: BTreeMap<ApprovalKey, PermissionRequest>,
+    deciding: HashSet<RequestId>,
+    runs: HashMap<TurnSource, ActiveRun>,
     opening: bool,
-    follow: bool,
-    deciding: bool,
-    sending: bool,
     phase: u8,
     section: Section,
     pane: Pane,
@@ -259,8 +379,32 @@ pub(crate) fn launch() {
                         hour_scroll: ScrollHandle::new(),
                         minute_scroll: ScrollHandle::new(),
                     };
+                    let bot_fields = BotBuilderFields {
+                        id: cx.new(|cx| Composer::line("bot-id (a-z, 0-9, -)", cx)),
+                        name: cx.new(|cx| Composer::line("Display name", cx)),
+                        role_prompt: cx.new(|cx| {
+                            Composer::area("Role instructions (Shift+Enter for newline)", cx)
+                        }),
+                        model: cx.new(|cx| Composer::line("model (optional)", cx)),
+                        thinking: cx.new(|cx| {
+                            Composer::line("thinking (optional, e.g. low, medium, high)", cx)
+                        }),
+                        profile_id: cx.new(|cx| Composer::line("profile id (optional)", cx)),
+                        credential_aliases: cx.new(|cx| {
+                            Composer::line("credential aliases, comma-separated (optional)", cx)
+                        }),
+                        project: cx.new(|cx| Composer::line("/abs/host/project (optional)", cx)),
+                    };
                     composer.read(cx).focus(window);
-                    Desk::new(composer, search, menu_search, job_fields, link, cx)
+                    Desk::new(
+                        composer,
+                        search,
+                        menu_search,
+                        job_fields,
+                        bot_fields,
+                        link,
+                        cx,
+                    )
                 })
             },
         ) {

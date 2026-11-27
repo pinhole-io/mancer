@@ -1,25 +1,56 @@
 //! Thread header and the composer chrome.
 
 use gpui::{Context, Div, Entity, MouseButton, SharedString, deferred, div, prelude::*, px};
+use mancer_protocol::{OpenTarget, TurnSource};
 
 use crate::composer::Composer;
-use crate::style;
+use crate::style::{self, Tone};
 
 use super::settings::Pane;
 use super::*;
 
 /// Thread title and the new-thread control. The settings gear sits at the right edge.
 ///
-/// `agents` is the open menu under the new-thread control.
+/// `choices` is the open menu under the new-thread control (`+ Chief`, bots, ACP agents).
 pub(super) fn thread_head(
     cx: &mut Context<Desk>,
     title: SharedString,
     pane: Pane,
-    agents: Option<Vec<String>>,
+    choices: Option<Vec<NewChatChoice>>,
+    has_folder: bool,
     code_on: bool,
     term_on: bool,
 ) -> Div {
     let settings_on = pane == Pane::Settings;
+    let code_button = if has_folder {
+        div().child(style::icon_toggle(
+            "code-pane",
+            "code",
+            code_on,
+            cx.listener(|desk, _, window, cx| {
+                desk.toggle_code(&super::ToggleCode, window, cx);
+            }),
+        ))
+    } else {
+        div()
+            .opacity(0.35)
+            .child(style::icon_toggle("code-pane", "code", false, |_, _, _| {}))
+    };
+    let term_button = if has_folder {
+        div().child(style::icon_toggle(
+            "term-pane",
+            "term",
+            term_on,
+            cx.listener(|desk, _, window, cx| {
+                desk.toggle_terminal(&super::ToggleTerminal, window, cx);
+            }),
+        ))
+    } else {
+        div()
+            .opacity(0.35)
+            .child(style::icon_toggle("term-pane", "term", false, |_, _, _| {}))
+    };
+
     div()
         .relative()
         .h(style::bar())
@@ -46,7 +77,7 @@ pub(super) fn thread_head(
                             .text_sm()
                             .text_color(style::text()),
                     )
-                    .child(new_thread_control(cx, agents)),
+                    .child(new_thread_control(cx, choices)),
             ),
         )
         .child(
@@ -58,22 +89,8 @@ pub(super) fn thread_head(
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(style::icon_toggle(
-                    "code-pane",
-                    "code",
-                    code_on,
-                    cx.listener(|desk, _, window, cx| {
-                        desk.toggle_code(&super::ToggleCode, window, cx);
-                    }),
-                ))
-                .child(style::icon_toggle(
-                    "term-pane",
-                    "term",
-                    term_on,
-                    cx.listener(|desk, _, window, cx| {
-                        desk.toggle_terminal(&super::ToggleTerminal, window, cx);
-                    }),
-                ))
+                .child(code_button)
+                .child(term_button)
                 .child(style::icon_toggle(
                     "settings",
                     "⚙\u{FE0E}",
@@ -100,9 +117,9 @@ pub(super) fn thread_column() -> Div {
     div().w(style::column()).max_w_full().min_w(px(0.))
 }
 
-/// New-thread control. The agent menu hangs under the button while `agents` is set.
-fn new_thread_control(cx: &mut Context<Desk>, agents: Option<Vec<String>>) -> Div {
-    let open = agents.is_some();
+/// New-thread control. The target menu hangs under the button while `choices` is set.
+fn new_thread_control(cx: &mut Context<Desk>, choices: Option<Vec<NewChatChoice>>) -> Div {
+    let open = choices.is_some();
     let mut control = div().relative().child(style::icon_toggle(
         "new-chat",
         "+",
@@ -112,37 +129,39 @@ fn new_thread_control(cx: &mut Context<Desk>, agents: Option<Vec<String>>) -> Di
             cx.notify();
         }),
     ));
-    if let Some(names) = agents {
-        control = control.child(agent_menu(cx, names));
+    if let Some(items) = choices {
+        control = control.child(agent_menu(cx, items));
     }
     control
 }
 
-/// Short agent menu under the new-thread control.
-fn agent_menu(cx: &mut Context<Desk>, names: Vec<String>) -> impl IntoElement {
+/// Target menu (`+ Chief`, configured bots, and saved ACP agents) under `+`.
+fn agent_menu(cx: &mut Context<Desk>, choices: Vec<NewChatChoice>) -> impl IntoElement {
     let mut list = div()
         .id("agent-menu-list")
         .w_full()
-        .max_h(px(220.))
+        .max_h(px(240.))
         .overflow_y_scroll()
         .flex()
         .flex_col();
-    if names.is_empty() {
+    if choices.is_empty() {
         list = list.child(
             div()
                 .px_2()
                 .py_1()
-                .child(style::meta("No agents are saved.")),
+                .child(style::meta("No targets are saved.")),
         );
     }
-    for name in names {
-        let picked = name.clone();
-        let row_id: SharedString = format!("agent-menu-{name}").into();
+    for choice in choices {
+        let picked = choice.clone();
+        let key = choice.row_key();
+        let label: SharedString = choice.menu_label().into();
+        let row_id: SharedString = format!("agent-menu-{key}").into();
         list = list.child(style::menu_row(
             row_id,
-            name.into(),
+            label,
             cx.listener(move |desk, _, window, cx| {
-                desk.choose_agent(picked.clone());
+                desk.choose_new_chat(picked.clone());
                 desk.clear_menu_query(cx);
                 desk.composer.read(cx).focus(window);
                 cx.notify();
@@ -157,7 +176,7 @@ fn agent_menu(cx: &mut Context<Desk>, names: Vec<String>) -> impl IntoElement {
             .top_full()
             .right(px(0.))
             .mt_1()
-            .w(px(200.))
+            .w(px(220.))
             .flex()
             .flex_col()
             .p_1()
@@ -173,11 +192,12 @@ fn agent_menu(cx: &mut Context<Desk>, names: Vec<String>) -> impl IntoElement {
     )
 }
 
-/// Agent choices for a session that has no messages yet.
+/// Target choices for a session that has no messages yet.
 pub(super) fn agent_start(
     cx: &mut Context<Desk>,
-    names: &[String],
-    current: &str,
+    choices: &[NewChatChoice],
+    target: Option<&TurnSource>,
+    pending: Option<&OpenTarget>,
     error: &str,
 ) -> Div {
     let mut column = div()
@@ -193,24 +213,25 @@ pub(super) fn agent_start(
             .flex()
             .justify_center()
             .pb_2()
-            .child(style::title("Choose an agent")),
+            .child(style::title("Choose a target")),
     );
     if !error.is_empty() {
         column = column.child(style::alarm(error.to_string()));
     }
-    if names.is_empty() {
+    if choices.is_empty() {
         column = column.child(style::meta("No agents are saved."));
     }
-    for name in names {
-        let picked = name.clone();
-        let marked = name == current && !current.is_empty();
-        let row_id: SharedString = format!("start-{name}").into();
+    for choice in choices {
+        let picked = choice.clone();
+        let marked = choice.matches_current(target, pending);
+        let key = choice.row_key();
+        let row_id: SharedString = format!("start-{key}").into();
         column = column.child(style::start_choice(
             row_id,
-            name.clone().into(),
+            choice.start_label().into(),
             marked,
             cx.listener(move |desk, _, _, cx| {
-                desk.choose_agent(picked.clone());
+                desk.choose_new_chat(picked.clone());
                 cx.stop_propagation();
                 cx.notify();
             }),
@@ -222,10 +243,13 @@ pub(super) fn agent_start(
 pub(super) struct PanelState {
     pub(super) model: SharedString,
     pub(super) thinking: SharedString,
-    pub(super) folder: SharedString,
+    pub(super) folder: Option<SharedString>,
+    pub(super) can_pick_folder: bool,
+    pub(super) has_folder: bool,
     pub(super) menu: Menu,
     pub(super) names: Vec<String>,
     pub(super) ready: bool,
+    pub(super) running: bool,
     pub(super) focused: bool,
 }
 
@@ -239,80 +263,111 @@ pub(super) fn input_panel(
         model,
         thinking,
         folder,
+        can_pick_folder,
+        has_folder,
         menu,
         names,
         ready,
+        running,
         focused,
     } = state;
+
+    let mut left_tools = div().flex().items_center().gap_1();
+    if has_folder {
+        left_tools = left_tools.child(style::icon_button(
+            "add-context",
+            "+",
+            false,
+            cx.listener(|desk, _, window, cx| {
+                desk.add_context(window, cx);
+            }),
+        ));
+    } else {
+        left_tools = left_tools.child(div().opacity(0.35).child(style::icon_button(
+            "add-context",
+            "+",
+            false,
+            |_, _, _| {},
+        )));
+    }
+    left_tools = left_tools.child(style::icon_button(
+        "insert-slash",
+        "○",
+        false,
+        cx.listener(|desk, _, window, cx| {
+            desk.insert_slash(window, cx);
+        }),
+    ));
+
+    let mut right_tools = div().flex().items_center().gap_1();
+    if let Some(folder_chip) = folder {
+        if can_pick_folder {
+            right_tools = right_tools.child(style::tool_chip(
+                "folder-chip",
+                folder_chip,
+                false,
+                cx.listener(|desk, _, _, cx| {
+                    desk.pick_folder(cx);
+                    cx.notify();
+                }),
+            ));
+        } else {
+            right_tools = right_tools.child(div().opacity(0.75).child(style::tool_chip(
+                "folder-chip",
+                folder_chip,
+                false,
+                |_, _, _| {},
+            )));
+        }
+    }
+    right_tools = right_tools
+        .child(style::tool_chip(
+            "model-chip",
+            model,
+            menu == Menu::Models,
+            cx.listener(|desk, _, window, cx| {
+                desk.toggle_menu(Menu::Models, window, cx);
+                cx.notify();
+            }),
+        ))
+        .child(style::tool_chip(
+            "thinking-chip",
+            thinking,
+            menu == Menu::Thinking,
+            cx.listener(|desk, _, window, cx| {
+                desk.toggle_menu(Menu::Thinking, window, cx);
+                cx.notify();
+            }),
+        ));
+    if running {
+        right_tools = right_tools.child(style::button(
+            "cancel-turn",
+            "Cancel",
+            Tone::Deny,
+            cx.listener(|desk, _, _, cx| {
+                desk.cancel_current_turn();
+                cx.notify();
+            }),
+        ));
+    } else {
+        right_tools = right_tools.child(style::icon_button(
+            "send-prompt",
+            "▶",
+            ready,
+            cx.listener(|desk, _, _, cx| {
+                desk.send_draft(cx);
+            }),
+        ));
+    }
+
     let toolbar = div()
         .px_2()
         .pb_2()
         .flex()
         .items_center()
         .justify_between()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(style::icon_button(
-                    "add-context",
-                    "+",
-                    false,
-                    cx.listener(|desk, _, window, cx| {
-                        desk.add_context(window, cx);
-                    }),
-                ))
-                .child(style::icon_button(
-                    "insert-slash",
-                    "○",
-                    false,
-                    cx.listener(|desk, _, window, cx| {
-                        desk.insert_slash(window, cx);
-                    }),
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(style::tool_chip(
-                    "folder-chip",
-                    folder.clone(),
-                    false,
-                    cx.listener(|desk, _, _, cx| {
-                        desk.pick_folder(cx);
-                        cx.notify();
-                    }),
-                ))
-                .child(style::tool_chip(
-                    "model-chip",
-                    model.clone(),
-                    menu == Menu::Models,
-                    cx.listener(|desk, _, window, cx| {
-                        desk.toggle_menu(Menu::Models, window, cx);
-                        cx.notify();
-                    }),
-                ))
-                .child(style::tool_chip(
-                    "thinking-chip",
-                    thinking.clone(),
-                    menu == Menu::Thinking,
-                    cx.listener(|desk, _, window, cx| {
-                        desk.toggle_menu(Menu::Thinking, window, cx);
-                        cx.notify();
-                    }),
-                ))
-                .child(style::icon_button(
-                    "send-prompt",
-                    "▶",
-                    ready,
-                    cx.listener(|desk, _, _, cx| {
-                        desk.send_draft(cx);
-                    }),
-                )),
-        );
+        .child(left_tools)
+        .child(right_tools);
     let mut card = style::composer_card(focused).child(composer).child(toolbar);
     if menu != Menu::Closed && menu != Menu::Agents {
         card = card.child(flyout(cx, menu, names, query));
@@ -360,8 +415,7 @@ pub(super) fn flyout(
             cx.listener(move |desk, _, window, cx| {
                 match menu {
                     Menu::Thinking => desk.choose_thinking(picked.clone()),
-                    Menu::Agents => desk.choose_agent(picked.clone()),
-                    Menu::Models | Menu::Closed => desk.choose_model(picked.clone()),
+                    Menu::Models | Menu::Agents | Menu::Closed => desk.choose_model(picked.clone()),
                 }
                 desk.clear_menu_query(cx);
                 desk.composer.read(cx).focus(window);

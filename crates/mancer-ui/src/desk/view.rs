@@ -1,22 +1,26 @@
 //! The desk surface.
 
 use gpui::{Context, DragMoveEvent, Entity, SharedString, Window, div, prelude::*, px};
-
-use crate::workspace::{TerminalView, file_tree};
-use mancer_protocol::{Decision, ThreadRow};
+use mancer_protocol::{PermissionRequest, ThreadRow, TurnSource};
 
 use crate::style;
+use crate::workspace::{TerminalView, file_tree};
 
-use super::pane::{
-    PanelState, agent_start, center_row, input_panel, menu_hits, rail_width_at, shown_levels,
-    thread_column, thread_head,
+use super::bots::{
+    approval_is_focused, background_attention_banners, bot_header_bar, focused_approval_cards,
 };
-use super::rail::{JobView, RailList, RailSide, ReviewView, ServiceView, rail, resize_handle};
+use super::pane::{
+    PanelState, agent_start, center_row, folder_label, input_panel, menu_hits, rail_width_at,
+    shown_levels, thread_column, thread_head,
+};
+use super::rail::{
+    JobView, RailList, RailSide, ReviewView, ServiceView, rail, resize_handle, target_short_label,
+};
 use super::schedule::{job_modal, runs_modal};
 use super::settings::{self, Pane};
 use super::transcript::{
-    Block, agent_board, agent_rows, awaiting_model, describe, draw_entry, has_conversation,
-    thinking_label, tool_card, tool_menu, transcript_blocks,
+    Block, agent_board, agent_rows, awaiting_model, draw_entry, has_conversation, thinking_label,
+    tool_card, tool_menu, transcript_blocks,
 };
 use super::*;
 
@@ -32,17 +36,28 @@ impl Render for Desk {
         if waiting && rows > 0 {
             self.scroll.scroll_to_item(rows - 1);
         }
+
         let needle = self.filter.to_lowercase();
         let listed: Vec<ThreadRow> = self
             .thread
             .threads
             .iter()
-            .filter(|row| needle.is_empty() || row.preview.to_lowercase().contains(&needle))
+            .filter(|row| {
+                needle.is_empty()
+                    || row.title.to_lowercase().contains(&needle)
+                    || target_short_label(&row.target)
+                        .to_lowercase()
+                        .contains(&needle)
+            })
             .cloned()
             .collect();
-        let active = self.thread.thread_id.clone();
-        let active_agent = self.thread.agent.clone();
-        let working = self.working_thread();
+
+        let has_folder = self.active_folder().is_some();
+        let can_pick_folder = self.can_pick_folder();
+        let active_bot = self.active_bot_id();
+        let chief_selected = self.is_viewing_chief();
+        let chief_working = self.chief_running_phase();
+
         let model_label: SharedString = if self.model.is_empty() {
             "model".into()
         } else {
@@ -58,8 +73,8 @@ impl Render for Desk {
         } else {
             self.preview.clone().into()
         };
-        let agents = (self.menu == Menu::Agents)
-            .then(|| menu_hits(&self.saved_agent_names(), &self.menu_query));
+        let menu_choices = (self.menu == Menu::Agents).then(|| self.filtered_new_chat_choices());
+
         let mut main = style::pane()
             .relative()
             .flex_1()
@@ -71,22 +86,48 @@ impl Render for Desk {
                 cx,
                 title,
                 self.pane,
-                agents,
-                self.code_open,
-                self.terminal_open,
+                menu_choices,
+                has_folder,
+                self.code_open && has_folder,
+                self.terminal_open && has_folder,
             ));
+
         if self.pane == Pane::Settings {
+            let role_focused = self.role_prompt_focused(window, cx);
             main = main.child(settings::view(
                 cx,
-                &self.drafts,
-                self.settings_from_cli,
-                &self.settings_error,
-                self.section,
+                settings::SettingsState {
+                    drafts: &self.drafts,
+                    from_cli: self.settings_from_cli,
+                    error: &self.settings_error,
+                    bots: &self.bots,
+                    bot_builder: &self.bot_builder,
+                    role_focused,
+                    section: self.section,
+                },
             ));
         } else {
+            if let Some(bot_id) = &active_bot {
+                let bot_summary = self.bots.iter().find(|bot| &bot.config.id == bot_id);
+                let running_turn = self.runs.keys().any(
+                    |target| matches!(target, TurnSource::Bot { bot_id: id, .. } if id == bot_id),
+                );
+                main = main.child(bot_header_bar(
+                    cx,
+                    bot_id,
+                    bot_summary,
+                    &self.takeovers,
+                    &self.live_views,
+                    running_turn,
+                    self.phase,
+                ));
+            }
+
             let picking = !has_conversation(&self.lines) && !self.thread.chosen;
             if picking {
-                let names = self.saved_agent_names();
+                let choices = self.new_chat_choices();
+                let target_ref = self.thread.target.clone();
+                let pending_ref = self.thread.pending_target.clone();
                 main = main.child(
                     div()
                         .flex_1()
@@ -99,12 +140,19 @@ impl Render for Desk {
                         .justify_center()
                         .child(agent_start(
                             cx,
-                            &names,
-                            &self.thread.agent,
+                            &choices,
+                            target_ref.as_ref(),
+                            pending_ref.as_ref(),
                             &self.start_error,
                         )),
                 );
             } else {
+                let fallback_name = self
+                    .thread
+                    .target
+                    .as_ref()
+                    .map(target_short_label)
+                    .unwrap_or_else(|| "harn".to_string());
                 let mut column = thread_column()
                     .id("transcript")
                     .h_full()
@@ -124,12 +172,7 @@ impl Render for Desk {
                             None => column,
                         },
                         Block::Tools { start, items } => {
-                            let fallback = if self.thread.agent.is_empty() {
-                                "harn".to_string()
-                            } else {
-                                self.thread.agent.clone()
-                            };
-                            let agents = agent_rows(&items, &fallback);
+                            let agents = agent_rows(&items, &fallback_name);
                             if agents.len() > 1 {
                                 let open = self.agent_open.clone();
                                 column.child(agent_board(cx, start, &agents, open.as_ref()))
@@ -168,34 +211,48 @@ impl Render for Desk {
                         .child(column),
                 );
             }
-            if let Some(request) = &self.pending {
-                let label: SharedString = describe(request).into();
-                main = main.child(center_row(
-                    thread_column().pb_2().child(
-                        style::notice()
-                            .child(div().flex_1().min_w(px(0.)).child(style::line_ink(label)))
-                            .child(style::decision_button(
-                                "allow",
-                                "Allow",
-                                true,
-                                cx.listener(|desk, _, _, cx| {
-                                    desk.choose(Decision::Allow);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(style::decision_button(
-                                "deny",
-                                "Deny",
-                                false,
-                                cx.listener(|desk, _, _, cx| {
-                                    desk.choose(Decision::Deny);
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-                ));
+
+            let mut focused_approvals: Vec<PermissionRequest> = Vec::new();
+            let mut background_approvals: Vec<PermissionRequest> = Vec::new();
+            for request in self.approvals.values() {
+                if approval_is_focused(
+                    request,
+                    self.thread.target.as_ref(),
+                    self.thread.pending_target.as_ref(),
+                ) {
+                    focused_approvals.push(request.clone());
+                } else {
+                    background_approvals.push(request.clone());
+                }
             }
-            if self.mention.is_some() && !self.paths.is_empty() {
+            let background_takeovers: Vec<TakeoverState> = self
+                .takeovers
+                .values()
+                .filter(|takeover| active_bot.as_ref() != Some(&takeover.bot_id))
+                .cloned()
+                .collect();
+
+            if !background_approvals.is_empty() || !background_takeovers.is_empty() {
+                let bots_snap = self.bots.clone();
+                main = main.child(center_row(thread_column().pb_2().child(
+                    background_attention_banners(
+                        cx,
+                        &background_approvals,
+                        &background_takeovers,
+                        &bots_snap,
+                    ),
+                )));
+            }
+
+            if !focused_approvals.is_empty() {
+                let deciding_snap = self.deciding.clone();
+                let bots_snap = self.bots.clone();
+                main = main.child(center_row(thread_column().pb_2().child(
+                    focused_approval_cards(cx, &focused_approvals, &deciding_snap, &bots_snap),
+                )));
+            }
+
+            if has_folder && self.mention.is_some() && !self.paths.is_empty() {
                 let paths = self.paths.clone();
                 main =
                     main.child(center_row(
@@ -216,36 +273,56 @@ impl Render for Desk {
                         ),
                     ));
             }
-            let ready = !self.busy() && !self.composer.read(cx).text().trim().is_empty();
+
+            let running = self.is_current_running();
+            let ready = !self.is_current_busy() && !self.composer.read(cx).text().trim().is_empty();
             let focused = self.composer.read(cx).is_focused(window);
             let names = match self.menu {
                 Menu::Models => menu_hits(&self.models, &self.menu_query),
                 Menu::Thinking => menu_hits(&shown_levels(&self.levels), &self.menu_query),
-                Menu::Agents => menu_hits(&self.saved_agent_names(), &self.menu_query),
-                Menu::Closed => Vec::new(),
+                Menu::Agents | Menu::Closed => Vec::new(),
             };
+            let folder_chip: Option<SharedString> = if let Some(folder) = self.active_folder() {
+                Some(folder_label(folder).into())
+            } else if can_pick_folder {
+                Some("folder".into())
+            } else {
+                None
+            };
+
             if !picking {
                 main = main.child(input_panel(
                     cx,
                     self.composer.clone(),
                     self.menu_search.clone(),
                     PanelState {
-                        model: model_label.clone(),
-                        thinking: thinking_level.clone(),
-                        folder: super::pane::folder_label(&self.thread.folder).into(),
+                        model: model_label,
+                        thinking: thinking_level,
+                        folder: folder_chip,
+                        can_pick_folder,
+                        has_folder,
                         menu: self.menu,
                         names,
                         ready,
+                        running,
                         focused,
                     },
                 ));
             }
-            if self.terminal_open && !self.code_open {
+            if has_folder && self.terminal_open && !self.code_open {
                 main = main
                     .child(terminal_handle())
                     .child(terminal_slot(self.terminal.clone(), self.terminal_height));
             }
         }
+
+        let chat_active_target = (self.pane == Pane::Chat)
+            .then_some(self.thread.target.as_ref())
+            .flatten();
+        let chat_active_bot = (self.pane == Pane::Chat)
+            .then_some(active_bot.as_ref())
+            .flatten();
+
         let body = div()
             .flex_1()
             .min_h(px(0.))
@@ -255,11 +332,15 @@ impl Render for Desk {
                 cx,
                 RailList {
                     rows: &listed,
-                    active: &active,
-                    active_agent: &active_agent,
-                    working: working
-                        .as_ref()
-                        .map(|(agent, id, phase)| (agent.as_str(), id.as_str(), *phase)),
+                    active_target: chat_active_target,
+                    active_bot: chat_active_bot,
+                    chief_selected,
+                    chief_working,
+                    bots: &self.bots,
+                    runs: &self.runs,
+                    approvals: &self.approvals,
+                    takeovers: &self.takeovers,
+                    phase: self.phase,
                 },
                 self.search.clone(),
                 self.rail_width,
@@ -283,12 +364,14 @@ impl Render for Desk {
             ))
             .child(resize_handle())
             .child(main);
-        let show_code = self.code_open && self.pane != Pane::Settings;
+
+        let show_code = has_folder && self.code_open && self.pane != Pane::Settings;
         let body = if show_code {
             body.child(column_handle()).child(code_column(cx, self))
         } else {
             body
         };
+
         let mut root = div()
             .relative()
             .size_full()
@@ -329,8 +412,15 @@ impl Render for Desk {
             .on_action(cx.listener(Desk::toggle_code))
             .on_action(cx.listener(Desk::toggle_terminal))
             .child(body);
+
         if let Some(form) = self.schedule.job_form.as_ref() {
-            root = root.child(job_modal(cx, form, &self.schedule.job_fields));
+            root = root.child(job_modal(
+                cx,
+                form,
+                &self.schedule.job_fields,
+                &self.roster,
+                &self.bots,
+            ));
         }
         if self.schedule.runs_open {
             root = root.child(runs_modal(cx, &self.schedule.runs));

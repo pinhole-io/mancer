@@ -271,6 +271,24 @@ impl Supervisor {
         lock(&self.shared.inbox).try_recv().ok()
     }
 
+    /// Stops and retires ephemeral services owned by `session_id`.
+    pub fn stop_session(&self, session_id: &str) {
+        let ids: Vec<String> = lock(&self.shared.slots)
+            .iter()
+            .filter(|(_, slot)| {
+                !slot.retire
+                    && matches!(
+                        &slot.spec.lifetime,
+                        Lifetime::Ephemeral { session_id: owner } if owner == session_id
+                    )
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.retire(&id);
+        }
+    }
+
     pub async fn shutdown(&self) {
         let flags: Vec<Arc<StopFlag>> = lock(&self.shared.slots)
             .values()
@@ -879,15 +897,18 @@ mod tests {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("mancer-svc-{}-{id}", std::process::id()));
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("script");
-        let mut permissions = std::fs::metadata(&path).expect("meta").permissions();
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n"))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let mut permissions = std::fs::metadata(&path)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .permissions();
         permissions.set_mode(0o700);
-        std::fs::set_permissions(&path, permissions).expect("mode");
+        std::fs::set_permissions(&path, permissions).unwrap_or_else(|error| panic!("{error}"));
         path.display().to_string()
     }
 
     fn ephemeral(body: &str) -> Spec {
-        let mut draft = Draft::persistent("job", project(), &script(body));
+        let mut draft = Draft::persistent("job", project(), script(body));
         draft.session_id = Some("s1".to_string());
         draft.backoff = Some(Duration::from_millis(20));
         draft.restart_max = Some(2);
@@ -1097,7 +1118,7 @@ mod tests {
     #[tokio::test]
     async fn an_unchanged_spec_stays_up() -> Result<(), String> {
         let supervisor = Supervisor::attach();
-        let mut draft = Draft::persistent("api", project(), &script("echo once\nsleep 30"));
+        let mut draft = Draft::persistent("api", project(), script("echo once\nsleep 30"));
         draft.backoff = Some(Duration::from_millis(20));
         let spec = Spec::parse(draft).map_err(|error| error.to_string())?;
         supervisor

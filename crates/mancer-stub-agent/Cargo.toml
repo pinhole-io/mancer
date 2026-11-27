@@ -13,9 +13,12 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
+kevin = { path = "../../../kevin/crates/kevin", features = ["test-util"] }
 mancer-acp.workspace = true
 mancer-daemon.workspace = true
 mancer-protocol.workspace = true
+tempfile = "3"
+wiremock = "0.6"
 
 [lints]
 workspace = true

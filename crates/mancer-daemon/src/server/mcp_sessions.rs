@@ -1,69 +1,74 @@
-//! Socket accept loop, one session, and the prompt path.
+//! Async `SessionDesk` implementation for MCP tools with per-turn `oneshot` replies.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use mancer_acp::PermissionAsk;
 use mancer_lua::{InMemoryStore, Runtime};
-use mancer_protocol::{Decision, ServerNotice, SessionId};
-use porque::turn::TurnEngine;
+use mancer_protocol::{Decision, RequestSource, ServerNotice, TurnSource};
+use porque::AppState;
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use crate::agents::{self, Roster};
+use crate::bots::BotHost;
+use crate::chief::ChiefHost;
 use crate::jobs::JobHost;
+use crate::mcp::{BoxDeskFuture, SessionDesk};
 
-use super::desk::*;
-use super::hub::*;
-use super::turn::*;
+use super::approvals::{ApprovalSpec, DEFAULT_APPROVAL_TTL, permission_exceeds_frame};
+use super::desk::{merged_threads_async, open_agent_thread_async, wait_boot_async};
+use super::hub::{Hub, lock};
+use super::turn::{TurnExec, TurnJob, open_job_thread_async, spawn_turn_task};
 
 pub(super) struct McpSessions {
     pub(super) roster: Arc<Mutex<Roster>>,
+    pub(super) bots: Arc<BotHost>,
+    pub(super) chief: OnceLock<Arc<ChiefHost>>,
     pub(super) hub: Arc<Hub>,
     pub(super) lua: Arc<Runtime>,
     pub(super) memory: Arc<InMemoryStore>,
-    pub(super) porque: Option<Arc<TurnEngine>>,
+    pub(super) porque: Option<Arc<AppState>>,
     pub(super) jobs: Arc<JobHost>,
     pub(super) turn_runtime: Handle,
-    pub(super) stop: Arc<AtomicBool>,
+    pub(super) cancel: CancellationToken,
 }
 
-impl crate::mcp::SessionDesk for McpSessions {
-    fn list_threads(&self) -> Result<serde_json::Value, String> {
-        merged_threads(&self.roster, &self.hub.titles)
+impl SessionDesk for McpSessions {
+    fn list_threads(&self) -> BoxDeskFuture<'_, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            let Some(chief) = self.chief.get() else {
+                return Err("chief is still starting".to_string());
+            };
+            merged_threads_async(&self.roster, &self.hub.titles, &self.bots, chief).await
+        })
     }
 
-    fn open_thread(&self, id: Option<String>) -> Result<serde_json::Value, String> {
-        agents::wait_boot(&self.roster);
-        let (name, mut value) = open_agent_thread(
-            &self.roster,
-            &self.turn_runtime,
-            &self.hub.project,
-            None,
-            id.as_deref(),
-            None,
-        )?;
-        let seq = self.hub.begin_open();
-        crate::titles::apply(&self.hub.titles, &self.turn_runtime, &name, &mut value);
-        let thread = value
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let folder = PathBuf::from(
-            value
-                .get("folder")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(""),
-        );
-        self.hub.finish_open(seq, name, thread, folder);
-        Ok(value)
+    fn open_thread(
+        &self,
+        id: Option<String>,
+    ) -> BoxDeskFuture<'_, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            wait_boot_async(&self.roster).await;
+            let (name, thread_id, folder_path, mut value) =
+                open_agent_thread_async(&self.roster, &self.hub.project, None, id.as_deref(), None)
+                    .await?;
+            let seq = self.hub.begin_open();
+            crate::titles::apply_async(&self.hub.titles, &name, &thread_id, &mut value).await;
+            self.hub.finish_open(seq, name, thread_id, folder_path);
+            Ok(value)
+        })
     }
 
-    fn prompt(&self, text: &str, fresh: bool, worktree: bool) -> Result<serde_json::Value, String> {
-        run_mcp_prompt(self, text, fresh, worktree)
+    fn prompt<'a>(
+        &'a self,
+        text: &'a str,
+        fresh: bool,
+        worktree: bool,
+    ) -> BoxDeskFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move { run_mcp_prompt(self, text, fresh, worktree).await })
     }
 
     fn notify_review(&self, id: &str) {
@@ -71,15 +76,30 @@ impl crate::mcp::SessionDesk for McpSessions {
             .send_event(ServerNotice::Review { id: id.to_string() });
     }
 
-    fn ask_permission(&self, ask: PermissionAsk) -> Decision {
-        if permission_exceeds_frame(&ask) {
-            return Decision::Deny;
-        }
-        ask_user(&self.lua, &self.hub, ask)
+    fn ask_permission(&self, ask: PermissionAsk) -> BoxDeskFuture<'_, Decision> {
+        Box::pin(async move {
+            if permission_exceeds_frame(&ask) {
+                return Decision::Deny;
+            }
+            let spec = ApprovalSpec::from_acp(
+                RequestSource::Mcp {
+                    caller: "mcp".to_string(),
+                },
+                &self.hub.project,
+                &ask,
+            );
+            let (timeout, unanswered) = match self.lua.permission_wait() {
+                Ok((wait, default_decision)) => (Some(wait), default_decision),
+                Err(_) => (Some(DEFAULT_APPROVAL_TTL), Decision::Deny),
+            };
+            self.hub
+                .request_approval_async(spec, timeout, unanswered)
+                .await
+        })
     }
 }
 
-pub(super) fn run_mcp_prompt(
+async fn run_mcp_prompt(
     desk: &McpSessions,
     text: &str,
     fresh: bool,
@@ -91,91 +111,91 @@ pub(super) fn run_mcp_prompt(
     if text.is_empty() || text.len() > 4_096 || text.contains('\0') {
         return Err("invalid prompt".to_string());
     }
-    if !desk.hub.claim_turn() {
-        return Err("a turn is already running".to_string());
-    }
-    let (sender, receiver) = mpsc::channel();
-    desk.hub.arm_reply(sender);
-    let session = match desk.hub.session_id() {
-        Some(session) => session,
-        None => match SessionId::new("mcp") {
-            Ok(session) => session,
-            Err(error) => {
-                desk.hub.end_turn();
-                desk.hub.drop_reply();
-                return Err(error.to_string());
-            }
-        },
-    };
-    agents::wait_boot(&desk.roster);
+    wait_boot_async(&desk.roster).await;
+
     let mut review = None;
-    let folder = if fresh && worktree {
-        match crate::review::open(&desk.hub.project) {
-            Ok(row) => {
-                desk.hub
-                    .send_event(ServerNotice::Review { id: row.id.clone() });
-                let path = PathBuf::from(&row.path);
-                review = serde_json::to_value(&row).ok();
-                path
-            }
-            Err(error) => {
-                desk.hub.end_turn();
-                desk.hub.drop_reply();
-                return Err(error);
-            }
-        }
+    let base_folder = if fresh && worktree {
+        let project = desk.hub.project.clone();
+        let row = tokio::task::spawn_blocking(move || crate::review::open(&project))
+            .await
+            .map_err(|_| "the review call stopped".to_string())??;
+        desk.hub
+            .send_event(ServerNotice::Review { id: row.id.clone() });
+        let path = PathBuf::from(&row.path);
+        review = serde_json::to_value(&row).ok();
+        path
     } else {
         desk.hub.project.clone()
     };
-    let (agent_name, brain) = if fresh {
-        match desk
-            .turn_runtime
-            .block_on(agents::start_fresh(&desk.roster, None, &folder))
-        {
-            Ok(pair) => pair,
-            Err(error) => {
-                desk.hub.end_turn();
-                desk.hub.drop_reply();
-                return Err(error);
-            }
-        }
+
+    let (agent_name, thread_id, brain, folder) = if fresh {
+        let (agent, brain) = agents::start_fresh(&desk.roster, None, &base_folder).await?;
+        let thread = open_job_thread_async(&brain, &base_folder).await?;
+        brain.set_thread_id(&thread);
+        agents::store_thread(
+            &desk.roster,
+            &agent,
+            &thread,
+            Arc::clone(&brain),
+            "",
+            "",
+            &base_folder,
+        )?;
+        (agent, thread, brain, base_folder)
     } else {
-        let thread = desk.hub.open_thread();
-        if thread.is_empty() {
+        let open_thread = desk.hub.open_thread();
+        if open_thread.is_empty() {
             lock(&desk.roster).latest_brain(None)?
         } else {
-            lock(&desk.roster).thread_brain(None, &thread)?
+            let open_agent = desk.hub.open_agent();
+            let requested = (!open_agent.is_empty()).then_some(open_agent);
+            let (agent, brain, folder) =
+                lock(&desk.roster).thread_brain(requested.as_deref(), &open_thread)?;
+            (agent, open_thread, brain, folder)
         }
     };
-    desk.hub.launch_turn(TurnJob {
-        id: desk.hub.next_turn_id(),
-        session,
-        text: text.to_string(),
-        lua: Arc::clone(&desk.lua),
-        brain,
-        agent_name,
-        memory: Arc::clone(&desk.memory),
-        porque: desk.porque.clone(),
-        turn_runtime: desk.turn_runtime.clone(),
-        job_run: None,
-        job_name: None,
-        jobs: Arc::clone(&desk.jobs),
-        fresh,
-        roster: Arc::clone(&desk.roster),
-        folder,
-    });
-    let deadline = Instant::now() + Duration::from_secs(600);
-    loop {
-        if desk.stop.load(Ordering::Relaxed) {
-            desk.hub.drop_reply();
-            return Err("the daemon is stopping".to_string());
-        }
-        if Instant::now() >= deadline {
-            desk.hub.drop_reply();
-            return Err("the turn timed out".to_string());
-        }
-        match receiver.recv_timeout(Duration::from_millis(200)) {
-            Ok(Ok(reply)) => {
+
+    let source = TurnSource::Agent {
+        agent: agent_name.clone(),
+        thread_id: thread_id.clone(),
+    };
+    let cancel = desk
+        .hub
+        .try_begin_turn(source.clone(), None)
+        .map_err(str::to_string)?;
+    let (reply_tx, reply_rx) = oneshot::channel();
+
+    spawn_turn_task(
+        Arc::clone(&desk.hub),
+        TurnJob {
+            id: desk.hub.next_turn_id(),
+            conn_id: None,
+            source,
+            text: text.to_string(),
+            lua: Arc::clone(&desk.lua),
+            memory: Arc::clone(&desk.memory),
+            porque: desk.porque.clone(),
+            turn_runtime: desk.turn_runtime.clone(),
+            job_run: None,
+            job_name: None,
+            jobs: Arc::clone(&desk.jobs),
+            live: !fresh,
+            reply_tx: Some(reply_tx),
+            cancel,
+            exec: TurnExec::Agent {
+                brain,
+                agent_name,
+                thread_id,
+                folder,
+            },
+        },
+    );
+
+    tokio::select! {
+        biased;
+        () = desk.cancel.cancelled() => Err("the daemon is stopping".to_string()),
+        timed = tokio::time::timeout(Duration::from_secs(600), reply_rx) => match timed {
+            Ok(Ok(Ok(reply))) => {
                 let mut value = serde_json::json!({
                     "thread": reply.thread,
                     "text": reply.text,
@@ -183,13 +203,11 @@ pub(super) fn run_mcp_prompt(
                 if let Some(review) = review {
                     value["review"] = review;
                 }
-                return Ok(value);
+                Ok(value)
             }
-            Ok(Err(message)) => return Err(message),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("the turn stopped".to_string());
-            }
-        }
+            Ok(Ok(Err(message))) => Err(message),
+            Ok(Err(_)) => Err("the turn stopped".to_string()),
+            Err(_) => Err("the turn timed out".to_string()),
+        },
     }
 }

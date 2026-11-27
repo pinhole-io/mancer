@@ -1,22 +1,24 @@
 use std::io::{BufRead, Write};
-use std::path::Path;
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::error::{CODE_INVALID, CODE_METHOD, CODE_PARAMS, CODE_PARSE, ProtocolError};
 use crate::message::{
-    AgentConfig, Decision, JobSave, MAX_AGENT_ARGS, MAX_AGENTS, MAX_FS_BYTES, MAX_TERMINAL_WRITE,
-    METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT,
-    METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_LIST, METHOD_JOB_PAUSE,
-    METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL,
-    METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
+    AgentConfig, BotConfig, BotId, Decision, JobSave, MAX_AGENT_ARGS, MAX_AGENTS, MAX_FS_BYTES,
+    MAX_HOST_FOLDER, MAX_TERMINAL_WRITE, METHOD_APPROVAL_LIST, METHOD_BOT_DELETE, METHOD_BOT_LIST,
+    METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE,
+    METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE,
+    METHOD_DELETE, METHOD_EVENT, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_LIST,
+    METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE,
+    METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
     METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST,
     METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
     METHOD_SERVICE_STOP, METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN,
-    METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREADS, RequestId,
-    ServerNotice, SessionId, valid_agent_name, valid_agent_word, valid_terminal_grid,
-    valid_terminal_id, valid_workspace_path,
+    METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREADS, OpenTarget,
+    RequestId, ServerNotice, SessionId, TurnSource, valid_agent_name, valid_agent_word,
+    valid_host_folder, valid_job_target, valid_terminal_grid, valid_terminal_id, valid_thread_id,
+    valid_workspace_path,
 };
 use crate::socket::{MAX_FRAME_BYTES, set_mode};
 
@@ -28,13 +30,23 @@ pub enum ClientFrame {
     Prompt {
         id: u64,
         session_id: SessionId,
+        target: TurnSource,
         text: String,
+    },
+    Cancel {
+        id: u64,
+        session_id: SessionId,
+        target: TurnSource,
     },
     Decide {
         id: u64,
         session_id: SessionId,
         request_id: RequestId,
         decision: Decision,
+    },
+    ApprovalList {
+        id: u64,
+        session_id: SessionId,
     },
     Threads {
         id: u64,
@@ -43,34 +55,36 @@ pub enum ClientFrame {
     Open {
         id: u64,
         session_id: SessionId,
-        agent: Option<String>,
-        thread_id: Option<String>,
+        target: OpenTarget,
         folder: Option<String>,
     },
     Models {
         id: u64,
         session_id: SessionId,
+        target: TurnSource,
     },
     Model {
         id: u64,
         session_id: SessionId,
+        target: TurnSource,
         model: String,
     },
     Thinking {
         id: u64,
         session_id: SessionId,
+        target: TurnSource,
         level: String,
     },
     Paths {
         id: u64,
         session_id: SessionId,
+        folder: String,
         query: String,
     },
     Delete {
         id: u64,
         session_id: SessionId,
-        agent: Option<String>,
-        thread_id: String,
+        target: TurnSource,
     },
     ServiceList {
         id: u64,
@@ -106,20 +120,24 @@ pub enum ClientFrame {
     ReviewList {
         id: u64,
         session_id: SessionId,
+        folder: String,
     },
     ReviewDiff {
         id: u64,
         session_id: SessionId,
+        folder: String,
         review_id: String,
     },
     ReviewAccept {
         id: u64,
         session_id: SessionId,
+        folder: String,
         review_id: String,
     },
     ReviewToss {
         id: u64,
         session_id: SessionId,
+        folder: String,
         review_id: String,
     },
     JobList {
@@ -151,6 +169,42 @@ pub enum ClientFrame {
         session_id: SessionId,
         job_id: String,
     },
+    BotList {
+        id: u64,
+        session_id: SessionId,
+    },
+    BotSave {
+        id: u64,
+        session_id: SessionId,
+        bot: BotConfig,
+    },
+    BotDelete {
+        id: u64,
+        session_id: SessionId,
+        bot_id: BotId,
+    },
+    BotWake {
+        id: u64,
+        session_id: SessionId,
+        bot_id: BotId,
+        prompt: Option<String>,
+    },
+    BotPause {
+        id: u64,
+        session_id: SessionId,
+        bot_id: BotId,
+    },
+    BotLiveView {
+        id: u64,
+        session_id: SessionId,
+        bot_id: BotId,
+        interactive: bool,
+    },
+    BotReleaseTakeover {
+        id: u64,
+        session_id: SessionId,
+        bot_id: BotId,
+    },
     ConfigGet {
         id: u64,
         session_id: SessionId,
@@ -165,16 +219,19 @@ pub enum ClientFrame {
     FsList {
         id: u64,
         session_id: SessionId,
+        folder: String,
         path: String,
     },
     FsRead {
         id: u64,
         session_id: SessionId,
+        folder: String,
         path: String,
     },
     FsWrite {
         id: u64,
         session_id: SessionId,
+        folder: String,
         path: String,
         text: String,
         expected_version: Option<String>,
@@ -182,6 +239,7 @@ pub enum ClientFrame {
     TerminalOpen {
         id: u64,
         session_id: SessionId,
+        folder: String,
         cols: u16,
         rows: u16,
     },
@@ -357,16 +415,21 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
     match method {
         METHOD_START => ClientFrame::Start { id },
         METHOD_PROMPT => match prompt_params(&params) {
-            Ok((session_id, text)) => ClientFrame::Prompt {
+            Ok((session_id, target, text)) => ClientFrame::Prompt {
                 id,
                 session_id,
+                target,
                 text,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_CANCEL => match target_params(&params) {
+            Ok((session_id, target)) => ClientFrame::Cancel {
+                id,
+                session_id,
+                target,
             },
+            Err(message) => reject_params(id, message),
         },
         METHOD_DECIDE => match decide_params(&params) {
             Ok((session_id, request_id, decision)) => ClientFrame::Decide {
@@ -375,98 +438,71 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 request_id,
                 decision,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_APPROVAL_LIST => match session_params(&params) {
+            Ok(session_id) => ClientFrame::ApprovalList { id, session_id },
+            Err(message) => reject_params(id, message),
         },
         METHOD_THREADS => match session_params(&params) {
             Ok(session_id) => ClientFrame::Threads { id, session_id },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
         },
         METHOD_OPEN => match open_params(&params) {
-            Ok(open) => ClientFrame::Open {
+            Ok((session_id, target, folder)) => ClientFrame::Open {
                 id,
-                session_id: open.session_id,
-                agent: open.agent,
-                thread_id: open.thread_id,
-                folder: open.folder,
+                session_id,
+                target,
+                folder,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
         },
-        METHOD_MODELS => match session_params(&params) {
-            Ok(session_id) => ClientFrame::Models { id, session_id },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
+        METHOD_MODELS => match target_params(&params) {
+            Ok((session_id, target)) => ClientFrame::Models {
+                id,
+                session_id,
+                target,
             },
+            Err(message) => reject_params(id, message),
         },
         METHOD_MODEL => match model_params(&params) {
-            Ok((session_id, model)) => ClientFrame::Model {
+            Ok((session_id, target, model)) => ClientFrame::Model {
                 id,
                 session_id,
+                target,
                 model,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
         },
         METHOD_THINKING => match thinking_params(&params) {
-            Ok((session_id, level)) => ClientFrame::Thinking {
+            Ok((session_id, target, level)) => ClientFrame::Thinking {
                 id,
                 session_id,
+                target,
                 level,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
         },
-        METHOD_DELETE => match delete_params(&params) {
-            Ok((session_id, agent, thread_id)) => ClientFrame::Delete {
+        METHOD_DELETE => match target_params(&params) {
+            Ok((session_id, target)) => ClientFrame::Delete {
                 id,
                 session_id,
-                agent,
-                thread_id,
+                target,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
         },
         METHOD_PATHS => match path_params(&params) {
-            Ok((session_id, query)) => ClientFrame::Paths {
+            Ok((session_id, folder, query)) => ClientFrame::Paths {
                 id,
                 session_id,
+                folder,
                 query,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
         },
         METHOD_SERVICE_LIST => match session_params(&params) {
             Ok(session_id) => ClientFrame::ServiceList { id, session_id },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
         },
         METHOD_SERVICE_LOGS => match service_id_params(&params) {
             Ok((session_id, service_id)) => ClientFrame::ServiceLogs {
@@ -474,11 +510,7 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 session_id,
                 service_id,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
         },
         METHOD_SERVICE_START => match service_start_params(&params) {
             Ok((session_id, name, project, run)) => ClientFrame::ServiceStart {
@@ -488,11 +520,7 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 project,
                 run,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
         },
         METHOD_SERVICE_STOP => match service_id_params(&params) {
             Ok((session_id, service_id)) => ClientFrame::ServiceStop {
@@ -500,11 +528,7 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 session_id,
                 service_id,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
         },
         METHOD_SERVICE_RESTART => match service_id_params(&params) {
             Ok((session_id, service_id)) => ClientFrame::ServiceRestart {
@@ -512,123 +536,7 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 session_id,
                 service_id,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
-        },
-        METHOD_REVIEW_LIST => match session_params(&params) {
-            Ok(session_id) => ClientFrame::ReviewList { id, session_id },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
-        },
-        METHOD_REVIEW_DIFF => match review_id_params(&params) {
-            Ok((session_id, review_id)) => ClientFrame::ReviewDiff {
-                id,
-                session_id,
-                review_id,
-            },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
-        },
-        METHOD_REVIEW_ACCEPT => match review_id_params(&params) {
-            Ok((session_id, review_id)) => ClientFrame::ReviewAccept {
-                id,
-                session_id,
-                review_id,
-            },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
-        },
-        METHOD_JOB_LIST => match session_params(&params) {
-            Ok(session_id) => ClientFrame::JobList { id, session_id },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
-        },
-        METHOD_JOB_RUN => match job_id_params(&params) {
-            Ok((session_id, job_id)) => ClientFrame::JobRun {
-                id,
-                session_id,
-                job_id,
-            },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
-        },
-        METHOD_JOB_PAUSE => match job_id_params(&params) {
-            Ok((session_id, job_id)) => ClientFrame::JobPause {
-                id,
-                session_id,
-                job_id,
-            },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
-        },
-        METHOD_JOB_RESUME => match job_id_params(&params) {
-            Ok((session_id, job_id)) => ClientFrame::JobResume {
-                id,
-                session_id,
-                job_id,
-            },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
-        },
-        METHOD_JOB_SAVE => match job_save_params(&params) {
-            Ok((session_id, draft)) => ClientFrame::JobSave {
-                id,
-                session_id,
-                draft,
-            },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
-        },
-        METHOD_JOB_REMOVE => match job_id_params(&params) {
-            Ok((session_id, job_id)) => ClientFrame::JobRemove {
-                id,
-                session_id,
-                job_id,
-            },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
-        },
-        METHOD_REVIEW_TOSS => match review_id_params(&params) {
-            Ok((session_id, review_id)) => ClientFrame::ReviewToss {
-                id,
-                session_id,
-                review_id,
-            },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
         },
         METHOD_SERVICE_PERSIST => match service_id_params(&params) {
             Ok((session_id, service_id)) => ClientFrame::ServicePersist {
@@ -636,11 +544,140 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 session_id,
                 service_id,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_REVIEW_LIST => match folder_params(&params) {
+            Ok((session_id, folder)) => ClientFrame::ReviewList {
+                id,
+                session_id,
+                folder,
             },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_REVIEW_DIFF => match review_id_params(&params) {
+            Ok((session_id, folder, review_id)) => ClientFrame::ReviewDiff {
+                id,
+                session_id,
+                folder,
+                review_id,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_REVIEW_ACCEPT => match review_id_params(&params) {
+            Ok((session_id, folder, review_id)) => ClientFrame::ReviewAccept {
+                id,
+                session_id,
+                folder,
+                review_id,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_REVIEW_TOSS => match review_id_params(&params) {
+            Ok((session_id, folder, review_id)) => ClientFrame::ReviewToss {
+                id,
+                session_id,
+                folder,
+                review_id,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_JOB_LIST => match session_params(&params) {
+            Ok(session_id) => ClientFrame::JobList { id, session_id },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_JOB_RUN => match job_id_params(&params) {
+            Ok((session_id, job_id)) => ClientFrame::JobRun {
+                id,
+                session_id,
+                job_id,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_JOB_PAUSE => match job_id_params(&params) {
+            Ok((session_id, job_id)) => ClientFrame::JobPause {
+                id,
+                session_id,
+                job_id,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_JOB_RESUME => match job_id_params(&params) {
+            Ok((session_id, job_id)) => ClientFrame::JobResume {
+                id,
+                session_id,
+                job_id,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_JOB_SAVE => match job_save_params(&params) {
+            Ok((session_id, draft)) => ClientFrame::JobSave {
+                id,
+                session_id,
+                draft,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_JOB_REMOVE => match job_id_params(&params) {
+            Ok((session_id, job_id)) => ClientFrame::JobRemove {
+                id,
+                session_id,
+                job_id,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_BOT_LIST => match session_params(&params) {
+            Ok(session_id) => ClientFrame::BotList { id, session_id },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_BOT_SAVE => match bot_save_params(&params) {
+            Ok((session_id, bot)) => ClientFrame::BotSave {
+                id,
+                session_id,
+                bot,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_BOT_DELETE => match bot_id_params(&params) {
+            Ok((session_id, bot_id)) => ClientFrame::BotDelete {
+                id,
+                session_id,
+                bot_id,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_BOT_WAKE => match bot_wake_params(&params) {
+            Ok((session_id, bot_id, prompt)) => ClientFrame::BotWake {
+                id,
+                session_id,
+                bot_id,
+                prompt,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_BOT_PAUSE => match bot_id_params(&params) {
+            Ok((session_id, bot_id)) => ClientFrame::BotPause {
+                id,
+                session_id,
+                bot_id,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_BOT_LIVE_VIEW => match bot_live_view_params(&params) {
+            Ok((session_id, bot_id, interactive)) => ClientFrame::BotLiveView {
+                id,
+                session_id,
+                bot_id,
+                interactive,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_BOT_RELEASE_TAKEOVER => match bot_id_params(&params) {
+            Ok((session_id, bot_id)) => ClientFrame::BotReleaseTakeover {
+                id,
+                session_id,
+                bot_id,
+            },
+            Err(message) => reject_params(id, message),
         },
         METHOD_CONFIG_GET => match config_get_params(&params) {
             Ok((session_id, section)) => ClientFrame::ConfigGet {
@@ -648,11 +685,7 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 session_id,
                 section,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
         },
         METHOD_CONFIG_SET => match config_set_params(&params) {
             Ok((session_id, section, agents)) => ClientFrame::ConfigSet {
@@ -661,32 +694,31 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 section,
                 agents,
             },
-            Err(message) => ClientFrame::Reject {
-                id: Some(id),
-                code: CODE_PARAMS,
-                message,
-            },
+            Err(message) => reject_params(id, message),
         },
         METHOD_FS_LIST => match fs_path_params(&params) {
-            Ok((session_id, path)) => ClientFrame::FsList {
+            Ok((session_id, folder, path)) => ClientFrame::FsList {
                 id,
                 session_id,
+                folder,
                 path,
             },
             Err(message) => reject_params(id, message),
         },
         METHOD_FS_READ => match fs_path_params(&params) {
-            Ok((session_id, path)) => ClientFrame::FsRead {
+            Ok((session_id, folder, path)) => ClientFrame::FsRead {
                 id,
                 session_id,
+                folder,
                 path,
             },
             Err(message) => reject_params(id, message),
         },
         METHOD_FS_WRITE => match fs_write_params(&params) {
-            Ok((session_id, path, text, expected_version)) => ClientFrame::FsWrite {
+            Ok((session_id, folder, path, text, expected_version)) => ClientFrame::FsWrite {
                 id,
                 session_id,
+                folder,
                 path,
                 text,
                 expected_version,
@@ -694,9 +726,10 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
             Err(message) => reject_params(id, message),
         },
         METHOD_TERMINAL_OPEN => match terminal_open_params(&params) {
-            Ok((session_id, cols, rows)) => ClientFrame::TerminalOpen {
+            Ok((session_id, folder, cols, rows)) => ClientFrame::TerminalOpen {
                 id,
                 session_id,
+                folder,
                 cols,
                 rows,
             },
@@ -737,109 +770,134 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
     }
 }
 
-fn prompt_params(params: &Value) -> Result<(SessionId, String), String> {
-    let session_id =
-        SessionId::new(required_str(params, "session_id")?).map_err(|error| error.to_string())?;
-    let text = required_str(params, "text")?;
-    if text.len() > MAX_FRAME_BYTES {
-        return Err("the prompt is too large".to_string());
-    }
-    Ok((session_id, text))
-}
-
 fn session_params(params: &Value) -> Result<SessionId, String> {
     SessionId::new(required_str(params, "session_id")?).map_err(|error| error.to_string())
 }
 
-struct OpenParams {
-    session_id: SessionId,
-    agent: Option<String>,
-    thread_id: Option<String>,
-    folder: Option<String>,
+fn turn_source_field(params: &Value, key: &str) -> Result<TurnSource, String> {
+    let raw = params
+        .get(key)
+        .cloned()
+        .ok_or_else(|| format!("missing {key}"))?;
+    let target: TurnSource =
+        serde_json::from_value(raw).map_err(|_| "invalid target".to_string())?;
+    if !target.is_valid() {
+        return Err("invalid target".to_string());
+    }
+    Ok(target)
 }
 
-fn open_params(params: &Value) -> Result<OpenParams, String> {
+fn target_params(params: &Value) -> Result<(SessionId, TurnSource), String> {
     let session_id = session_params(params)?;
-    let agent = optional_agent(params)?;
-    let thread_id = params
-        .get("thread_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .filter(|id| !id.is_empty());
+    let target = turn_source_field(params, "target")?;
+    Ok((session_id, target))
+}
+
+fn prompt_params(params: &Value) -> Result<(SessionId, TurnSource, String), String> {
+    let (session_id, target) = target_params(params)?;
+    let text = required_str(params, "text")?;
+    if text.len() > MAX_FRAME_BYTES || text.contains('\0') {
+        return Err("the prompt is too large".to_string());
+    }
+    Ok((session_id, target, text))
+}
+
+fn open_params(params: &Value) -> Result<(SessionId, OpenTarget, Option<String>), String> {
+    let session_id = session_params(params)?;
+    let raw = params
+        .get("target")
+        .cloned()
+        .ok_or_else(|| "missing target".to_string())?;
+    let target: OpenTarget =
+        serde_json::from_value(raw).map_err(|_| "invalid target".to_string())?;
+    let target = normalize_open_target(target)?;
+    let folder = optional_folder(params)?;
+    Ok((session_id, target, folder))
+}
+
+fn normalize_open_target(target: OpenTarget) -> Result<OpenTarget, String> {
+    match target {
+        OpenTarget::Agent { agent, thread_id } => {
+            let agent = agent.filter(|name| !name.is_empty());
+            if let Some(name) = &agent
+                && !valid_agent_name(name)
+            {
+                return Err("invalid agent".to_string());
+            }
+            let thread_id = clean_optional_thread(thread_id)?;
+            Ok(OpenTarget::Agent { agent, thread_id })
+        }
+        OpenTarget::Bot { bot_id, thread_id } => {
+            let thread_id = clean_optional_thread(thread_id)?;
+            Ok(OpenTarget::Bot { bot_id, thread_id })
+        }
+        OpenTarget::Chief { thread_id } => {
+            let thread_id = clean_optional_thread(thread_id)?;
+            Ok(OpenTarget::Chief { thread_id })
+        }
+    }
+}
+
+fn clean_optional_thread(thread_id: Option<String>) -> Result<Option<String>, String> {
+    let thread_id = thread_id.filter(|id| !id.is_empty());
     if let Some(id) = &thread_id
-        && (id.len() > 128 || id.contains(['\n', '\r']))
+        && !valid_thread_id(id)
     {
         return Err("invalid thread id".to_string());
     }
-    let folder = optional_folder(params)?;
-    Ok(OpenParams {
-        session_id,
-        agent,
-        thread_id,
-        folder,
-    })
+    Ok(thread_id)
 }
 
 fn optional_folder(params: &Value) -> Result<Option<String>, String> {
-    let Some(folder) = params.get("folder").and_then(Value::as_str) else {
-        return Ok(None);
-    };
-    let folder = folder.trim();
-    if folder.is_empty() {
-        return Ok(None);
-    }
-    if folder.len() > 4096
-        || folder.contains(['\0', '\n', '\r'])
-        || !Path::new(folder).is_absolute()
-    {
-        return Err("invalid folder".to_string());
-    }
-    Ok(Some(folder.to_string()))
-}
-
-fn model_params(params: &Value) -> Result<(SessionId, String), String> {
-    let session_id = session_params(params)?;
-    let model = required_str(params, "model")?;
-    if model.is_empty() || model.len() > 200 || model.contains(['\n', '\r']) {
-        return Err("invalid model".to_string());
-    }
-    Ok((session_id, model))
-}
-
-fn thinking_params(params: &Value) -> Result<(SessionId, String), String> {
-    let session_id = session_params(params)?;
-    let level = required_str(params, "level")?;
-    if level.is_empty() || level.len() > 16 || level.contains(['\n', '\r']) {
-        return Err("invalid thinking level".to_string());
-    }
-    Ok((session_id, level))
-}
-
-fn delete_params(params: &Value) -> Result<(SessionId, Option<String>, String), String> {
-    let session_id = session_params(params)?;
-    let agent = optional_agent(params)?;
-    let thread_id = required_str(params, "thread_id")?;
-    if thread_id.is_empty() || thread_id.len() > 128 || thread_id.contains(['\n', '\r']) {
-        return Err("invalid thread id".to_string());
-    }
-    Ok((session_id, agent, thread_id))
-}
-
-fn optional_agent(params: &Value) -> Result<Option<String>, String> {
-    let Some(value) = params.get("agent") else {
+    let Some(value) = params.get("folder") else {
         return Ok(None);
     };
     if value.is_null() {
         return Ok(None);
     }
-    let agent = value.as_str().ok_or_else(|| "invalid agent".to_string())?;
-    if agent.is_empty() {
+    let folder = value
+        .as_str()
+        .ok_or_else(|| "invalid folder".to_string())?
+        .trim();
+    if folder.is_empty() {
         return Ok(None);
     }
-    if !valid_agent_name(agent) {
-        return Err("invalid agent".to_string());
+    if !valid_host_folder(folder) {
+        return Err("invalid folder".to_string());
     }
-    Ok(Some(agent.to_string()))
+    Ok(Some(folder.to_string()))
+}
+
+fn required_folder(params: &Value) -> Result<String, String> {
+    let folder = required_str(params, "folder")?;
+    if !valid_host_folder(&folder) {
+        return Err("invalid folder".to_string());
+    }
+    Ok(folder)
+}
+
+fn folder_params(params: &Value) -> Result<(SessionId, String), String> {
+    let session_id = session_params(params)?;
+    let folder = required_folder(params)?;
+    Ok((session_id, folder))
+}
+
+fn model_params(params: &Value) -> Result<(SessionId, TurnSource, String), String> {
+    let (session_id, target) = target_params(params)?;
+    let model = required_str(params, "model")?;
+    if model.is_empty() || model.len() > 200 || model.contains(['\0', '\n', '\r']) {
+        return Err("invalid model".to_string());
+    }
+    Ok((session_id, target, model))
+}
+
+fn thinking_params(params: &Value) -> Result<(SessionId, TurnSource, String), String> {
+    let (session_id, target) = target_params(params)?;
+    let level = required_str(params, "level")?;
+    if level.is_empty() || level.len() > 16 || level.contains(['\0', '\n', '\r']) {
+        return Err("invalid thinking level".to_string());
+    }
+    Ok((session_id, target, level))
 }
 
 fn config_get_params(params: &Value) -> Result<(SessionId, String), String> {
@@ -915,26 +973,26 @@ fn known_section(section: &str) -> Result<(), String> {
     }
 }
 
-fn path_params(params: &Value) -> Result<(SessionId, String), String> {
-    let session_id = session_params(params)?;
+fn path_params(params: &Value) -> Result<(SessionId, String, String), String> {
+    let (session_id, folder) = folder_params(params)?;
     let query = params
         .get("query")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    if query.len() > 200 || query.contains(['\n', '\r']) {
+    if query.len() > 200 || query.contains(['\0', '\n', '\r']) {
         return Err("invalid path query".to_string());
     }
-    Ok((session_id, query))
+    Ok((session_id, folder, query))
 }
 
-fn review_id_params(params: &Value) -> Result<(SessionId, String), String> {
-    let session_id = session_params(params)?;
+fn review_id_params(params: &Value) -> Result<(SessionId, String, String), String> {
+    let (session_id, folder) = folder_params(params)?;
     let review_id = required_str(params, "id")?;
     if !valid_review_id(&review_id) {
         return Err("invalid review id".to_string());
     }
-    Ok((session_id, review_id))
+    Ok((session_id, folder, review_id))
 }
 
 fn valid_review_id(id: &str) -> bool {
@@ -954,6 +1012,12 @@ fn job_save_params(params: &Value) -> Result<(SessionId, JobSave), String> {
     let rate = required_str(params, "rate")?;
     let prompt = required_str(params, "prompt")?;
     let project = required_str(params, "project")?;
+    let agent = required_str(params, "agent")?;
+    let worktree = match params.get("worktree") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err("invalid worktree".to_string()),
+    };
     let previous = params
         .get("previous")
         .and_then(Value::as_str)
@@ -962,8 +1026,15 @@ fn job_save_params(params: &Value) -> Result<(SessionId, JobSave), String> {
     if !valid_review_id(&name) || (!previous.is_empty() && !valid_review_id(&previous)) {
         return Err("invalid job id".to_string());
     }
-    if when.len() > 64 || rate.len() > 16 || prompt.len() > 4_096 || project.len() > 256 {
+    if !valid_job_target(&agent) {
+        return Err("invalid job agent".to_string());
+    }
+    if when.len() > 64 || rate.len() > 16 || prompt.len() > 4_096 || project.len() > MAX_HOST_FOLDER
+    {
         return Err("a job field is too long".to_string());
+    }
+    if project.contains(['\0', '\n', '\r']) || prompt.contains('\0') {
+        return Err("invalid job field".to_string());
     }
     if !matches!(catch_up.as_str(), "skip" | "once" | "all") {
         return Err("catch_up is skip, once, or all".to_string());
@@ -981,6 +1052,8 @@ fn job_save_params(params: &Value) -> Result<(SessionId, JobSave), String> {
             rate,
             prompt,
             project,
+            agent,
+            worktree,
             previous,
         },
     ))
@@ -993,6 +1066,77 @@ fn job_id_params(params: &Value) -> Result<(SessionId, String), String> {
         return Err("invalid job id".to_string());
     }
     Ok((session_id, job_id))
+}
+
+fn bot_id_params(params: &Value) -> Result<(SessionId, BotId), String> {
+    let session_id = session_params(params)?;
+    let bot_id = BotId::new(required_str(params, "bot_id")?).map_err(|error| error.to_string())?;
+    Ok((session_id, bot_id))
+}
+
+fn bot_save_params(params: &Value) -> Result<(SessionId, BotConfig), String> {
+    let session_id = session_params(params)?;
+    let raw = params
+        .get("bot")
+        .cloned()
+        .ok_or_else(|| "missing bot".to_string())?;
+    let mut bot: BotConfig = serde_json::from_value(raw).map_err(|error| error.to_string())?;
+    if bot.name.trim().is_empty() || bot.name.len() > 128 || bot.name.contains(['\0', '\n', '\r']) {
+        return Err("invalid bot name".to_string());
+    }
+    if bot.role_prompt.len() > 32_768 || bot.role_prompt.contains('\0') {
+        return Err("invalid bot role prompt".to_string());
+    }
+    if bot.model.len() > 200 || bot.model.contains(['\0', '\n', '\r']) {
+        return Err("invalid bot model".to_string());
+    }
+    if bot.thinking.len() > 16 || bot.thinking.contains(['\0', '\n', '\r']) {
+        return Err("invalid bot thinking".to_string());
+    }
+    bot.profile_id = bot.profile_id.filter(|id| !id.is_empty());
+    if let Some(profile_id) = &bot.profile_id
+        && (profile_id.len() > 128 || profile_id.contains(['\0', '\n', '\r']))
+    {
+        return Err("invalid bot profile".to_string());
+    }
+    if bot.credential_aliases.len() > 32
+        || bot.credential_aliases.iter().any(|alias| {
+            alias.is_empty() || alias.len() > 128 || alias.contains(['\0', '\n', '\r'])
+        })
+    {
+        return Err("invalid bot credential alias".to_string());
+    }
+    bot.project = bot.project.filter(|folder| !folder.is_empty());
+    if let Some(project) = &bot.project
+        && !valid_host_folder(project)
+    {
+        return Err("invalid bot project".to_string());
+    }
+    Ok((session_id, bot))
+}
+
+fn bot_wake_params(params: &Value) -> Result<(SessionId, BotId, Option<String>), String> {
+    let (session_id, bot_id) = bot_id_params(params)?;
+    let prompt = match params.get("prompt") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "invalid prompt".to_string())?
+                .to_string();
+            if text.len() > MAX_FRAME_BYTES || text.contains('\0') {
+                return Err("invalid prompt".to_string());
+            }
+            if text.is_empty() { None } else { Some(text) }
+        }
+    };
+    Ok((session_id, bot_id, prompt))
+}
+
+fn bot_live_view_params(params: &Value) -> Result<(SessionId, BotId, bool), String> {
+    let (session_id, bot_id) = bot_id_params(params)?;
+    let interactive = required_bool(params, "interactive")?;
+    Ok((session_id, bot_id, interactive))
 }
 
 fn service_id_params(params: &Value) -> Result<(SessionId, String), String> {
@@ -1037,14 +1181,14 @@ fn valid_service_id(id: &str) -> bool {
 }
 
 fn decide_params(params: &Value) -> Result<(SessionId, RequestId, Decision), String> {
-    let session_id =
-        SessionId::new(required_str(params, "session_id")?).map_err(|error| error.to_string())?;
+    let session_id = session_params(params)?;
     let request_id =
         RequestId::new(required_str(params, "request_id")?).map_err(|error| error.to_string())?;
     let decision = match required_str(params, "decision")?.as_str() {
         "allow" => Decision::Allow,
+        "allow_always" => Decision::AllowAlways,
         "deny" => Decision::Deny,
-        _ => return Err("decision must be allow or deny".to_string()),
+        _ => return Err("decision must be allow, allow_always, or deny".to_string()),
     };
     Ok((session_id, request_id, decision))
 }
@@ -1057,8 +1201,8 @@ fn reject_params(id: u64, message: String) -> ClientFrame {
     }
 }
 
-fn fs_path_params(params: &Value) -> Result<(SessionId, String), String> {
-    let session_id = session_params(params)?;
+fn fs_path_params(params: &Value) -> Result<(SessionId, String, String), String> {
+    let (session_id, folder) = folder_params(params)?;
     let path = params
         .get("path")
         .and_then(Value::as_str)
@@ -1067,11 +1211,13 @@ fn fs_path_params(params: &Value) -> Result<(SessionId, String), String> {
     if !valid_workspace_path(&path) {
         return Err("invalid workspace path".to_string());
     }
-    Ok((session_id, path))
+    Ok((session_id, folder, path))
 }
 
-fn fs_write_params(params: &Value) -> Result<(SessionId, String, String, Option<String>), String> {
-    let (session_id, path) = fs_path_params(params)?;
+fn fs_write_params(
+    params: &Value,
+) -> Result<(SessionId, String, String, String, Option<String>), String> {
+    let (session_id, folder, path) = fs_path_params(params)?;
     if path.is_empty() {
         return Err("invalid workspace path".to_string());
     }
@@ -1092,7 +1238,7 @@ fn fs_write_params(params: &Value) -> Result<(SessionId, String, String, Option<
             Some(version)
         }
     };
-    Ok((session_id, path, text, expected_version))
+    Ok((session_id, folder, path, text, expected_version))
 }
 
 fn terminal_grid(params: &Value) -> Result<(u16, u16), String> {
@@ -1104,10 +1250,10 @@ fn terminal_grid(params: &Value) -> Result<(u16, u16), String> {
     Ok((cols, rows))
 }
 
-fn terminal_open_params(params: &Value) -> Result<(SessionId, u16, u16), String> {
-    let session_id = session_params(params)?;
+fn terminal_open_params(params: &Value) -> Result<(SessionId, String, u16, u16), String> {
+    let (session_id, folder) = folder_params(params)?;
     let (cols, rows) = terminal_grid(params)?;
-    Ok((session_id, cols, rows))
+    Ok((session_id, folder, cols, rows))
 }
 
 fn terminal_id_params(params: &Value) -> Result<(SessionId, String), String> {
@@ -1145,6 +1291,13 @@ fn required_u16(params: &Value, key: &str) -> Result<u16, String> {
         .and_then(Value::as_u64)
         .ok_or_else(|| format!("missing {key}"))?;
     u16::try_from(value).map_err(|_| format!("invalid {key}"))
+}
+
+fn required_bool(params: &Value, key: &str) -> Result<bool, String> {
+    params
+        .get(key)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("missing {key}"))
 }
 
 fn required_str(params: &Value, key: &str) -> Result<String, String> {
@@ -1212,6 +1365,7 @@ pub fn chmod_socket(path: &std::path::Path) -> Result<(), ProtocolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::BotVmMode;
     use std::io::Cursor;
 
     #[test]
@@ -1233,74 +1387,91 @@ mod tests {
     }
 
     #[test]
-    fn an_open_without_an_id_creates_a_thread() -> Result<(), ProtocolError> {
+    fn open_target_variants_and_folder_validation() -> Result<(), ProtocolError> {
         let frame = decode_client_frame(
-            br#"{"jsonrpc":"2.0","id":3,"method":"session/open","params":{"session_id":"s1"}}"#,
+            br#"{"jsonrpc":"2.0","id":3,"method":"session/open","params":{"session_id":"s1","target":{"kind":"agent"}}}"#,
         );
         match frame {
             ClientFrame::Open {
                 id: 3,
-                thread_id: None,
+                target:
+                    OpenTarget::Agent {
+                        agent: None,
+                        thread_id: None,
+                    },
+                folder: None,
                 ..
-            } => Ok(()),
-            _ => Err(ProtocolError::Message(
-                "open did not create a thread".to_string(),
-            )),
+            } => {}
+            other => {
+                return Err(ProtocolError::Message(format!(
+                    "open did not create an agent thread: {other:?}"
+                )));
+            }
         }
-    }
-
-    #[test]
-    fn an_open_keeps_an_absolute_folder() -> Result<(), ProtocolError> {
         let frame = decode_client_frame(
-            br#"{"jsonrpc":"2.0","id":9,"method":"session/open","params":{"session_id":"s1","folder":"/tmp/proj"}}"#,
+            br#"{"jsonrpc":"2.0","id":4,"method":"session/open","params":{"session_id":"s1","target":{"kind":"bot","bot_id":"qa-1","thread_id":"t-1"},"folder":"/tmp/proj"}}"#,
         );
         match frame {
             ClientFrame::Open {
+                target: OpenTarget::Bot { bot_id, thread_id },
                 folder: Some(folder),
                 ..
-            } if folder == "/tmp/proj" => {}
-            _ => {
-                return Err(ProtocolError::Message(
-                    "open dropped the folder".to_string(),
-                ));
+            } if bot_id.as_str() == "qa-1"
+                && thread_id.as_deref() == Some("t-1")
+                && folder == "/tmp/proj" => {}
+            other => {
+                return Err(ProtocolError::Message(format!(
+                    "open bot failed: {other:?}"
+                )));
             }
         }
         let frame = decode_client_frame(
-            br#"{"jsonrpc":"2.0","id":10,"method":"session/open","params":{"session_id":"s1","folder":"proj"}}"#,
+            br#"{"jsonrpc":"2.0","id":5,"method":"session/open","params":{"session_id":"s1","target":{"kind":"chief"},"folder":"proj"}}"#,
         );
-        match frame {
-            ClientFrame::Reject { .. } => Ok(()),
-            _ => Err(ProtocolError::Message(
+        if !matches!(
+            frame,
+            ClientFrame::Reject {
+                code: CODE_PARAMS,
+                ..
+            }
+        ) {
+            return Err(ProtocolError::Message(
                 "a relative folder was accepted".to_string(),
-            )),
+            ));
         }
+        Ok(())
     }
 
     #[test]
-    fn open_keeps_the_agent_and_set_rejects_a_bad_name() -> Result<(), ProtocolError> {
-        let frame = decode_client_frame(
-            br#"{"jsonrpc":"2.0","id":4,"method":"session/open","params":{"session_id":"s1","agent":"claude-code"}}"#,
-        );
-        match frame {
-            ClientFrame::Open {
-                agent: Some(agent),
-                thread_id: None,
-                ..
-            } if agent == "claude-code" => {}
-            _ => {
-                return Err(ProtocolError::Message("open dropped the agent".to_string()));
-            }
+    fn bot_id_rejects_reserved_and_invalid_names() {
+        for reserved in ["owner", "chief", "mine", "", "Bad", "a_b", "bot:qa"] {
+            assert!(BotId::new(reserved).is_err(), "{reserved} was accepted");
+            let json = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"bot/delete","params":{{"session_id":"s1","bot_id":"{reserved}"}}}}"#
+            );
+            assert!(matches!(
+                decode_client_frame(json.as_bytes()),
+                ClientFrame::Reject {
+                    id: Some(1),
+                    code: CODE_PARAMS,
+                    ..
+                }
+            ));
         }
+        let long = "a".repeat(33);
+        assert!(BotId::new(long).is_err());
+        assert!(BotId::new("researcher-1").is_ok());
+    }
+
+    #[test]
+    fn config_set_rejects_a_bad_agent_name() -> Result<(), ProtocolError> {
         let frame = decode_client_frame(
             br#"{"jsonrpc":"2.0","id":5,"method":"config/get","params":{"session_id":"s1","section":"agents"}}"#,
         );
-        match frame {
-            ClientFrame::ConfigGet { section, .. } if section == "agents" => {}
-            _ => {
-                return Err(ProtocolError::Message(
-                    "config/get did not parse".to_string(),
-                ));
-            }
+        if !matches!(frame, ClientFrame::ConfigGet { section, .. } if section == "agents") {
+            return Err(ProtocolError::Message(
+                "config/get did not parse".to_string(),
+            ));
         }
         let frame = decode_client_frame(
             br#"{"jsonrpc":"2.0","id":6,"method":"config/set","params":{"session_id":"s1","section":"agents","agents":[{"name":"Bad","argv":["harn","acp"]}]}}"#,
@@ -1310,12 +1481,7 @@ mod tests {
                 id: Some(6),
                 code,
                 message,
-            } => {
-                if code != CODE_PARAMS || message != "invalid agent name" {
-                    return Err(ProtocolError::Message(message));
-                }
-                Ok(())
-            }
+            } if code == CODE_PARAMS && message == "invalid agent name" => Ok(()),
             _ => Err(ProtocolError::Message(
                 "config/set accepted a bad name".to_string(),
             )),
@@ -1327,40 +1493,141 @@ mod tests {
         let frame = decode_client_frame(br#"{"jsonrpc":"2.0","id":7,"method":"nope","params":{}}"#);
         match frame {
             ClientFrame::Reject {
-                id: Some(7), code, ..
-            } => {
-                if code != CODE_METHOD {
-                    return Err(ProtocolError::Message(format!("code {code}")));
-                }
-                Ok(())
-            }
+                id: Some(7),
+                code: CODE_METHOD,
+                ..
+            } => Ok(()),
             _ => Err(ProtocolError::Message("the id was dropped".to_string())),
         }
     }
 
     #[test]
-    fn a_workspace_path_cannot_leave_the_folder() -> Result<(), ProtocolError> {
-        let frame = decode_client_frame(
-            br#"{"jsonrpc":"2.0","id":8,"method":"fs/read","params":{"session_id":"s1","path":"../secret"}}"#,
+    fn folder_and_workspace_path_boundaries_hold() -> Result<(), ProtocolError> {
+        let missing_folder = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":8,"method":"fs/read","params":{"session_id":"s1","path":"src/lib.rs"}}"#,
         );
-        match frame {
+        assert!(matches!(
+            missing_folder,
             ClientFrame::Reject {
-                id: Some(8), code, ..
-            } if code == CODE_PARAMS => {}
-            _ => {
-                return Err(ProtocolError::Message(
-                    "a parent path was accepted".to_string(),
-                ));
+                id: Some(8),
+                code: CODE_PARAMS,
+                ..
+            }
+        ));
+        let traversal_folder = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":8,"method":"fs/read","params":{"session_id":"s1","folder":"/tmp/../etc","path":"passwd"}}"#,
+        );
+        assert!(matches!(
+            traversal_folder,
+            ClientFrame::Reject {
+                id: Some(8),
+                code: CODE_PARAMS,
+                ..
+            }
+        ));
+        let traversal_path = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":8,"method":"fs/read","params":{"session_id":"s1","folder":"/tmp/proj","path":"../secret"}}"#,
+        );
+        assert!(matches!(
+            traversal_path,
+            ClientFrame::Reject {
+                id: Some(8),
+                code: CODE_PARAMS,
+                ..
+            }
+        ));
+        let valid_read = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":8,"method":"fs/read","params":{"session_id":"s1","folder":"/tmp/proj","path":"src/lib.rs"}}"#,
+        );
+        if !matches!(
+            valid_read,
+            ClientFrame::FsRead {
+                folder,
+                path,
+                ..
+            } if folder == "/tmp/proj" && path == "src/lib.rs"
+        ) {
+            return Err(ProtocolError::Message("valid fs/read failed".to_string()));
+        }
+        let terminal = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":9,"method":"terminal/open","params":{"session_id":"s1","folder":"/tmp/proj","cols":80,"rows":24}}"#,
+        );
+        if !matches!(terminal, ClientFrame::TerminalOpen { folder, cols: 80, rows: 24, .. } if folder == "/tmp/proj")
+        {
+            return Err(ProtocolError::Message("terminal/open failed".to_string()));
+        }
+        let write = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":10,"method":"terminal/write","params":{"session_id":"s1","terminal_id":"t1","data":"aGk="}}"#,
+        );
+        if !matches!(write, ClientFrame::TerminalWrite { data, .. } if data == b"hi") {
+            return Err(ProtocolError::Message("terminal/write failed".to_string()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_decide_job_and_bot_frames_decode() -> Result<(), ProtocolError> {
+        let cancel = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":11,"method":"session/cancel","params":{"session_id":"s1","target":{"kind":"chief","thread_id":"main"}}}"#,
+        );
+        assert!(matches!(
+            cancel,
+            ClientFrame::Cancel {
+                target: TurnSource::Chief { thread_id },
+                ..
+            } if thread_id == "main"
+        ));
+
+        let decide = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":12,"method":"session/decide","params":{"session_id":"s1","request_id":"r1","decision":"allow_always"}}"#,
+        );
+        assert!(matches!(
+            decide,
+            ClientFrame::Decide {
+                decision: Decision::AllowAlways,
+                ..
+            }
+        ));
+
+        let approvals = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":13,"method":"approval/list","params":{"session_id":"s1"}}"#,
+        );
+        assert!(matches!(
+            approvals,
+            ClientFrame::ApprovalList { id: 13, .. }
+        ));
+
+        let save_job = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":14,"method":"job/save","params":{"session_id":"s1","name":"triage","when":"daily 08:00","catch_up":"once","overlap":"skip","rate":"15m","prompt":"Triage","project":"/tmp/proj","agent":"bot:researcher","worktree":true}}"#,
+        );
+        assert!(matches!(
+            save_job,
+            ClientFrame::JobSave { draft, .. } if draft.agent == "bot:researcher" && draft.worktree
+        ));
+
+        let bad_job = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":15,"method":"job/save","params":{"session_id":"s1","name":"triage","when":"daily 08:00","catch_up":"once","overlap":"skip","rate":"15m","prompt":"Triage","project":"/tmp/proj","agent":"bot:owner","worktree":false}}"#,
+        );
+        assert!(matches!(
+            bad_job,
+            ClientFrame::Reject {
+                code: CODE_PARAMS,
+                ..
+            }
+        ));
+
+        let bot_save = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":16,"method":"bot/save","params":{"session_id":"s1","bot":{"id":"qa-bot","name":"QA Bot","role_prompt":"Test web flows.","vm_mode":"hybrid","model":"gpt-5","thinking":"medium","profile_id":"prof-1","credential_aliases":["github"],"project":"/tmp/proj"}}}"#,
+        );
+        match bot_save {
+            ClientFrame::BotSave { bot, .. }
+                if bot.id.as_str() == "qa-bot" && bot.vm_mode == BotVmMode::Hybrid => {}
+            other => {
+                return Err(ProtocolError::Message(format!(
+                    "bot/save failed: {other:?}"
+                )));
             }
         }
-        let frame = decode_client_frame(
-            br#"{"jsonrpc":"2.0","id":9,"method":"terminal/write","params":{"session_id":"s1","terminal_id":"t1","data":"aGk="}}"#,
-        );
-        match frame {
-            ClientFrame::TerminalWrite { data, .. } if data == b"hi" => Ok(()),
-            _ => Err(ProtocolError::Message(
-                "terminal write did not decode".to_string(),
-            )),
-        }
+        Ok(())
     }
 }

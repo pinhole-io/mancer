@@ -687,10 +687,18 @@ mod tests {
     fn a_tool_ask_shows_its_name() -> Result<(), String> {
         let request = PermissionRequest {
             id: RequestId::new("ask").map_err(|error| error.to_string())?,
+            source: mancer_protocol::RequestSource::Chief {
+                thread_id: "main".to_string(),
+            },
             kind: ToolKind::Execute,
             title: "dispatch: This tool is not in the default read-only set.".to_string(),
             command: None,
             path: None,
+            project: None,
+            resource: None,
+            input: String::new(),
+            expires_unix: None,
+            requires_human: false,
         };
         let label = describe(&request);
         if label != request.title {

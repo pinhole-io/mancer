@@ -1,34 +1,58 @@
-//! Socket accept loop, one session, and the prompt path.
+//! Async multi-client Unix domain socket server, per-connection reader/writer queues,
+//! and background service/automation ticker.
 
-use std::io::{BufReader, ErrorKind};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use mancer_acp::PermissionAsk;
 use mancer_lua::{InMemoryStore, MemoryStore, Runtime};
 use mancer_protocol::{
-    ProtocolError, ServerNotice, cap, chmod_socket, mcp_socket_path, prepare_socket_dir,
-    read_frame, replace_socket,
+    MAX_FRAME_BYTES, ProtocolError, RequestSource, ServerNotice, cap, chmod_socket,
+    mcp_socket_path, prepare_socket_dir, replace_socket,
 };
-use porque::turn::TurnEngine;
+use porque::AppState;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::agents::{self, Roster};
+use crate::bots::BotHost;
+use crate::chief::ChiefHost;
 use crate::jobs::JobHost;
+use crate::mcp::SessionDesk;
 use crate::services::{self, ServiceHost};
 use crate::terminal::TerminalHost;
 use crate::{DaemonError, Settings};
 
-use super::dispatch::*;
-use super::hub::*;
-use super::mcp_sessions::*;
-use super::turn::*;
+use super::approvals::decide_permission;
+use super::dispatch::{dispatch, start_queued_job};
+use super::hub::{CONN_QUEUE_CAP, Hub};
+use super::mcp_sessions::McpSessions;
 
-pub(super) const READ_WAIT: Duration = Duration::from_millis(200);
+const TICK_INTERVAL: Duration = Duration::from_millis(200);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub(super) struct SharedParts {
+    pub(super) hub: Arc<Hub>,
+    pub(super) lua: Arc<Runtime>,
+    pub(super) roster: Arc<Mutex<Roster>>,
+    pub(super) bots: Arc<BotHost>,
+    pub(super) chief: Arc<ChiefHost>,
+    pub(super) memory: Arc<InMemoryStore>,
+    pub(super) porque: Option<Arc<AppState>>,
+    pub(super) services: Arc<ServiceHost>,
+    pub(super) jobs: Arc<JobHost>,
+    pub(super) terminals: Arc<TerminalHost>,
+    pub(super) turn_runtime: Handle,
+}
 
 pub(crate) async fn serve(
     settings: Settings,
@@ -46,16 +70,25 @@ pub(crate) async fn serve(
     result
 }
 
-pub(super) async fn listen(
+async fn listen(
     settings: Settings,
     stop: Arc<AtomicBool>,
     ready: &mut Option<Sender<Result<(), DaemonError>>>,
 ) -> Result<(), DaemonError> {
-    // Bind before Porque. A slow database must not keep the window from opening.
-    let listener = match bind_socket(&settings.socket) {
-        Ok(listener) => listener,
-        Err(error) => return Err(error),
-    };
+    // Bind before Porque so slow DB open does not delay socket readiness.
+    let std_listener = bind_socket(&settings.socket)?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|source| DaemonError::Io {
+            path: settings.socket.clone(),
+            source,
+        })?;
+    let listener = UnixListener::from_std(std_listener).map_err(|source| DaemonError::Io {
+        path: settings.socket.clone(),
+        source,
+    })?;
+
+    let cancel = CancellationToken::new();
     let memory = Arc::new(InMemoryStore::default());
     let porque = crate::porque::open().await;
     let lua = match Runtime::open(
@@ -75,18 +108,28 @@ pub(super) async fn listen(
             return Err(error.into());
         }
     };
+
     let (specs, from_cli) = agents::resolve_specs(&settings.agent, loaded);
     let project = settings.project.clone();
     let titles = Arc::new(crate::titles::Titles::open_home(
         settings.config_dir.as_deref(),
     ));
     let hub = Arc::new(Hub::new(project.clone(), titles));
-    let on_permission = Arc::new({
+    let turn_runtime = Handle::current();
+
+    let on_permission: agents::Decide = Arc::new({
         let lua = Arc::clone(&lua);
         let hub = Arc::clone(&hub);
-        let project = project.clone();
-        move |ask: PermissionAsk| decide_permission(&lua, &hub, &project, ask)
+        let handle = turn_runtime.clone();
+        move |agent_name: &str, thread_id: &str, folder: &Path, ask: PermissionAsk| {
+            let source = RequestSource::Agent {
+                agent: agent_name.to_string(),
+                thread_id: thread_id.to_string(),
+            };
+            decide_permission(&lua, &hub, &handle, source, folder, ask)
+        }
     });
+
     let embedded = specs.is_empty() && !from_cli;
     let specs = if embedded {
         vec![mancer_lua::AgentSpec {
@@ -97,6 +140,7 @@ pub(super) async fn listen(
     } else {
         specs
     };
+
     let mcp = agents::mancer_command(&settings.socket);
     if mcp.is_none() {
         eprintln!("mancerd: mancer-mcp is missing. Agents open without the Mancer server.");
@@ -113,6 +157,7 @@ pub(super) async fn listen(
     tokio::spawn(async move {
         agents::launch_pending(&launching).await;
     });
+
     let supervisor = match services::open(&lua) {
         Ok(supervisor) => supervisor,
         Err(error) => {
@@ -131,22 +176,66 @@ pub(super) async fn listen(
             return Err(DaemonError::Message(error));
         }
     };
+
+    let bots = match BotHost::open(
+        &settings,
+        Arc::clone(&lua),
+        Arc::clone(&hub),
+        porque.clone(),
+        cancel.clone(),
+    )
+    .await
+    {
+        Ok(host) => host,
+        Err(error) => {
+            let _ = std::fs::remove_file(&settings.socket);
+            services.supervisor.shutdown().await;
+            agents::shutdown(&roster).await;
+            return Err(DaemonError::Message(error));
+        }
+    };
+
     let terminals = Arc::new(TerminalHost::new(Arc::clone(&hub)));
-    let turn_runtime = Handle::current();
     let sessions = Arc::new(McpSessions {
         roster: Arc::clone(&roster),
+        bots: Arc::clone(&bots),
+        chief: OnceLock::new(),
         hub: Arc::clone(&hub),
         lua: Arc::clone(&lua),
         memory: Arc::clone(&memory),
         porque: porque.clone(),
         jobs: Arc::clone(&jobs),
         turn_runtime: turn_runtime.clone(),
-        stop: Arc::clone(&stop),
+        cancel: cancel.clone(),
     });
+
+    let chief = match ChiefHost::open(
+        &settings,
+        crate::chief::ChiefDeps {
+            hub: Arc::clone(&hub),
+            lua: Arc::clone(&lua),
+            bots: Arc::clone(&bots),
+            jobs: Arc::clone(&jobs),
+            services: Arc::clone(&services),
+            sessions: Arc::clone(&sessions) as Arc<dyn SessionDesk>,
+            porque: porque.clone(),
+        },
+    ) {
+        Ok(host) => host,
+        Err(error) => {
+            let _ = std::fs::remove_file(&settings.socket);
+            services.supervisor.shutdown().await;
+            agents::shutdown(&roster).await;
+            return Err(DaemonError::Message(error));
+        }
+    };
+    let _ = sessions.chief.set(Arc::clone(&chief));
+
     let mcp_path = mcp_socket_path(&settings.socket);
-    let mcp_thread = match crate::mcp::start(
+    let mcp_task = match crate::mcp::start(
         mcp_path.clone(),
-        Arc::clone(&stop),
+        cancel.clone(),
+        &turn_runtime,
         crate::mcp::McpParts {
             jobs: Arc::clone(&jobs),
             services: Arc::clone(&services),
@@ -155,7 +244,7 @@ pub(super) async fn listen(
             project: project.clone(),
         },
     ) {
-        Ok(thread) => thread,
+        Ok(task) => task,
         Err(error) => {
             let _ = std::fs::remove_file(&settings.socket);
             services.supervisor.shutdown().await;
@@ -163,58 +252,47 @@ pub(super) async fn listen(
             return Err(error);
         }
     };
+
     signal_ready(ready)?;
-    watch_stop(Arc::clone(&stop), settings.socket.clone());
-    let parts = Loop {
-        hub: &hub,
-        lua: &lua,
-        roster: &roster,
-        memory: &memory,
-        porque: &porque,
-        services: &services,
-        jobs: &jobs,
-        terminals: &terminals,
-        turn_runtime: &turn_runtime,
+    watch_stop_signals(Arc::clone(&stop), cancel.clone());
+
+    let shared = SharedParts {
+        hub: Arc::clone(&hub),
+        lua: Arc::clone(&lua),
+        roster: Arc::clone(&roster),
+        bots: Arc::clone(&bots),
+        chief: Arc::clone(&chief),
+        memory: Arc::clone(&memory),
+        porque,
+        services: Arc::clone(&services),
+        jobs: Arc::clone(&jobs),
+        terminals: Arc::clone(&terminals),
+        turn_runtime,
     };
-    let tick_stop = Arc::clone(&stop);
-    let tick_hub = Arc::clone(&hub);
-    let tick_lua = Arc::clone(&lua);
-    let tick_roster = Arc::clone(&roster);
-    let tick_memory = Arc::clone(&memory);
-    let tick_porque = porque.clone();
-    let tick_services = Arc::clone(&services);
-    let tick_jobs = Arc::clone(&jobs);
-    let tick_terminals = Arc::clone(&terminals);
-    let tick_runtime = turn_runtime.clone();
-    let ticker = std::thread::Builder::new()
-        .name("mancer-tick".to_string())
-        .spawn(move || {
-            while !tick_stop.load(Ordering::Relaxed) {
-                std::thread::sleep(READ_WAIT);
-                let parts = Loop {
-                    hub: &tick_hub,
-                    lua: &tick_lua,
-                    roster: &tick_roster,
-                    memory: &tick_memory,
-                    porque: &tick_porque,
-                    services: &tick_services,
-                    jobs: &tick_jobs,
-                    terminals: &tick_terminals,
-                    turn_runtime: &tick_runtime,
-                };
-                publish_services(&parts);
+
+    let ticker_parts = shared.clone();
+    let ticker_cancel = cancel.clone();
+    let ticker = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(TICK_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                () = ticker_cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    publish_services(&ticker_parts).await;
+                }
             }
-        })
-        .map_err(|source| DaemonError::Io {
-            path: PathBuf::from("mancer-tick"),
-            source,
-        })?;
-    accept_loop(&listener, &stop, &parts);
-    terminals.shutdown_all();
-    let _ = ticker.join();
+        }
+    });
+
+    accept_loop(listener, &stop, &cancel, &shared).await;
+
     stop.store(true, Ordering::Relaxed);
-    let _ = UnixStream::connect(&mcp_path);
-    let _ = mcp_thread.join();
+    cancel.cancel();
+    let _ = ticker.await;
+    let _ = mcp_task.await;
+    terminals.shutdown_all();
     let _ = std::fs::remove_file(&mcp_path);
     let _ = std::fs::remove_file(&settings.socket);
     services.supervisor.shutdown().await;
@@ -222,9 +300,7 @@ pub(super) async fn listen(
     Ok(())
 }
 
-pub(super) fn signal_ready(
-    ready: &mut Option<Sender<Result<(), DaemonError>>>,
-) -> Result<(), DaemonError> {
+fn signal_ready(ready: &mut Option<Sender<Result<(), DaemonError>>>) -> Result<(), DaemonError> {
     if let Some(sender) = ready.take() {
         sender
             .send(Ok(()))
@@ -233,16 +309,28 @@ pub(super) fn signal_ready(
     Ok(())
 }
 
-pub(super) fn watch_stop(stop: Arc<AtomicBool>, socket: PathBuf) {
+fn watch_stop_signals(stop: Arc<AtomicBool>, cancel: CancellationToken) {
+    let stop_ctrlc = Arc::clone(&stop);
+    let cancel_ctrlc = cancel.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            stop.store(true, Ordering::Relaxed);
-            let _ = UnixStream::connect(&socket);
+            stop_ctrlc.store(true, Ordering::Relaxed);
+            cancel_ctrlc.cancel();
         }
+    });
+
+    tokio::spawn(async move {
+        while !stop.load(Ordering::Relaxed) {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                () = tokio::time::sleep(Duration::from_millis(40)) => {}
+            }
+        }
+        cancel.cancel();
     });
 }
 
-pub(super) fn bind_socket(path: &Path) -> Result<UnixListener, DaemonError> {
+fn bind_socket(path: &Path) -> Result<StdUnixListener, DaemonError> {
     if let Some(parent) = path.parent() {
         let parent = if parent.as_os_str().is_empty() {
             Path::new(".")
@@ -252,7 +340,7 @@ pub(super) fn bind_socket(path: &Path) -> Result<UnixListener, DaemonError> {
         prepare_socket_dir(parent)?;
     }
     replace_socket(path)?;
-    let listener = UnixListener::bind(path).map_err(|source| DaemonError::Io {
+    let listener = StdUnixListener::bind(path).map_err(|source| DaemonError::Io {
         path: path.to_path_buf(),
         source,
     })?;
@@ -260,119 +348,226 @@ pub(super) fn bind_socket(path: &Path) -> Result<UnixListener, DaemonError> {
     Ok(listener)
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Loop<'a> {
-    pub(super) hub: &'a Arc<Hub>,
-    pub(super) lua: &'a Arc<Runtime>,
-    pub(super) roster: &'a Arc<Mutex<Roster>>,
-    pub(super) memory: &'a Arc<InMemoryStore>,
-    pub(super) porque: &'a Option<Arc<TurnEngine>>,
-    pub(super) services: &'a Arc<ServiceHost>,
-    pub(super) jobs: &'a Arc<JobHost>,
-    pub(super) terminals: &'a Arc<TerminalHost>,
-    pub(super) turn_runtime: &'a Handle,
-}
-
-pub(super) fn accept_loop(listener: &UnixListener, stop: &AtomicBool, parts: &Loop<'_>) {
-    let hub = parts.hub;
-    while !stop.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                serve_stream(stream, stop, parts);
-                parts.terminals.shutdown_all();
-                hub.deny_pending();
-                hub.join_turn();
-            }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(_) => break,
-        }
-    }
-    hub.deny_pending();
-    hub.join_turn();
-}
-
-pub(super) fn serve_stream(stream: UnixStream, stop: &AtomicBool, parts: &Loop<'_>) {
-    let hub = parts.hub;
-    if stream.set_read_timeout(Some(READ_WAIT)).is_err() {
-        return;
-    }
-    let Ok(reader_stream) = stream.try_clone() else {
-        return;
-    };
-    let generation = hub.attach(stream);
-    let mut reader = BufReader::new(reader_stream);
+async fn accept_loop(
+    listener: UnixListener,
+    stop: &AtomicBool,
+    cancel: &CancellationToken,
+    parts: &SharedParts,
+) {
+    let mut conns = JoinSet::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        match read_frame(&mut reader) {
-            Ok(bytes) => dispatch(&bytes, parts),
-            Err(error) if is_timeout(&error) => {}
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            accepted = listener.accept() => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok((stream, _)) = accepted else {
+                    break;
+                };
+                let conn_parts = parts.clone();
+                let conn_cancel = cancel.child_token();
+                conns.spawn(async move {
+                    serve_connection(stream, conn_cancel, conn_parts).await;
+                });
+            }
+        }
+    }
+    conns.abort_all();
+    while conns.join_next().await.is_some() {}
+}
+
+async fn serve_connection(stream: UnixStream, conn_cancel: CancellationToken, parts: SharedParts) {
+    let (read_half, mut write_half) = stream.into_split();
+    let (tx, mut rx) = mpsc::channel::<Arc<[u8]>>(CONN_QUEUE_CAP);
+    let conn_id = parts.hub.attach_conn(tx, conn_cancel.clone());
+
+    let writer_cancel = conn_cancel.clone();
+    let writer = tokio::spawn(async move {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                () = writer_cancel.cancelled() => break,
+                next = rx.recv() => match next {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
+            let timed = tokio::time::timeout(WRITE_TIMEOUT, async {
+                write_half.write_all(&frame).await?;
+                write_half.flush().await
+            })
+            .await;
+            if !matches!(timed, Ok(Ok(()))) {
+                writer_cancel.cancel();
+                break;
+            }
+        }
+    });
+
+    let mut reader = BufReader::new(read_half);
+    loop {
+        let read_res = tokio::select! {
+            biased;
+            () = conn_cancel.cancelled() => break,
+            res = read_frame_async(&mut reader) => res,
+        };
+        match read_res {
+            Ok(bytes) => dispatch(conn_id, &bytes, &parts),
             Err(ProtocolError::Disconnected) => break,
-            Err(ProtocolError::FrameTooLarge) => hub.send_event(ServerNotice::Error {
-                message: cap("the socket frame is larger than 1 MiB"),
-            }),
+            Err(ProtocolError::FrameTooLarge) => {
+                parts.hub.send_event(ServerNotice::Error {
+                    source: None,
+                    message: cap("the socket frame is larger than 1 MiB"),
+                });
+            }
             Err(error) => {
-                hub.send_event(ServerNotice::Error {
+                parts.hub.send_event(ServerNotice::Error {
+                    source: None,
                     message: cap(&error.to_string()),
                 });
                 break;
             }
         }
     }
-    hub.detach(generation);
-}
 
-pub(super) fn is_timeout(error: &ProtocolError) -> bool {
-    match error {
-        ProtocolError::Io { source, .. } => {
-            matches!(source.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
-        }
-        _ => false,
+    conn_cancel.cancel();
+    let _ = writer.await;
+    if let Some(session_id) = parts.hub.detach_conn(conn_id) {
+        parts.terminals.shutdown_session(&session_id);
+        parts.services.stop_session(&session_id);
     }
 }
 
-pub(super) fn publish_services(parts: &Loop<'_>) {
-    let Loop {
-        hub,
-        lua,
-        services,
-        jobs,
-        ..
-    } = *parts;
-    match services::pump(lua, &services.supervisor) {
-        Ok(notices) => {
+async fn read_frame_async<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Vec<u8>, ProtocolError> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|source| ProtocolError::Io {
+                path: PathBuf::from("socket"),
+                source,
+            })?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Err(ProtocolError::Disconnected);
+            }
+            return Err(ProtocolError::Message(
+                "the frame has no newline".to_string(),
+            ));
+        }
+        if let Some(pos) = available.iter().position(|byte| *byte == b'\n') {
+            if buf.len().saturating_add(pos) > MAX_FRAME_BYTES {
+                reader.consume(pos.saturating_add(1));
+                return Err(ProtocolError::FrameTooLarge);
+            }
+            buf.extend_from_slice(&available[..=pos]);
+            reader.consume(pos.saturating_add(1));
+            pop_newline(&mut buf);
+            return Ok(buf);
+        }
+        if buf.len().saturating_add(available.len()) > MAX_FRAME_BYTES {
+            drain_until_newline_async(reader).await?;
+            return Err(ProtocolError::FrameTooLarge);
+        }
+        let count = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(count);
+    }
+}
+
+async fn drain_until_newline_async<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<(), ProtocolError> {
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|source| ProtocolError::Io {
+                path: PathBuf::from("socket"),
+                source,
+            })?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = available.iter().position(|byte| *byte == b'\n') {
+            reader.consume(pos.saturating_add(1));
+            return Ok(());
+        }
+        let count = available.len();
+        reader.consume(count);
+    }
+}
+
+fn pop_newline(buf: &mut Vec<u8>) {
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+}
+
+async fn publish_services(parts: &SharedParts) {
+    let lua = Arc::clone(&parts.lua);
+    let services_host = Arc::clone(&parts.services);
+    let jobs = Arc::clone(&parts.jobs);
+    let hub = Arc::clone(&parts.hub);
+
+    let pumped = tokio::task::spawn_blocking(move || {
+        let svc_res = services::pump(&lua, &services_host.supervisor);
+        if let Ok(notices) = &svc_res {
             for notice in notices {
-                if let ServerNotice::Service { name, state, .. } = &notice
+                if let ServerNotice::Service { name, state, .. } = notice
                     && state == "failed"
                 {
-                    let _ = jobs.emit_crash(lua, name);
+                    let _ = jobs.emit_crash(&lua, name);
                 }
-                let notice = match notice {
-                    ServerNotice::Error { message } => ServerNotice::Error {
-                        message: cap(&message),
-                    },
-                    other => other,
-                };
-                hub.send_event(notice);
             }
         }
-        Err(message) => hub.send_event(ServerNotice::Error {
-            message: cap(&message),
-        }),
-    }
-    match jobs.tick(lua) {
-        Ok(changed) => {
-            for id in changed {
-                hub.send_event(ServerNotice::Job { id });
+        let tick_res = jobs.tick(&lua);
+        (svc_res, tick_res)
+    })
+    .await;
+
+    if let Ok((svc_res, tick_res)) = pumped {
+        match svc_res {
+            Ok(notices) => {
+                for notice in notices {
+                    let notice = match notice {
+                        ServerNotice::Error { source, message } => ServerNotice::Error {
+                            source,
+                            message: cap(&message),
+                        },
+                        other => other,
+                    };
+                    hub.send_event(notice);
+                }
             }
+            Err(message) => hub.send_event(ServerNotice::Error {
+                source: None,
+                message: cap(&message),
+            }),
         }
-        Err(message) => hub.send_event(ServerNotice::Error {
-            message: cap(&message),
-        }),
+        match tick_res {
+            Ok(changed) => {
+                for id in changed {
+                    hub.send_event(ServerNotice::Job { id });
+                }
+            }
+            Err(message) => hub.send_event(ServerNotice::Error {
+                source: None,
+                message: cap(&message),
+            }),
+        }
     }
+
     start_queued_job(parts);
 }

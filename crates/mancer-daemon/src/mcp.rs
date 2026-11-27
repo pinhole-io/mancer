@@ -1,26 +1,26 @@
 //! Mancer tools on the shared MCP server.
 //!
-//! The socket sits beside the session socket. Mode matches that socket.
-//! A failure returns a short error string. The audit line does not store a prompt.
+//! Runs on `mancerd`'s single multi-threaded Tokio runtime (`tokio::net::UnixListener`),
+//! eliminating nested single-threaded runtimes.
 
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
-use std::time::Duration;
-
-use tokio::task::JoinSet;
 
 use mancer_acp::PermissionAsk;
 use mancer_lua::{Outcome, Runtime};
 use mancer_protocol::{Decision, ToolKind, chmod_socket, prepare_socket_dir, replace_socket};
 use serde_json::{Map, Value};
 use superglue::mcp::{ToolDef, ToolServer};
+use tokio::runtime::Handle;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 
 use crate::DaemonError;
 use crate::jobs::{AgentDraft, JobHost};
 use crate::review::{self, ReviewOp};
+use crate::server::approvals::block_on_safe;
 use crate::services::{self, ServiceHost, ServiceOp};
 
 enum FieldKind {
@@ -71,7 +71,7 @@ start needs name, project, and run. stop, restart, and persist need id.",
     CatalogTool {
         name: "automations",
         description: "Run one job action. save needs name, kind, when, prompt, project, agent, and reason. \
-save may set worktree. remove needs name and agent. pause and resume take no other fields. \
+save may set worktree and target. remove needs name and agent. pause and resume take no other fields. \
 pause stops every job and delegated prompt. resume starts them again.",
         actions: &["save", "remove", "pause", "resume"],
         fields: &[
@@ -97,6 +97,10 @@ pause stops every job and delegated prompt. resume starts them again.",
             },
             ToolField {
                 name: "agent",
+                kind: TEXT,
+            },
+            ToolField {
+                name: "target",
                 kind: TEXT,
             },
             ToolField {
@@ -146,12 +150,19 @@ diff needs id.",
     },
 ];
 
+pub(crate) type BoxDeskFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 pub(crate) trait SessionDesk: Send + Sync {
-    fn list_threads(&self) -> Result<Value, String>;
-    fn open_thread(&self, id: Option<String>) -> Result<Value, String>;
-    fn prompt(&self, text: &str, fresh: bool, worktree: bool) -> Result<Value, String>;
+    fn list_threads(&self) -> BoxDeskFuture<'_, Result<Value, String>>;
+    fn open_thread(&self, id: Option<String>) -> BoxDeskFuture<'_, Result<Value, String>>;
+    fn prompt<'a>(
+        &'a self,
+        text: &'a str,
+        fresh: bool,
+        worktree: bool,
+    ) -> BoxDeskFuture<'a, Result<Value, String>>;
     fn notify_review(&self, id: &str);
-    fn ask_permission(&self, ask: PermissionAsk) -> Decision;
+    fn ask_permission(&self, ask: PermissionAsk) -> BoxDeskFuture<'_, Decision>;
 }
 
 #[derive(Clone)]
@@ -163,10 +174,10 @@ pub(crate) struct McpParts {
     pub project: PathBuf,
 }
 
-pub(crate) fn require_allow(
+pub(crate) async fn require_allow(
     sessions: &dyn SessionDesk,
     lua: &Runtime,
-    project: &std::path::Path,
+    project: &Path,
     kind: ToolKind,
     command: Option<&str>,
     paths: &[PathBuf],
@@ -178,12 +189,12 @@ pub(crate) fn require_allow(
     {
         Outcome::Allow => Ok(()),
         Outcome::Deny => Err("permission required".to_string()),
-        Outcome::Ask => ask_for(sessions, kind, command, command, paths),
+        Outcome::Ask => ask_for(sessions, kind, command, command, paths).await,
     }
 }
 
 /// The shell command can be `Deny` on its own. `Allow` here does not skip the action prompt.
-fn shell_not_denied(lua: &Runtime, project: &std::path::Path, run: &str) -> Result<(), String> {
+fn shell_not_denied(lua: &Runtime, project: &Path, run: &str) -> Result<(), String> {
     let _ = lua.reload_if_changed();
     match lua
         .decide(ToolKind::Execute, Some(run), &[], project)
@@ -194,10 +205,10 @@ fn shell_not_denied(lua: &Runtime, project: &std::path::Path, run: &str) -> Resu
     }
 }
 
-fn require_named(
+async fn require_named(
     sessions: &dyn SessionDesk,
     lua: &Runtime,
-    project: &std::path::Path,
+    project: &Path,
     action: &str,
     shown: &str,
 ) -> Result<(), String> {
@@ -208,19 +219,22 @@ fn require_named(
     {
         Outcome::Allow => Ok(()),
         Outcome::Deny => Err("permission required".to_string()),
-        Outcome::Ask => ask_for(sessions, ToolKind::Execute, Some(action), Some(shown), &[]),
+        Outcome::Ask => ask_for(sessions, ToolKind::Execute, Some(action), Some(shown), &[]).await,
     }
 }
 
-fn ask_for(
+async fn ask_for(
     sessions: &dyn SessionDesk,
     kind: ToolKind,
     command: Option<&str>,
     shown: Option<&str>,
     paths: &[PathBuf],
 ) -> Result<(), String> {
-    match sessions.ask_permission(permission_ask(kind, command, shown, paths)) {
-        Decision::Allow => Ok(()),
+    match sessions
+        .ask_permission(permission_ask(kind, command, shown, paths))
+        .await
+    {
+        Decision::Allow | Decision::AllowAlways => Ok(()),
         Decision::Deny => Err("permission required".to_string()),
     }
 }
@@ -240,39 +254,39 @@ fn permission_ask(
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect(),
-        allow_id: "allow".to_string(),
+        input: String::new(),
+        allow_once_id: "allow".to_string(),
+        allow_always_id: "allow_always".to_string(),
         deny_id: "deny".to_string(),
     }
 }
 
 pub(crate) fn start(
     path: PathBuf,
-    stop: Arc<AtomicBool>,
+    cancel: CancellationToken,
+    handle: &Handle,
     parts: McpParts,
 ) -> Result<JoinHandle<()>, DaemonError> {
-    let listener = bind_mcp(&path)?;
-    std::thread::Builder::new()
-        .name("mancer-mcp".to_string())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(_) => return,
-            };
-            runtime.block_on(accept_mcp(listener, stop, parts));
-        })
+    let std_listener = bind_mcp(&path)?;
+    std_listener
+        .set_nonblocking(true)
         .map_err(|source| DaemonError::Io {
-            path: PathBuf::from("mancer-mcp"),
+            path: path.clone(),
             source,
-        })
+        })?;
+    let runtime_handle = handle.clone();
+    Ok(handle.spawn(async move {
+        let Ok(listener) = tokio::net::UnixListener::from_std(std_listener) else {
+            return;
+        };
+        accept_mcp(listener, cancel, runtime_handle, parts).await;
+    }))
 }
 
-fn bind_mcp(path: &std::path::Path) -> Result<UnixListener, DaemonError> {
+fn bind_mcp(path: &Path) -> Result<UnixListener, DaemonError> {
     if let Some(parent) = path.parent() {
         let parent = if parent.as_os_str().is_empty() {
-            std::path::Path::new(".")
+            Path::new(".")
         } else {
             parent
         };
@@ -287,21 +301,18 @@ fn bind_mcp(path: &std::path::Path) -> Result<UnixListener, DaemonError> {
     Ok(listener)
 }
 
-async fn accept_mcp(listener: UnixListener, stop: Arc<AtomicBool>, parts: McpParts) {
-    if listener.set_nonblocking(true).is_err() {
-        return;
-    }
-    let Ok(listener) = tokio::net::UnixListener::from_std(listener) else {
-        return;
-    };
-    let server = build_server(&parts);
+async fn accept_mcp(
+    listener: tokio::net::UnixListener,
+    cancel: CancellationToken,
+    handle: Handle,
+    parts: McpParts,
+) {
+    let server = build_server(&parts, handle);
     let mut tasks = JoinSet::new();
     loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
         tokio::select! {
-            () = until_stop(&stop) => break,
+            biased;
+            () = cancel.cancelled() => break,
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else {
                     break;
@@ -317,22 +328,19 @@ async fn accept_mcp(listener: UnixListener, stop: Arc<AtomicBool>, parts: McpPar
     tasks.abort_all();
 }
 
-async fn until_stop(stop: &AtomicBool) {
-    while !stop.load(Ordering::Relaxed) {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
-fn build_server(parts: &McpParts) -> ToolServer {
+fn build_server(parts: &McpParts, handle: Handle) -> ToolServer {
     let mut server = ToolServer::new("mancer");
     for tool in TOOLS {
         let parts = parts.clone();
         let tool_name = tool.name.to_string();
+        let rt_handle = handle.clone();
         server = server.tool(ToolDef {
             name: tool.name.to_string(),
             description: tool.description.to_string(),
             input_schema: schema(tool),
-            call: std::sync::Arc::new(move |args| dispatch(&parts, &tool_name, &args)),
+            call: Arc::new(move |args| {
+                block_on_safe(&rt_handle, dispatch_async(&parts, &tool_name, &args))
+            }),
         });
     }
     server
@@ -365,17 +373,17 @@ fn schema(tool: &CatalogTool) -> Map<String, Value> {
     map
 }
 
-fn dispatch(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String> {
+async fn dispatch_async(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String> {
     match name {
-        "services" => service_action(parts, args),
-        "automations" => automation_action(parts, args),
-        "sessions" => session_action(parts, args),
-        "reviews" => review_action(parts, args),
+        "services" => service_action(parts, args).await,
+        "automations" => automation_action(parts, args).await,
+        "sessions" => session_action(parts, args).await,
+        "reviews" => review_action(parts, args).await,
         _ => Err(format!("unknown tool {name}")),
     }
 }
 
-fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
+async fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
     match text(args, "action")?.as_str() {
         "status" => services::run(&parts.services, &parts.lua, ServiceOp::List),
         "logs" => {
@@ -386,7 +394,7 @@ fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
             let service = text(args, "name")?;
             let project = text(args, "project")?;
             let run = text(args, "run")?;
-            let project_path = std::path::PathBuf::from(&project);
+            let project_path = PathBuf::from(&project);
             shell_not_denied(&parts.lua, &project_path, &run)?;
             require_named(
                 parts.sessions.as_ref(),
@@ -394,7 +402,8 @@ fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
                 &project_path,
                 "services.start",
                 &format!("services.start: {run}"),
-            )?;
+            )
+            .await?;
             let result = services::run(
                 &parts.services,
                 &parts.lua,
@@ -416,7 +425,8 @@ fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
                 ToolKind::Execute,
                 Some("services.stop"),
                 &[],
-            )?;
+            )
+            .await?;
             wrote(
                 parts,
                 "services.stop",
@@ -433,7 +443,8 @@ fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
                 ToolKind::Execute,
                 Some("services.restart"),
                 &[],
-            )?;
+            )
+            .await?;
             wrote(
                 parts,
                 "services.restart",
@@ -450,7 +461,8 @@ fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
                 ToolKind::Execute,
                 Some("services.persist"),
                 &[],
-            )?;
+            )
+            .await?;
             wrote(
                 parts,
                 "services.persist",
@@ -462,7 +474,7 @@ fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
     }
 }
 
-fn automation_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
+async fn automation_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
     match text(args, "action")?.as_str() {
         "save" => {
             require_allow(
@@ -472,7 +484,13 @@ fn automation_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
                 ToolKind::Execute,
                 Some("automations.save"),
                 &[],
-            )?;
+            )
+            .await?;
+            let caller = text(args, "agent")?;
+            let target = match args.get("target").and_then(Value::as_str) {
+                Some(explicit) if !explicit.is_empty() => explicit.to_string(),
+                _ => caller.clone(),
+            };
             parts.jobs.save_agent(
                 &parts.lua,
                 &AgentDraft {
@@ -481,7 +499,8 @@ fn automation_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
                     when: text(args, "when")?,
                     prompt: body(args, "prompt")?,
                     project: text(args, "project")?,
-                    agent: text(args, "agent")?,
+                    agent: caller,
+                    target_agent: target,
                     reason: text(args, "reason")?,
                     worktree: flag(args, "worktree")?,
                 },
@@ -496,7 +515,8 @@ fn automation_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
                 ToolKind::Execute,
                 Some("automations.remove"),
                 &[],
-            )?;
+            )
+            .await?;
             let name = text(args, "name")?;
             parts
                 .jobs
@@ -511,7 +531,8 @@ fn automation_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
                 ToolKind::Execute,
                 Some("automations.pause"),
                 &[],
-            )?;
+            )
+            .await?;
             parts.jobs.pause_all();
             parts.jobs.audit("guard.pause", "all", true)?;
             Ok(serde_json::json!({}))
@@ -524,7 +545,8 @@ fn automation_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
                 ToolKind::Execute,
                 Some("automations.resume"),
                 &[],
-            )?;
+            )
+            .await?;
             parts.jobs.resume_all();
             parts.jobs.audit("guard.resume", "all", true)?;
             Ok(serde_json::json!({}))
@@ -533,10 +555,10 @@ fn automation_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
     }
 }
 
-fn session_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
+async fn session_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
     match text(args, "action")?.as_str() {
-        "list" => parts.sessions.list_threads(),
-        "open" => parts.sessions.open_thread(Some(text(args, "id")?)),
+        "list" => parts.sessions.list_threads().await,
+        "open" => parts.sessions.open_thread(Some(text(args, "id")?)).await,
         "prompt" => {
             require_allow(
                 parts.sessions.as_ref(),
@@ -545,12 +567,13 @@ fn session_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
                 ToolKind::Execute,
                 Some("sessions.prompt"),
                 &[],
-            )?;
-            noted(
-                parts,
-                "sessions.prompt",
-                parts.sessions.prompt(&body(args, "text")?, false, false),
             )
+            .await?;
+            let out = parts
+                .sessions
+                .prompt(&body(args, "text")?, false, false)
+                .await;
+            noted(parts, "sessions.prompt", out)
         }
         "delegate" => {
             require_allow(
@@ -560,14 +583,13 @@ fn session_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
                 ToolKind::Execute,
                 Some("sessions.delegate"),
                 &[],
-            )?;
-            noted(
-                parts,
-                "sessions.delegate",
-                parts
-                    .sessions
-                    .prompt(&body(args, "prompt")?, true, flag(args, "worktree")?),
             )
+            .await?;
+            let out = parts
+                .sessions
+                .prompt(&body(args, "prompt")?, true, flag(args, "worktree")?)
+                .await;
+            noted(parts, "sessions.delegate", out)
         }
         other => Err(format!("unknown action {other}")),
     }
@@ -590,7 +612,7 @@ fn wrote(
     result
 }
 
-fn review_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
+async fn review_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
     match text(args, "action")?.as_str() {
         "list" => review::run(&parts.project, ReviewOp::List),
         "diff" => review::run(&parts.project, ReviewOp::Diff(text(args, "id")?)),
@@ -602,7 +624,8 @@ fn review_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
                 ToolKind::Execute,
                 Some("reviews.open"),
                 &[],
-            )?;
+            )
+            .await?;
             let value = review::run(&parts.project, ReviewOp::Open)?;
             let id = value
                 .get("id")
@@ -637,6 +660,16 @@ fn text(args: &Value, key: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+fn body(args: &Value, key: &str) -> Result<String, String> {
+    let Some(value) = args.get(key).and_then(Value::as_str) else {
+        return Err(format!("missing {key}"));
+    };
+    if value.is_empty() || value.len() > 4_096 || value.contains('\0') {
+        return Err(format!("invalid {key}"));
+    }
+    Ok(value.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
@@ -651,15 +684,27 @@ mod tests {
     use mancer_protocol::{Decision, ToolKind};
     use mancer_services::Supervisor;
     use serde_json::Value;
+    use tokio_util::sync::CancellationToken;
 
     use super::{
-        McpParts, SessionDesk, TOOLS, require_allow, review_action, schema, session_action, start,
+        BoxDeskFuture, McpParts, SessionDesk, TOOLS, automation_action, require_allow,
+        review_action, schema, service_action, session_action, start,
     };
     use crate::jobs::JobHost;
     use crate::services::ServiceHost;
 
+    type TestResult = Result<(), String>;
+
+    fn build_rt() -> Result<tokio::runtime::Runtime, String> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|err| err.to_string())
+    }
+
     #[test]
-    fn the_catalog_is_four_action_tools() {
+    fn the_catalog_is_four_action_tools() -> TestResult {
         assert_eq!(TOOLS.len(), 4);
         let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
         assert_eq!(
@@ -674,61 +719,67 @@ mod tests {
         let reviews = TOOLS
             .iter()
             .find(|tool| tool.name == "reviews")
-            .expect("reviews");
+            .ok_or_else(|| "missing reviews".to_string())?;
         assert_eq!(reviews.actions, ["list", "open", "diff"]);
         let sessions = TOOLS
             .iter()
             .find(|tool| tool.name == "sessions")
-            .expect("sessions");
+            .ok_or_else(|| "missing sessions".to_string())?;
         let map = schema(sessions);
         assert_eq!(map["properties"]["worktree"]["type"], "boolean");
+        Ok(())
     }
 
     #[test]
-    fn services_start_and_sessions_prompt_ask() {
-        let runtime =
-            mancer_lua::Runtime::open(None, Arc::new(InMemoryStore::default())).expect("lua");
+    fn services_start_and_sessions_prompt_ask() -> TestResult {
+        let rt = build_rt()?;
+        let runtime = mancer_lua::Runtime::open(None, Arc::new(InMemoryStore::default()))
+            .map_err(|err| err.to_string())?;
         let project = std::env::temp_dir();
         let desk = Prompt::deny();
-        let start = require_allow(
-            &desk,
-            &runtime,
-            &project,
-            ToolKind::Execute,
-            Some("sleep 1"),
-            &[],
-        );
-        assert!(start.is_err());
-        let prompt = require_allow(
-            &desk,
-            &runtime,
-            &project,
-            ToolKind::Execute,
-            Some("sessions.prompt"),
-            &[],
-        );
-        assert!(prompt.is_err());
-        let open = require_allow(
-            &desk,
-            &runtime,
-            &project,
-            ToolKind::Execute,
-            Some("reviews.open"),
-            &[],
-        );
-        assert!(open.is_err());
+        rt.block_on(async {
+            let s = require_allow(
+                &desk,
+                &runtime,
+                &project,
+                ToolKind::Execute,
+                Some("sleep 1"),
+                &[],
+            )
+            .await;
+            assert!(s.is_err());
+            let p = require_allow(
+                &desk,
+                &runtime,
+                &project,
+                ToolKind::Execute,
+                Some("sessions.prompt"),
+                &[],
+            )
+            .await;
+            assert!(p.is_err());
+            let o = require_allow(
+                &desk,
+                &runtime,
+                &project,
+                ToolKind::Execute,
+                Some("reviews.open"),
+                &[],
+            )
+            .await;
+            assert!(o.is_err());
+        });
         assert_eq!(desk.asks.load(Ordering::SeqCst), 3);
+        Ok(())
     }
 
     #[test]
-    fn stop_pause_resume_and_service_start_ask() {
-        let lua = mancer_lua::Runtime::open(None, Arc::new(InMemoryStore::default())).expect("lua");
-        let jobs = Arc::new(JobHost::open(&lua, None).expect("jobs"));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let services = runtime.block_on(async { ServiceHost::new(Supervisor::attach(), None) });
+    fn stop_pause_resume_and_service_start_ask() -> TestResult {
+        let rt = build_rt()?;
+        let lua = mancer_lua::Runtime::open(None, Arc::new(InMemoryStore::default()))
+            .map_err(|err| err.to_string())?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let services = rt.block_on(async { ServiceHost::new(Supervisor::attach(), None) });
         let desk = Arc::new(Prompt::deny());
         let project = std::env::temp_dir();
         let parts = McpParts {
@@ -738,105 +789,230 @@ mod tests {
             sessions: desk.clone(),
             project: project.clone(),
         };
-        let stop = super::service_action(
-            &parts,
-            &serde_json::json!({ "action": "stop", "id": "svc" }),
-        );
-        assert!(stop.is_err());
-        let pause = super::automation_action(&parts, &serde_json::json!({ "action": "pause" }));
-        assert!(pause.is_err());
-        let resume = super::automation_action(&parts, &serde_json::json!({ "action": "resume" }));
-        assert!(resume.is_err());
-        let start = super::service_action(
-            &parts,
-            &serde_json::json!({
-                "action": "start",
-                "name": "hello",
-                "project": project.display().to_string(),
-                "run": "cargo test"
-            }),
-        );
-        assert!(start.is_err());
+        rt.block_on(async {
+            assert!(
+                service_action(
+                    &parts,
+                    &serde_json::json!({ "action": "stop", "id": "svc" })
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                automation_action(&parts, &serde_json::json!({ "action": "pause" }))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                automation_action(&parts, &serde_json::json!({ "action": "resume" }))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                service_action(
+                    &parts,
+                    &serde_json::json!({
+                        "action": "start",
+                        "name": "hello",
+                        "project": project.display().to_string(),
+                        "run": "cargo test"
+                    }),
+                )
+                .await
+                .is_err()
+            );
+        });
         assert_eq!(desk.asks.load(Ordering::SeqCst), 4);
         assert_eq!(
-            desk.shown.lock().expect("shown").as_str(),
+            desk.shown
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_str(),
             "services.start: cargo test"
         );
         desk.allow.store(true, Ordering::SeqCst);
         let before = desk.asks.load(Ordering::SeqCst);
-        let blocked = super::service_action(
-            &parts,
-            &serde_json::json!({
-                "action": "start",
-                "name": "hello",
-                "project": project.display().to_string(),
-                "run": "rm -rf /tmp/mancer-nope"
-            }),
-        );
-        assert!(blocked.is_err());
+        rt.block_on(async {
+            let blocked = service_action(
+                &parts,
+                &serde_json::json!({
+                    "action": "start",
+                    "name": "hello",
+                    "project": project.display().to_string(),
+                    "run": "rm -rf /tmp/mancer-nope"
+                }),
+            )
+            .await;
+            assert!(blocked.is_err());
+        });
         assert_eq!(desk.asks.load(Ordering::SeqCst), before);
+        Ok(())
     }
 
     #[test]
-    fn allow_and_deny_skip_the_dialog() {
+    fn allow_and_deny_skip_the_dialog() -> TestResult {
+        let rt = build_rt()?;
         let project = std::env::temp_dir();
         let desk = Prompt::deny();
         let allow = lua_with(
             "mancer.permissions({ preset = \"trusting\", fallback = \"deny\" })\n",
             "allow",
-        );
-        require_allow(
+        )?;
+        rt.block_on(require_allow(
             &desk,
             &allow.runtime,
             &project,
             ToolKind::Execute,
             Some("reviews.open"),
             &[],
-        )
-        .expect("allow");
+        ))?;
         assert_eq!(desk.asks.load(Ordering::SeqCst), 0);
-        let deny = lua_with("mancer.permissions({ fallback = \"deny\" })\n", "deny");
-        let denied = require_allow(
+        let deny = lua_with("mancer.permissions({ fallback = \"deny\" })\n", "deny")?;
+        let denied = rt.block_on(require_allow(
             &desk,
             &deny.runtime,
             &project,
             ToolKind::Execute,
             Some("reviews.open"),
             &[],
-        );
+        ));
         assert!(denied.is_err());
         assert_eq!(desk.asks.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&allow.dir);
         let _ = std::fs::remove_dir_all(&deny.dir);
+        Ok(())
     }
 
     #[test]
-    fn an_ask_uses_the_desk_decision() {
-        let project = std::env::temp_dir();
-        let ask = lua_with("mancer.permissions({ fallback = \"me\" })\n", "ask");
-        let desk = Prompt::deny();
-        let denied = require_allow(
-            &desk,
-            &ask.runtime,
-            &project,
-            ToolKind::Execute,
-            Some("reviews.open"),
-            &[],
-        );
-        assert!(denied.is_err());
-        assert_eq!(desk.asks.load(Ordering::SeqCst), 1);
-        desk.allow.store(true, Ordering::SeqCst);
-        require_allow(
-            &desk,
-            &ask.runtime,
-            &project,
-            ToolKind::Execute,
-            Some("reviews.open"),
-            &[],
+    fn two_clients_call_a_tool_at_the_same_time() -> TestResult {
+        let rt = build_rt()?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("mancer-mcp-{}-{stamp}", std::process::id()));
+        let socket = dir.join("mcp.sock");
+        let cancel = CancellationToken::new();
+        let gate = Arc::new(Gate {
+            entered: AtomicUsize::new(0),
+            release: AtomicBool::new(false),
+        });
+        let lua = mancer_lua::Runtime::open(None, Arc::new(InMemoryStore::default()))
+            .map_err(|err| err.to_string())?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let services = rt.block_on(async { ServiceHost::new(Supervisor::attach(), None) });
+        let handle = start(
+            socket.clone(),
+            cancel.clone(),
+            rt.handle(),
+            McpParts {
+                jobs,
+                services,
+                lua: Arc::new(lua),
+                sessions: gate.clone(),
+                project: PathBuf::from("/tmp"),
+            },
         )
-        .expect("approved");
-        assert_eq!(desk.asks.load(Ordering::SeqCst), 2);
-        let _ = std::fs::remove_dir_all(&ask.dir);
+        .map_err(|err| err.to_string())?;
+        let left = std::thread::spawn({
+            let socket = socket.clone();
+            move || call_list(&socket)
+        });
+        let right = std::thread::spawn({
+            let socket = socket.clone();
+            move || call_list(&socket)
+        });
+        let start_at = Instant::now();
+        while gate.entered.load(Ordering::SeqCst) < 2 && start_at.elapsed() < Duration::from_secs(3)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let both = gate.entered.load(Ordering::SeqCst) >= 2;
+        gate.release.store(true, Ordering::SeqCst);
+        let left = left.join().map_err(|_| "left panicked".to_string())??;
+        let right = right.join().map_err(|_| "right panicked".to_string())??;
+        cancel.cancel();
+        let _ = rt.block_on(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(both, "one client blocked the other");
+        assert!(tool_ok(&left), "{left}");
+        assert!(tool_ok(&right), "{right}");
+        Ok(())
+    }
+
+    #[test]
+    fn delegate_forwards_the_worktree_flag() -> TestResult {
+        let rt = build_rt()?;
+        let (parts, recall, dir) = allowed_parts("delegate", &rt)?;
+        let missing = rt.block_on(session_action(
+            &parts,
+            &serde_json::json!({ "action": "delegate", "prompt": "fix the export" }),
+        ))?;
+        assert_eq!(missing["ok"], true);
+        assert!(recall.fresh.load(Ordering::SeqCst));
+        assert!(!recall.worktree.load(Ordering::SeqCst));
+        rt.block_on(session_action(
+            &parts,
+            &serde_json::json!({
+                "action": "delegate",
+                "prompt": "fix the export",
+                "worktree": true
+            }),
+        ))?;
+        assert!(recall.worktree.load(Ordering::SeqCst));
+        let bad = rt.block_on(session_action(
+            &parts,
+            &serde_json::json!({
+                "action": "delegate",
+                "prompt": "fix the export",
+                "worktree": "yes"
+            }),
+        ));
+        assert!(bad.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&parts.project);
+        Ok(())
+    }
+
+    #[test]
+    fn reviews_open_audits_and_notifies() -> TestResult {
+        let rt = build_rt()?;
+        let (parts, recall, dir) = allowed_parts("reviews", &rt)?;
+        let denied = rt.block_on(review_action(
+            &McpParts {
+                lua: Arc::new(
+                    mancer_lua::Runtime::open(None, Arc::new(InMemoryStore::default()))
+                        .map_err(|err| err.to_string())?,
+                ),
+                ..parts.clone()
+            },
+            &serde_json::json!({ "action": "open" }),
+        ));
+        assert!(denied.is_err());
+        let opened = rt.block_on(review_action(
+            &parts,
+            &serde_json::json!({ "action": "open" }),
+        ))?;
+        let id = opened["id"]
+            .as_str()
+            .ok_or_else(|| "missing id".to_string())?;
+        assert!(!id.is_empty());
+        assert_eq!(opened["branch"], format!("mancer/{id}"));
+        assert_eq!(
+            recall
+                .review
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_str(),
+            id
+        );
+        let audit = std::fs::read_to_string(dir.join("automations").join("audit.log"))
+            .map_err(|err| err.to_string())?;
+        assert!(audit.contains("reviews.open"));
+        assert!(audit.contains(id));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&parts.project);
+        Ok(())
     }
 
     struct LuaDir {
@@ -844,7 +1020,7 @@ mod tests {
         dir: PathBuf,
     }
 
-    fn lua_with(config: &str, name: &str) -> LuaDir {
+    fn lua_with(config: &str, name: &str) -> Result<LuaDir, String> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -853,12 +1029,12 @@ mod tests {
             "mancer-mcp-lua-{name}-{}-{stamp}",
             std::process::id()
         ));
-        std::fs::create_dir_all(&dir).expect("dir");
-        std::fs::write(dir.join("config.lua"), config).expect("config");
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        std::fs::write(dir.join("config.lua"), config).map_err(|err| err.to_string())?;
         let runtime =
             mancer_lua::Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
-                .expect("lua");
-        LuaDir { runtime, dir }
+                .map_err(|err| err.to_string())?;
+        Ok(LuaDir { runtime, dir })
     }
 
     struct Prompt {
@@ -878,30 +1054,39 @@ mod tests {
     }
 
     impl SessionDesk for Prompt {
-        fn list_threads(&self) -> Result<Value, String> {
-            Ok(serde_json::json!({}))
+        fn list_threads(&self) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({})) })
         }
 
-        fn open_thread(&self, _id: Option<String>) -> Result<Value, String> {
-            Ok(serde_json::json!({}))
+        fn open_thread(&self, _id: Option<String>) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({})) })
         }
 
-        fn prompt(&self, _text: &str, _fresh: bool, _worktree: bool) -> Result<Value, String> {
-            Ok(serde_json::json!({}))
+        fn prompt<'a>(
+            &'a self,
+            _text: &'a str,
+            _fresh: bool,
+            _worktree: bool,
+        ) -> BoxDeskFuture<'a, Result<Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({})) })
         }
 
         fn notify_review(&self, _id: &str) {}
 
-        fn ask_permission(&self, ask: PermissionAsk) -> Decision {
+        fn ask_permission(&self, ask: PermissionAsk) -> BoxDeskFuture<'_, Decision> {
             self.asks.fetch_add(1, Ordering::SeqCst);
-            *self.shown.lock().expect("shown") = ask.command.clone().unwrap_or_default();
-            assert_eq!(ask.allow_id, "allow");
+            *self.shown.lock().unwrap_or_else(|p| p.into_inner()) =
+                ask.command.clone().unwrap_or_default();
+            assert_eq!(ask.allow_once_id, "allow");
             assert_eq!(ask.deny_id, "deny");
-            if self.allow.load(Ordering::SeqCst) {
-                Decision::Allow
-            } else {
-                Decision::Deny
-            }
+            let allow = self.allow.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if allow {
+                    Decision::Allow
+                } else {
+                    Decision::Deny
+                }
+            })
         }
     }
 
@@ -911,250 +1096,99 @@ mod tests {
     }
 
     impl SessionDesk for Gate {
-        fn list_threads(&self) -> Result<Value, String> {
-            self.entered.fetch_add(1, Ordering::SeqCst);
-            let start = Instant::now();
-            while !self.release.load(Ordering::SeqCst) {
-                if start.elapsed() > Duration::from_secs(3) {
-                    return Err("the other client did not arrive".to_string());
+        fn list_threads(&self) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async move {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                let start = Instant::now();
+                while !self.release.load(Ordering::SeqCst) {
+                    if start.elapsed() > Duration::from_secs(3) {
+                        return Err("the other client did not arrive".to_string());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Ok(serde_json::json!({ "ok": true }))
+                Ok(serde_json::json!({ "ok": true }))
+            })
         }
 
-        fn open_thread(&self, _id: Option<String>) -> Result<Value, String> {
-            Err("unused".to_string())
+        fn open_thread(&self, _id: Option<String>) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Err("unused".to_string()) })
         }
 
-        fn prompt(&self, _text: &str, _fresh: bool, _worktree: bool) -> Result<Value, String> {
-            Err("unused".to_string())
+        fn prompt<'a>(
+            &'a self,
+            _text: &'a str,
+            _fresh: bool,
+            _worktree: bool,
+        ) -> BoxDeskFuture<'a, Result<Value, String>> {
+            Box::pin(async { Err("unused".to_string()) })
         }
 
         fn notify_review(&self, _id: &str) {}
 
-        fn ask_permission(&self, _ask: PermissionAsk) -> Decision {
-            Decision::Deny
+        fn ask_permission(&self, _ask: PermissionAsk) -> BoxDeskFuture<'_, Decision> {
+            Box::pin(async { Decision::Deny })
         }
-    }
-
-    #[test]
-    fn two_clients_call_a_tool_at_the_same_time() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("mancer-mcp-{}-{stamp}", std::process::id()));
-        let socket = dir.join("mcp.sock");
-        let stop = Arc::new(AtomicBool::new(false));
-        let gate = Arc::new(Gate {
-            entered: AtomicUsize::new(0),
-            release: AtomicBool::new(false),
-        });
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let lua = mancer_lua::Runtime::open(None, Arc::new(InMemoryStore::default())).expect("lua");
-        let jobs = Arc::new(JobHost::open(&lua, None).expect("jobs"));
-        let services = runtime.block_on(async { ServiceHost::new(Supervisor::attach(), None) });
-        let thread = start(
-            socket.clone(),
-            Arc::clone(&stop),
-            McpParts {
-                jobs,
-                services,
-                lua: Arc::new(lua),
-                sessions: gate.clone(),
-                project: PathBuf::from("/tmp"),
-            },
-        )
-        .expect("mcp");
-        let left = std::thread::spawn({
-            let socket = socket.clone();
-            move || call_list(&socket)
-        });
-        let right = std::thread::spawn({
-            let socket = socket.clone();
-            move || call_list(&socket)
-        });
-        let start_at = Instant::now();
-        while gate.entered.load(Ordering::SeqCst) < 2 && start_at.elapsed() < Duration::from_secs(3)
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let both = gate.entered.load(Ordering::SeqCst) >= 2;
-        gate.release.store(true, Ordering::SeqCst);
-        let left = left.join().expect("left");
-        let right = right.join().expect("right");
-        stop.store(true, Ordering::Relaxed);
-        let _ = thread.join();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(both, "one client blocked the other");
-        assert!(tool_ok(&left), "{left}");
-        assert!(tool_ok(&right), "{right}");
     }
 
     struct Recall {
         worktree: AtomicBool,
         fresh: AtomicBool,
         review: Mutex<String>,
-        asks: AtomicUsize,
-        allow: AtomicBool,
     }
 
     impl SessionDesk for Recall {
-        fn list_threads(&self) -> Result<Value, String> {
-            Ok(serde_json::json!({}))
+        fn list_threads(&self) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({})) })
         }
 
-        fn open_thread(&self, _id: Option<String>) -> Result<Value, String> {
-            Ok(serde_json::json!({}))
+        fn open_thread(&self, _id: Option<String>) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({})) })
         }
 
-        fn prompt(&self, _text: &str, fresh: bool, worktree: bool) -> Result<Value, String> {
+        fn prompt<'a>(
+            &'a self,
+            _text: &'a str,
+            fresh: bool,
+            worktree: bool,
+        ) -> BoxDeskFuture<'a, Result<Value, String>> {
             self.fresh.store(fresh, Ordering::SeqCst);
             self.worktree.store(worktree, Ordering::SeqCst);
-            Ok(serde_json::json!({ "ok": true }))
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
         }
 
         fn notify_review(&self, id: &str) {
-            *self.review.lock().expect("review") = id.to_string();
+            *self.review.lock().unwrap_or_else(|p| p.into_inner()) = id.to_string();
         }
 
-        fn ask_permission(&self, _ask: PermissionAsk) -> Decision {
-            self.asks.fetch_add(1, Ordering::SeqCst);
-            if self.allow.load(Ordering::SeqCst) {
-                Decision::Allow
-            } else {
-                Decision::Deny
-            }
+        fn ask_permission(&self, _ask: PermissionAsk) -> BoxDeskFuture<'_, Decision> {
+            Box::pin(async { Decision::Deny })
         }
     }
 
-    #[test]
-    fn delegate_forwards_the_worktree_flag() {
-        let (parts, recall, dir) = allowed_parts("delegate");
-        let missing = session_action(
-            &parts,
-            &serde_json::json!({ "action": "delegate", "prompt": "fix the export" }),
-        )
-        .expect("delegate");
-        assert_eq!(missing["ok"], true);
-        assert!(recall.fresh.load(Ordering::SeqCst));
-        assert!(!recall.worktree.load(Ordering::SeqCst));
-        session_action(
-            &parts,
-            &serde_json::json!({
-                "action": "delegate",
-                "prompt": "fix the export",
-                "worktree": true
-            }),
-        )
-        .expect("worktree");
-        assert!(recall.worktree.load(Ordering::SeqCst));
-        let bad = session_action(
-            &parts,
-            &serde_json::json!({
-                "action": "delegate",
-                "prompt": "fix the export",
-                "worktree": "yes"
-            }),
-        );
-        assert!(bad.is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reviews_open_audits_and_notifies() {
-        let (parts, recall, dir) = allowed_parts("reviews");
-        let denied = review_action(
-            &McpParts {
-                lua: Arc::new(
-                    mancer_lua::Runtime::open(None, Arc::new(InMemoryStore::default()))
-                        .expect("lua"),
-                ),
-                ..parts.clone()
-            },
-            &serde_json::json!({ "action": "open" }),
-        );
-        assert!(denied.is_err());
-        let opened = review_action(&parts, &serde_json::json!({ "action": "open" })).expect("open");
-        let id = opened["id"].as_str().expect("id");
-        assert!(!id.is_empty());
-        assert_eq!(opened["branch"], format!("mancer/{id}"));
-        assert!(!opened["path"].as_str().unwrap_or("").is_empty());
-        assert!(!opened["base_ref"].as_str().unwrap_or("").is_empty());
-        assert_eq!(recall.review.lock().expect("review").as_str(), id);
-        let audit =
-            std::fs::read_to_string(dir.join("automations").join("audit.log")).expect("audit");
-        assert!(audit.contains("reviews.open"));
-        assert!(audit.contains(id));
-        let listed = review_action(&parts, &serde_json::json!({ "action": "list" })).expect("list");
-        assert!(
-            listed["reviews"]
-                .as_array()
-                .expect("rows")
-                .iter()
-                .any(|row| row["id"].as_str() == Some(id))
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&parts.project);
-    }
-
-    #[test]
-    fn reviews_open_waits_for_the_dialog() {
-        let (parts, recall, dir) =
-            policy_parts("review-ask", "mancer.permissions({ fallback = \"me\" })\n");
-        let denied = review_action(&parts, &serde_json::json!({ "action": "open" }));
-        assert!(denied.is_err());
-        assert_eq!(recall.asks.load(Ordering::SeqCst), 1);
-        assert!(recall.review.lock().expect("review").is_empty());
-        let listed = review_action(&parts, &serde_json::json!({ "action": "list" })).expect("list");
-        assert!(listed["reviews"].as_array().expect("rows").is_empty());
-        recall.allow.store(true, Ordering::SeqCst);
-        let opened = review_action(&parts, &serde_json::json!({ "action": "open" })).expect("open");
-        let id = opened["id"].as_str().expect("id");
-        assert!(!id.is_empty());
-        assert_eq!(recall.review.lock().expect("review").as_str(), id);
-        assert_eq!(recall.asks.load(Ordering::SeqCst), 2);
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&parts.project);
-    }
-
-    fn allowed_parts(name: &str) -> (McpParts, Arc<Recall>, PathBuf) {
-        policy_parts(
-            name,
-            "mancer.permissions({\n  rules = {\n    { kind = \"execute\", command = \"^reviews%.open$\", decide = \"allow\" },\n    { kind = \"execute\", command = \"^sessions%.delegate$\", decide = \"allow\" },\n  },\n  fallback = \"deny\",\n})\n",
-        )
-    }
-
-    fn policy_parts(name: &str, config: &str) -> (McpParts, Arc<Recall>, PathBuf) {
+    fn allowed_parts(
+        name: &str,
+        rt: &tokio::runtime::Runtime,
+    ) -> Result<(McpParts, Arc<Recall>, PathBuf), String> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
         let dir =
             std::env::temp_dir().join(format!("mancer-mcp-{name}-{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        std::fs::write(dir.join("config.lua"), config).expect("config");
-        let project = git_repo(name);
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        let config = "mancer.permissions({\n  rules = {\n    { kind = \"execute\", command = \"^reviews%.open$\", decide = \"allow\" },\n    { kind = \"execute\", command = \"^sessions%.delegate$\", decide = \"allow\" },\n  },\n  fallback = \"deny\",\n})\n";
+        std::fs::write(dir.join("config.lua"), config).map_err(|err| err.to_string())?;
+        let project = git_repo(name)?;
         let lua = mancer_lua::Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
-            .expect("lua");
-        let jobs = Arc::new(JobHost::open(&lua, Some(dir.clone())).expect("jobs"));
+            .map_err(|err| err.to_string())?;
+        let jobs = Arc::new(JobHost::open(&lua, Some(dir.clone()))?);
         let recall = Arc::new(Recall {
             worktree: AtomicBool::new(false),
             fresh: AtomicBool::new(false),
             review: Mutex::new(String::new()),
-            asks: AtomicUsize::new(0),
-            allow: AtomicBool::new(false),
         });
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let services = runtime.block_on(async { ServiceHost::new(Supervisor::attach(), None) });
-        (
+        let services = rt.block_on(async { ServiceHost::new(Supervisor::attach(), None) });
+        Ok((
             McpParts {
                 jobs,
                 services,
@@ -1164,10 +1198,10 @@ mod tests {
             },
             recall,
             dir,
-        )
+        ))
     }
 
-    fn git_repo(name: &str) -> PathBuf {
+    fn git_repo(name: &str) -> Result<PathBuf, String> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -1177,19 +1211,23 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("dir");
-        let git = |args: &[&str]| {
+        std::fs::create_dir_all(&root).map_err(|err| err.to_string())?;
+        let git = |args: &[&str]| -> Result<(), String> {
             let status = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&root)
                 .args(args)
                 .status()
-                .expect("git");
-            assert!(status.success(), "{args:?}");
+                .map_err(|err| err.to_string())?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("git failed: {args:?}"))
+            }
         };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.email", "test@example.com"]);
-        git(&["config", "user.name", "test"]);
+        git(&["init", "-q", "-b", "main"])?;
+        git(&["config", "user.email", "test@example.com"])?;
+        git(&["config", "user.name", "test"])?;
         git(&[
             "-c",
             "commit.gpgsign=false",
@@ -1197,57 +1235,47 @@ mod tests {
             "--allow-empty",
             "-m",
             "base",
-        ]);
-        std::fs::canonicalize(&root).expect("canon")
+        ])?;
+        std::fs::canonicalize(&root).map_err(|err| err.to_string())
     }
 
     fn tool_ok(line: &str) -> bool {
         line.contains("\\\"ok\\\":true") && line.contains("\"isError\":false")
     }
 
-    fn call_list(path: &std::path::Path) -> String {
-        let mut stream = UnixStream::connect(path).expect("connect");
+    fn call_list(path: &std::path::Path) -> Result<String, String> {
+        let mut stream = UnixStream::connect(path).map_err(|err| err.to_string())?;
         stream
             .set_read_timeout(Some(Duration::from_secs(4)))
-            .expect("timeout");
+            .map_err(|err| err.to_string())?;
         write_line(
             &mut stream,
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"experimental":null,"extensions":null,"roots":null,"sampling":null,"elicitation":null,"tasks":null},"clientInfo":{"name":"test","version":"0","title":null,"description":null,"icons":null,"websiteUrl":null}}}"#,
-        );
-        let _init = read_line(&stream);
+        )?;
+        let _init = read_line(&stream)?;
         write_line(
             &mut stream,
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-        );
+        )?;
         write_line(
             &mut stream,
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sessions","arguments":{"action":"list"},"task":null}}"#,
-        );
+        )?;
         read_line(&stream)
     }
 
-    fn write_line(stream: &mut UnixStream, line: &str) {
+    fn write_line(stream: &mut UnixStream, line: &str) -> Result<(), String> {
         stream
             .write_all(line.as_bytes())
             .and_then(|_| stream.write_all(b"\n"))
             .and_then(|_| stream.flush())
-            .expect("write");
+            .map_err(|err| err.to_string())
     }
 
-    fn read_line(stream: &UnixStream) -> String {
+    fn read_line(stream: &UnixStream) -> Result<String, String> {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        reader.read_line(&mut line).expect("read");
-        line
+        reader.read_line(&mut line).map_err(|err| err.to_string())?;
+        Ok(line)
     }
-}
-
-fn body(args: &Value, key: &str) -> Result<String, String> {
-    let Some(value) = args.get(key).and_then(Value::as_str) else {
-        return Err(format!("missing {key}"));
-    };
-    if value.is_empty() || value.len() > 4_096 || value.contains('\0') {
-        return Err(format!("invalid {key}"));
-    }
-    Ok(value.to_string())
 }

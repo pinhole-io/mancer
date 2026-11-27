@@ -5,6 +5,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use mlua::{Function, Lua, LuaOptions, StdLib, Table, Value, VmState};
+use tokio::sync::oneshot;
 
 use mancer_protocol::{Decision, ToolKind};
 use mancer_schedule::Spec as JobSpec;
@@ -41,8 +42,24 @@ pub struct JobFire {
     pub result: String,
     pub message: String,
     pub prompt: String,
+    pub agent: String,
+    pub project: Option<String>,
     pub emits: Vec<String>,
     pub worktree: bool,
+}
+
+impl From<FireReport> for JobFire {
+    fn from(report: FireReport) -> Self {
+        Self {
+            result: report.result,
+            message: report.message,
+            prompt: report.prompt,
+            agent: report.agent,
+            project: report.project,
+            emits: report.emits,
+            worktree: report.worktree,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,8 +122,22 @@ impl Runtime {
         }
     }
 
+    pub async fn reload_if_changed_async(&self) -> Result<Reload, LuaError> {
+        match self.call_async(JobKind::Reload).await? {
+            JobReply::Reload(outcome) => Ok(outcome),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
     pub fn services(&self) -> Result<Vec<Spec>, LuaError> {
         match self.call(JobKind::Services)? {
+            JobReply::Services(specs) => Ok(specs),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub async fn services_async(&self) -> Result<Vec<Spec>, LuaError> {
+        match self.call_async(JobKind::Services).await? {
             JobReply::Services(specs) => Ok(specs),
             _ => Err(LuaError::Message("unexpected lua reply".to_string())),
         }
@@ -119,25 +150,52 @@ impl Runtime {
         }
     }
 
+    pub async fn jobs_async(&self) -> Result<Vec<JobSpec>, LuaError> {
+        match self.call_async(JobKind::Jobs).await? {
+            JobReply::Jobs(specs) => Ok(specs),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
     pub fn fire_job(&self, name: &str, event: &str, service: &str) -> Result<JobFire, LuaError> {
         match self.call(JobKind::Fire {
             name: name.to_string(),
             event: event.to_string(),
             service: service.to_string(),
         })? {
-            JobReply::Fire(report) => Ok(JobFire {
-                result: report.result,
-                message: report.message,
-                prompt: report.prompt,
-                emits: report.emits,
-                worktree: report.worktree,
-            }),
+            JobReply::Fire(report) => Ok(JobFire::from(report)),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub async fn fire_job_async(
+        &self,
+        name: &str,
+        event: &str,
+        service: &str,
+    ) -> Result<JobFire, LuaError> {
+        match self
+            .call_async(JobKind::Fire {
+                name: name.to_string(),
+                event: event.to_string(),
+                service: service.to_string(),
+            })
+            .await?
+        {
+            JobReply::Fire(report) => Ok(JobFire::from(report)),
             _ => Err(LuaError::Message("unexpected lua reply".to_string())),
         }
     }
 
     pub fn agents(&self) -> Result<Vec<AgentSpec>, LuaError> {
         match self.call(JobKind::Agents)? {
+            JobReply::Agents(agents) => Ok(agents),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub async fn agents_async(&self) -> Result<Vec<AgentSpec>, LuaError> {
+        match self.call_async(JobKind::Agents).await? {
             JobReply::Agents(agents) => Ok(agents),
             _ => Err(LuaError::Message("unexpected lua reply".to_string())),
         }
@@ -161,6 +219,27 @@ impl Runtime {
         }
     }
 
+    pub async fn prepare_prompt_async(
+        &self,
+        session: &str,
+        text: &str,
+        agent: &str,
+        native_memory: bool,
+    ) -> Result<PromptEffect, LuaError> {
+        match self
+            .call_async(JobKind::Prompt {
+                session: session.to_string(),
+                text: text.to_string(),
+                agent: agent.to_string(),
+                native_memory,
+            })
+            .await?
+        {
+            JobReply::Prompt(effect) => Ok(effect),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
     pub fn observe_update(
         &self,
         session: &str,
@@ -174,6 +253,27 @@ impl Runtime {
             kind: kind.to_string(),
             text: text.to_string(),
         })? {
+            JobReply::Update(effect) => Ok(effect),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub async fn observe_update_async(
+        &self,
+        session: &str,
+        agent: &str,
+        kind: &str,
+        text: &str,
+    ) -> Result<UpdateEffect, LuaError> {
+        match self
+            .call_async(JobKind::Update {
+                session: session.to_string(),
+                agent: agent.to_string(),
+                kind: kind.to_string(),
+                text: text.to_string(),
+            })
+            .await?
+        {
             JobReply::Update(effect) => Ok(effect),
             _ => Err(LuaError::Message("unexpected lua reply".to_string())),
         }
@@ -197,6 +297,27 @@ impl Runtime {
         }
     }
 
+    pub async fn finish_turn_async(
+        &self,
+        session: &str,
+        agent: &str,
+        transcript: &str,
+        native_memory: bool,
+    ) -> Result<UpdateEffect, LuaError> {
+        match self
+            .call_async(JobKind::Turn {
+                session: session.to_string(),
+                agent: agent.to_string(),
+                transcript: transcript.to_string(),
+                native_memory,
+            })
+            .await?
+        {
+            JobReply::Update(effect) => Ok(effect),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
     pub fn decide(
         &self,
         kind: ToolKind,
@@ -215,6 +336,27 @@ impl Runtime {
         }
     }
 
+    pub async fn decide_async(
+        &self,
+        kind: ToolKind,
+        command: Option<&str>,
+        paths: &[PathBuf],
+        project: &Path,
+    ) -> Result<Outcome, LuaError> {
+        match self
+            .call_async(JobKind::Decide {
+                kind,
+                command: command.map(str::to_string),
+                paths: paths.to_vec(),
+                project: project.to_path_buf(),
+            })
+            .await?
+        {
+            JobReply::Decide(outcome) => Ok(outcome),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
     pub fn permission_wait(&self) -> Result<(Duration, Decision), LuaError> {
         match self.call(JobKind::Wait)? {
             JobReply::Wait {
@@ -225,16 +367,22 @@ impl Runtime {
         }
     }
 
+    pub async fn permission_wait_async(&self) -> Result<(Duration, Decision), LuaError> {
+        match self.call_async(JobKind::Wait).await? {
+            JobReply::Wait {
+                timeout,
+                unanswered,
+            } => Ok((timeout, unanswered)),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
     fn call(&self, kind: JobKind) -> Result<JobReply, LuaError> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        let guard = self.tx.lock().unwrap_or_else(|poison| poison.into_inner());
-        let tx = guard.as_ref().ok_or(LuaError::Stopped)?;
-        tx.send(Job {
+        self.enqueue(Job {
             kind,
-            reply: reply_tx,
-        })
-        .map_err(|_| LuaError::Stopped)?;
-        drop(guard);
+            reply: ReplyTx::Sync(reply_tx),
+        })?;
         match reply_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -245,6 +393,30 @@ impl Runtime {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(LuaError::Stopped),
         }
+    }
+
+    async fn call_async(&self, kind: JobKind) -> Result<JobReply, LuaError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.enqueue(Job {
+            kind,
+            reply: ReplyTx::Async(reply_tx),
+        })?;
+        match tokio::time::timeout(Duration::from_secs(2), reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(LuaError::Stopped),
+            Err(_) => {
+                self.restart()?;
+                Err(LuaError::Message(
+                    "the hook exceeded its time budget".to_string(),
+                ))
+            }
+        }
+    }
+
+    fn enqueue(&self, job: Job) -> Result<(), LuaError> {
+        let guard = self.tx.lock().unwrap_or_else(|poison| poison.into_inner());
+        let tx = guard.as_ref().ok_or(LuaError::Stopped)?;
+        tx.send(job).map_err(|_| LuaError::Stopped)
     }
 
     fn restart(&self) -> Result<(), LuaError> {
@@ -348,9 +520,27 @@ enum JobReply {
     Fire(FireReport),
 }
 
+enum ReplyTx {
+    Sync(Sender<Result<JobReply, LuaError>>),
+    Async(oneshot::Sender<Result<JobReply, LuaError>>),
+}
+
+impl ReplyTx {
+    fn send(self, reply: Result<JobReply, LuaError>) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.send(reply);
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(reply);
+            }
+        }
+    }
+}
+
 struct Job {
     kind: JobKind,
-    reply: Sender<Result<JobReply, LuaError>>,
+    reply: ReplyTx,
 }
 
 struct Engine {
@@ -375,7 +565,7 @@ fn thread_main(rx: Receiver<Job>, config_dir: Option<PathBuf>, memory: Arc<dyn M
         Ok(loaded) => loaded,
         Err(error) => {
             while let Ok(job) = rx.recv() {
-                let _ = job.reply.send(Err(LuaError::Message(error.to_string())));
+                job.reply.send(Err(LuaError::Message(error.to_string())));
             }
             return;
         }
@@ -387,7 +577,7 @@ fn thread_main(rx: Receiver<Job>, config_dir: Option<PathBuf>, memory: Arc<dyn M
     };
     while let Ok(job) = rx.recv() {
         let reply = engine.handle(job.kind);
-        let _ = job.reply.send(reply);
+        job.reply.send(reply);
     }
 }
 
@@ -1007,6 +1197,8 @@ return mancer.middleware({
             return Err(LuaError::Message(format!("loaded {} jobs", jobs.len())));
         }
         let fired = runtime.fire_job("triage", "", "")?;
+        assert_eq!(fired.agent, "mine");
+        assert_eq!(fired.project.as_deref(), Some("acme"));
         if !fired.result.contains("agent=mine") || !fired.emits.is_empty() || !fired.worktree {
             return Err(LuaError::Message(fired.result));
         }
@@ -1014,6 +1206,8 @@ return mancer.middleware({
             return Err(LuaError::Message(fired.result));
         }
         let crashed = runtime.fire_job("on-crash", "service.crashed", "api")?;
+        assert_eq!(crashed.agent, "claude-code");
+        assert_eq!(crashed.project.as_deref(), Some("api"));
         if !crashed.result.contains("project=api") {
             return Err(LuaError::Message(crashed.result));
         }
@@ -1022,15 +1216,143 @@ return mancer.middleware({
     }
 
     #[test]
+    fn ctx_session_accepts_bot_and_chief_and_rejects_reserved_bot() -> Result<(), LuaError> {
+        let dir = std::env::temp_dir().join(format!("mancer-lua-bot-job-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let automations = dir.join("automations");
+        fs::create_dir_all(&automations).map_err(|source| LuaError::Io {
+            path: automations.clone(),
+            source,
+        })?;
+        let file = automations.join("bots.lua");
+        fs::write(
+            &file,
+            r#"
+mancer.every("daily 09:00", { name = "bot-qa" }, function(ctx)
+  ctx:session({ agent = "bot:qa-1", project = "/tmp/repo", prompt = "Run smoke" })
+end)
+mancer.every("daily 10:00", { name = "chief-check" }, function(ctx)
+  ctx:session({ agent = "chief", prompt = "Review queue" })
+end)
+mancer.every("daily 11:00", { name = "bad-bot" }, function(ctx)
+  ctx:session({ agent = "bot:owner", prompt = "Nope" })
+end)
+"#,
+        )
+        .map_err(|source| LuaError::Io { path: file, source })?;
+        let runtime = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        let bot_fire = runtime.fire_job("bot-qa", "", "")?;
+        assert_eq!(bot_fire.agent, "bot:qa-1");
+        assert_eq!(bot_fire.project.as_deref(), Some("/tmp/repo"));
+        let chief_fire = runtime.fire_job("chief-check", "", "")?;
+        assert_eq!(chief_fire.agent, "chief");
+        assert_eq!(chief_fire.project, None);
+        assert!(runtime.fire_job("bad-bot", "", "").is_err());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn async_hooks_isolate_turn_keys_and_do_not_block_tokio() -> Result<(), LuaError> {
+        let dir = std::env::temp_dir().join(format!("mancer-lua-async-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let automations = dir.join("automations");
+        fs::create_dir_all(&automations).map_err(|source| LuaError::Io {
+            path: automations.clone(),
+            source,
+        })?;
+        fs::write(
+            automations.join("nightly.lua"),
+            "-- @mancer managed\nmancer.every(\"daily 01:00\", { name = \"nightly\" }, function(ctx)\n  ctx:session({ agent = \"bot:nightly\", project = \"/srv/app\", prompt = \"Sweep\", worktree = true })\nend)\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: automations.join("nightly.lua"),
+            source,
+        })?;
+        write_config(
+            &dir,
+            "mancer.permissions({ preset = \"balanced\" })\n",
+            r#"
+return mancer.middleware({
+  name = "turn-key-echo",
+  fail = "closed",
+  on_prompt = function(ctx, prompt)
+    local recalled = mancer.memory.recall(ctx.session, prompt.text)
+    if recalled ~= "" then
+      return "[" .. ctx.session .. ":" .. recalled .. "] " .. prompt.text
+    end
+    return "[" .. ctx.session .. "] " .. prompt.text
+  end,
+  on_turn_end = function(ctx, transcript)
+    mancer.memory.ingest(ctx.session, ctx.session .. "=" .. transcript)
+  end,
+})
+"#,
+        )?;
+        let store = Arc::new(InMemoryStore::default());
+        store.prime("agent:harn:t-a", "mem-a");
+        store.prime("bot:qa-1:t-b", "mem-b");
+        let shared: Arc<dyn MemoryStore> = store.clone();
+        let runtime = Arc::new(Runtime::open(Some(dir.clone()), shared)?);
+
+        let rt_a = Arc::clone(&runtime);
+        let rt_b = Arc::clone(&runtime);
+        let (effect_a, effect_b) = tokio::join!(
+            rt_a.prepare_prompt_async("agent:harn:t-a", "hello a", "harn", false),
+            rt_b.prepare_prompt_async("bot:qa-1:t-b", "hello b", "bot:qa-1", false),
+        );
+        let effect_a = effect_a?;
+        let effect_b = effect_b?;
+        assert_eq!(effect_a.text, "[agent:harn:t-a:mem-a] hello a");
+        assert_eq!(effect_b.text, "[bot:qa-1:t-b:mem-b] hello b");
+
+        let obs = runtime
+            .observe_update_async("agent:harn:t-a", "harn", "assistant", "chunk")
+            .await?;
+        assert!(obs.aborted.is_none());
+
+        let (end_a, end_b) = tokio::join!(
+            runtime.finish_turn_async("agent:harn:t-a", "harn", "done-a", false),
+            runtime.finish_turn_async("bot:qa-1:t-b", "bot:qa-1", "done-b", false),
+        );
+        assert!(end_a?.aborted.is_none());
+        assert!(end_b?.aborted.is_none());
+        assert_eq!(
+            store.lines("agent:harn:t-a"),
+            vec!["agent:harn:t-a=done-a".to_string()]
+        );
+        assert_eq!(
+            store.lines("bot:qa-1:t-b"),
+            vec!["bot:qa-1:t-b=done-b".to_string()]
+        );
+
+        let decision = runtime
+            .decide_async(ToolKind::Execute, Some("cargo check"), &[], &dir)
+            .await?;
+        assert_eq!(decision, Outcome::Allow);
+
+        let jobs = runtime.jobs_async().await?;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].agent, "bot:nightly");
+        assert!(jobs[0].worktree);
+
+        let fired = runtime.fire_job_async("nightly", "", "").await?;
+        assert_eq!(fired.agent, "bot:nightly");
+        assert_eq!(fired.project.as_deref(), Some("/srv/app"));
+        assert!(fired.worktree);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn an_agent_stores_its_system_string() -> Result<(), LuaError> {
-        let dir = std::env::temp_dir().join(format!(
-            "mancer-lua-system-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("mancer-lua-system-{}-{nanos}", std::process::id(),));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|source| LuaError::Io {
             path: dir.clone(),

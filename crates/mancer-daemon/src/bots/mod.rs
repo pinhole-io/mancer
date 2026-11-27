@@ -1,0 +1,757 @@
+//! Autonomous microVM bot roster host backed by `coven::BotStore` and `coven::BotRoster`.
+
+mod bridge;
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use coven::{BotRoster, BotStore, BotTurnRequest, DEFAULT_THREAD_ID, VmLeaseManager};
+use mancer_lua::Runtime;
+use mancer_protocol::{
+    BotConfig, BotId, BotList, BotSummary, DeletedThread, LiveViewOpened, ModelList, OpenedThread,
+    ServerNotice, ThreadRow, TurnSource,
+};
+use serde_json::{Value, json};
+use superglue::providers::{ProviderCredentials, ProviderId};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use crate::Settings;
+use crate::agents::utc_stamp;
+use crate::server::Hub;
+use crate::titles::state_dir;
+
+use bridge::{
+    BotApprovalBridge, BotCallbacksBridge, from_coven_id, from_coven_summary, map_entries_to_lines,
+    spawn_event_forwarder, to_coven_id, to_coven_spec,
+};
+
+const BOT_MODELS: &[&str] = &[
+    "gpt-5.4-mini",
+    "gpt-5.4",
+    "claude-sonnet-4-6",
+    "claude-opus-4-6",
+];
+const BOT_LEVELS: &[&str] = &["none", "low", "medium", "high"];
+const DEFAULT_BOT_MODEL: &str = "gpt-5.4-mini";
+const DEFAULT_BOT_THINKING: &str = "none";
+
+#[derive(Clone, Debug)]
+struct StoredBotThread {
+    bot_id: String,
+    thread_id: String,
+    title: String,
+    updated_at: String,
+    folder: Option<String>,
+}
+
+pub(crate) struct BotHost {
+    store: BotStore,
+    roster: Mutex<Option<Arc<BotRoster>>>,
+    threads_path: PathBuf,
+    threads: StdMutex<BTreeMap<(String, String), StoredBotThread>>,
+    active_threads: Arc<StdMutex<HashMap<String, (BotId, String)>>>,
+    next_thread: AtomicU64,
+    settings: Settings,
+    lua: Arc<Runtime>,
+    hub: Arc<Hub>,
+    porque: Option<Arc<porque::AppState>>,
+    cancel: CancellationToken,
+}
+
+impl BotHost {
+    pub(crate) async fn open(
+        settings: &Settings,
+        lua: Arc<Runtime>,
+        hub: Arc<Hub>,
+        porque: Option<Arc<porque::AppState>>,
+        cancel: CancellationToken,
+    ) -> Result<Arc<Self>, String> {
+        let base_dir = state_dir(settings.config_dir.as_deref()).join("bots");
+        fs::create_dir_all(&base_dir).map_err(|err| format!("failed to create bot dir: {err}"))?;
+        let _ = fs::set_permissions(&base_dir, fs::Permissions::from_mode(0o700));
+
+        let db_path = base_dir.join("coven.db");
+        let store = BotStore::open(&db_path)
+            .await
+            .map_err(|err| format!("failed to open bot store: {err}"))?;
+
+        let threads_path = base_dir.join("threads.json");
+        let threads = load_threads(&threads_path);
+
+        let host = Arc::new(Self {
+            store,
+            roster: Mutex::new(None),
+            threads_path,
+            threads: StdMutex::new(threads),
+            active_threads: Arc::new(StdMutex::new(HashMap::new())),
+            next_thread: AtomicU64::new(1),
+            settings: settings.clone(),
+            lua,
+            hub,
+            porque,
+            cancel,
+        });
+
+        // Try connecting eagerly when `kevin_client` or `kevin_socket` is configured so wake timers run immediately.
+        let eager = Arc::clone(&host);
+        tokio::spawn(async move {
+            let _ = eager.ensure_roster().await;
+        });
+
+        Ok(host)
+    }
+
+    pub(crate) async fn ensure_roster(&self) -> Result<Arc<BotRoster>, String> {
+        let mut guard = self.roster.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+
+        let client = match &self.settings.kevin_client {
+            Some(preconnected) => preconnected.clone(),
+            None => match &self.settings.kevin_socket {
+                Some(sock) => kevin::Client::connect_unix(sock)
+                    .await
+                    .map_err(|err| format!("kevind is unavailable: {err}"))?,
+                None => kevin::Client::connect_default()
+                    .await
+                    .map_err(|err| format!("kevind is unavailable: {err}"))?,
+            },
+        };
+
+        let vm_manager = Arc::new(VmLeaseManager::new(client, self.store.clone()));
+        let base_url = resolve_model_base_url(&self.settings);
+        let creds = resolve_credentials(&self.settings, &base_url);
+
+        let default_approval = Arc::new(BotApprovalBridge {
+            bot_id: None,
+            thread_id: DEFAULT_THREAD_ID.to_string(),
+            active_threads: Arc::clone(&self.active_threads),
+            lua: Arc::clone(&self.lua),
+            hub: Arc::clone(&self.hub),
+            folder: self.settings.project.clone(),
+        });
+
+        let mut roster = BotRoster::new(self.store.clone(), vm_manager)
+            .map_err(|err| err.to_string())?
+            .with_base_url(base_url)
+            .with_default_approval(default_approval);
+        if let Some(porque) = &self.porque {
+            roster = roster.with_porque(Arc::clone(porque));
+        }
+        roster.set_credentials(creds);
+
+        let roster = Arc::new(roster);
+        let _wake = roster.spawn_wake_loop(Duration::from_secs(1), self.cancel.clone());
+        spawn_event_forwarder(
+            roster.subscribe_events(),
+            self.store.clone(),
+            Arc::clone(&self.hub),
+            Arc::clone(&self.active_threads),
+            self.cancel.clone(),
+        );
+
+        *guard = Some(Arc::clone(&roster));
+        Ok(roster)
+    }
+
+    pub(crate) async fn list_bots(&self) -> Result<BotList, String> {
+        let rows = self
+            .store
+            .list_bots()
+            .await
+            .map_err(|err| err.to_string())?;
+        let bots = rows
+            .iter()
+            .filter_map(from_coven_summary)
+            .collect::<Vec<_>>();
+        Ok(BotList { bots })
+    }
+
+    pub(crate) async fn get_bot_summary(&self, bot_id: &BotId) -> Result<BotSummary, String> {
+        let coven_id = to_coven_id(bot_id)?;
+        let summary = self
+            .store
+            .get_bot(&coven_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        from_coven_summary(&summary).ok_or_else(|| "invalid bot summary".to_string())
+    }
+
+    pub(crate) async fn save_bot(&self, config: BotConfig) -> Result<BotSummary, String> {
+        let spec = to_coven_spec(&config)?;
+        let exists = self.store.get_bot(&spec.id).await.is_ok();
+        let summary = if exists {
+            self.store
+                .update_bot_spec(&spec)
+                .await
+                .map_err(|err| err.to_string())?;
+            self.store
+                .get_bot(&spec.id)
+                .await
+                .map_err(|err| err.to_string())?
+        } else {
+            self.store
+                .create_bot(&spec)
+                .await
+                .map_err(|err| err.to_string())?
+        };
+        let proto = from_coven_summary(&summary).ok_or_else(|| "invalid bot id".to_string())?;
+        self.hub
+            .send_event(ServerNotice::BotChanged { bot: proto.clone() });
+        Ok(proto)
+    }
+
+    pub(crate) async fn delete_bot(&self, bot_id: &BotId) -> Result<(), String> {
+        let coven_id = to_coven_id(bot_id)?;
+        let _ = self.store.cancel_wake(&coven_id).await;
+        if let Some(roster) = self.roster.lock().await.clone() {
+            roster
+                .delete_bot(&coven_id)
+                .await
+                .map_err(|err| err.to_string())?;
+        } else {
+            self.store
+                .delete_bot(&coven_id)
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        {
+            let mut threads = self.threads.lock().unwrap_or_else(|p| p.into_inner());
+            threads.retain(|(bid, _), _| bid != bot_id.as_str());
+            save_threads(&self.threads_path, &threads);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn wake_bot(
+        self: &Arc<Self>,
+        bot_id: &BotId,
+        prompt: Option<String>,
+    ) -> Result<BotSummary, String> {
+        let coven_id = to_coven_id(bot_id)?;
+        self.store
+            .cancel_wake(&coven_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        self.store
+            .set_presence(&coven_id, &coven::BotPresence::Idle)
+            .await
+            .map_err(|err| err.to_string())?;
+
+        if let Some(text) = prompt
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+        {
+            let roster = self.ensure_roster().await?;
+            let host = Arc::clone(self);
+            let bid = bot_id.clone();
+            let cid = coven_id.clone();
+            tokio::spawn(async move {
+                let source = TurnSource::Bot {
+                    bot_id: bid.clone(),
+                    thread_id: DEFAULT_THREAD_ID.to_string(),
+                };
+                if host.hub.try_begin_turn(source.clone(), None).is_err() {
+                    return;
+                }
+                let (approval, callbacks) = host.build_turn_bridges(&bid, DEFAULT_THREAD_ID, None);
+                let _ = roster
+                    .run_turn(BotTurnRequest {
+                        bot_id: cid,
+                        thread_id: DEFAULT_THREAD_ID.to_string(),
+                        user_text: text.clone(),
+                        unattended: false,
+                        approval: Some(approval),
+                        callbacks: Some(callbacks),
+                    })
+                    .await;
+                host.record_thread_activity(&bid, DEFAULT_THREAD_ID, Some(&text), None);
+                host.hub.end_turn_source(&source);
+                host.hub.send_event(ServerNotice::TurnEnded { source });
+            });
+        }
+
+        let summary = self.get_bot_summary(bot_id).await?;
+        self.hub.send_event(ServerNotice::BotChanged {
+            bot: summary.clone(),
+        });
+        Ok(summary)
+    }
+
+    pub(crate) async fn pause_bot(&self, bot_id: &BotId) -> Result<BotSummary, String> {
+        let coven_id = to_coven_id(bot_id)?;
+        let _ = self.store.cancel_wake(&coven_id).await;
+        if let Some(roster) = self.roster.lock().await.clone() {
+            let _ = roster.cancel_turn(&coven_id).await;
+            let _ = roster.vm_manager().park_after_turn(&coven_id, false).await;
+        }
+        self.store
+            .set_presence(&coven_id, &coven::BotPresence::Idle)
+            .await
+            .map_err(|err| err.to_string())?;
+        let summary = self.get_bot_summary(bot_id).await?;
+        self.hub.send_event(ServerNotice::BotChanged {
+            bot: summary.clone(),
+        });
+        Ok(summary)
+    }
+
+    pub(crate) async fn cancel_turn(&self, bot_id: &BotId) -> bool {
+        let Ok(coven_id) = to_coven_id(bot_id) else {
+            return false;
+        };
+        let Some(roster) = self.roster.lock().await.clone() else {
+            return false;
+        };
+        roster.cancel_turn(&coven_id).await
+    }
+
+    pub(crate) async fn open_live_view(
+        &self,
+        bot_id: &BotId,
+        interactive: bool,
+    ) -> Result<LiveViewOpened, String> {
+        let coven_id = to_coven_id(bot_id)?;
+        let roster = self.ensure_roster().await?;
+        let view = roster
+            .open_live_view(&coven_id, interactive)
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(LiveViewOpened {
+            ws_url: view.ws_url().to_string(),
+            view_url: view.view_url().to_string(),
+            width: 1280,
+            height: 800,
+            interactive: view.interactive(),
+        })
+    }
+
+    pub(crate) async fn release_takeover(&self, bot_id: &BotId) -> Result<(), String> {
+        let coven_id = to_coven_id(bot_id)?;
+        let roster = self.ensure_roster().await?;
+        roster
+            .release_takeover(&coven_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) async fn open_thread(
+        &self,
+        bot_id: &BotId,
+        thread_id: Option<&str>,
+        folder: Option<&str>,
+    ) -> Result<OpenedThread, String> {
+        let coven_id = to_coven_id(bot_id)?;
+        let summary = self
+            .store
+            .get_bot(&coven_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        let tid = match thread_id.filter(|id| !id.is_empty()) {
+            Some(id) => id.to_string(),
+            None => {
+                let has_any = self
+                    .threads
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .keys()
+                    .any(|(bid, _)| bid == bot_id.as_str());
+                if !has_any {
+                    DEFAULT_THREAD_ID.to_string()
+                } else {
+                    format!("bt{}", self.next_thread.fetch_add(1, Ordering::Relaxed))
+                }
+            }
+        };
+
+        let entries = self
+            .store
+            .load_thread_entries(&coven_id, &tid)
+            .await
+            .map_err(|err| err.to_string())?;
+        let lines = map_entries_to_lines(&entries);
+
+        let default_folder = folder
+            .filter(|f| !f.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                summary
+                    .spec
+                    .worktree_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+            });
+
+        let (title, updated_at, resolved_folder) = {
+            let mut guard = self.threads.lock().unwrap_or_else(|p| p.into_inner());
+            let key = (bot_id.as_str().to_string(), tid.clone());
+            let entry = guard.entry(key).or_insert_with(|| StoredBotThread {
+                bot_id: bot_id.as_str().to_string(),
+                thread_id: tid.clone(),
+                title: summary.spec.name.clone(),
+                updated_at: utc_stamp(),
+                folder: default_folder.clone(),
+            });
+            if let Some(explicit) = folder.filter(|f| !f.is_empty()) {
+                entry.folder = Some(explicit.to_string());
+            }
+            let out = (
+                entry.title.clone(),
+                entry.updated_at.clone(),
+                entry.folder.clone(),
+            );
+            save_threads(&self.threads_path, &guard);
+            out
+        };
+
+        let (current, thinking, models, levels) = model_fields_from_spec(&summary.spec);
+        Ok(OpenedThread {
+            target: TurnSource::Bot {
+                bot_id: bot_id.clone(),
+                thread_id: tid,
+            },
+            folder: resolved_folder,
+            title,
+            updated_at,
+            model: current,
+            thinking,
+            levels,
+            models,
+            lines,
+        })
+    }
+
+    pub(crate) async fn thread_rows(&self) -> Vec<ThreadRow> {
+        let mut rows = Vec::new();
+        let stored: Vec<StoredBotThread> = {
+            let guard = self.threads.lock().unwrap_or_else(|p| p.into_inner());
+            guard.values().cloned().collect()
+        };
+        let mut seen_main = std::collections::HashSet::new();
+        for item in stored {
+            let Ok(bid) = BotId::new(&item.bot_id) else {
+                continue;
+            };
+            if item.thread_id == DEFAULT_THREAD_ID {
+                seen_main.insert(item.bot_id.clone());
+            }
+            rows.push(ThreadRow {
+                target: TurnSource::Bot {
+                    bot_id: bid,
+                    thread_id: item.thread_id,
+                },
+                title: item.title,
+                updated_at: item.updated_at,
+                folder: item.folder,
+            });
+        }
+        // Also surface `"main"` threads created by unattended wakes if not yet indexed.
+        if let Ok(bots) = self.store.list_bots().await {
+            for summary in bots {
+                let raw_id = summary.spec.id.as_str();
+                if seen_main.contains(raw_id) {
+                    continue;
+                }
+                if let Ok(entries) = self
+                    .store
+                    .load_thread_entries(&summary.spec.id, DEFAULT_THREAD_ID)
+                    .await
+                    && !entries.is_empty()
+                    && let Some(bid) = from_coven_id(&summary.spec.id)
+                {
+                    rows.push(ThreadRow {
+                        target: TurnSource::Bot {
+                            bot_id: bid,
+                            thread_id: DEFAULT_THREAD_ID.to_string(),
+                        },
+                        title: summary.spec.name,
+                        updated_at: utc_stamp(),
+                        folder: summary.spec.worktree_path.map(|p| p.display().to_string()),
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    pub(crate) fn delete_thread(&self, bot_id: &BotId, thread_id: &str) -> DeletedThread {
+        let mut guard = self.threads.lock().unwrap_or_else(|p| p.into_inner());
+        guard.remove(&(bot_id.as_str().to_string(), thread_id.to_string()));
+        save_threads(&self.threads_path, &guard);
+        DeletedThread { opened: None }
+    }
+
+    pub(crate) async fn models(&self, bot_id: &BotId) -> Result<ModelList, String> {
+        let coven_id = to_coven_id(bot_id)?;
+        let summary = self
+            .store
+            .get_bot(&coven_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        let (current, thinking, models, levels) = model_fields_from_spec(&summary.spec);
+        Ok(ModelList {
+            current,
+            thinking,
+            models,
+            levels,
+        })
+    }
+
+    pub(crate) async fn set_model(&self, bot_id: &BotId, model: &str) -> Result<ModelList, String> {
+        let coven_id = to_coven_id(bot_id)?;
+        let summary = self
+            .store
+            .get_bot(&coven_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut spec = summary.spec;
+        spec.model = Some(model.trim().to_string()).filter(|m| !m.is_empty());
+        self.store
+            .update_bot_spec(&spec)
+            .await
+            .map_err(|err| err.to_string())?;
+        self.models(bot_id).await
+    }
+
+    pub(crate) async fn set_thinking(&self, bot_id: &BotId, level: &str) -> Result<(), String> {
+        let coven_id = to_coven_id(bot_id)?;
+        let summary = self
+            .store
+            .get_bot(&coven_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut spec = summary.spec;
+        spec.thinking = Some(level.trim().to_string()).filter(|l| !l.is_empty());
+        self.store
+            .update_bot_spec(&spec)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) async fn run_prompt(
+        &self,
+        bot_id: &BotId,
+        thread_id: &str,
+        prompt: &str,
+        folder: Option<&Path>,
+        unattended: bool,
+    ) -> Result<String, String> {
+        let coven_id = to_coven_id(bot_id)?;
+        let summary = self
+            .store
+            .get_bot(&coven_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        let effective_folder = folder
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                self.threads
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&(bot_id.as_str().to_string(), thread_id.to_string()))
+                    .and_then(|entry| entry.folder.as_deref().map(PathBuf::from))
+            })
+            .or_else(|| summary.spec.worktree_path.clone());
+        let roster = self.ensure_roster().await?;
+        let (approval, callbacks) =
+            self.build_turn_bridges(bot_id, thread_id, effective_folder.as_deref());
+        let outcome = roster
+            .run_turn(BotTurnRequest {
+                bot_id: coven_id,
+                thread_id: thread_id.to_string(),
+                user_text: prompt.to_string(),
+                unattended,
+                approval: Some(approval),
+                callbacks: Some(callbacks),
+            })
+            .await
+            .map_err(|err| err.to_string())?;
+        self.record_thread_activity(bot_id, thread_id, Some(prompt), effective_folder.as_deref());
+        Ok(outcome.reply)
+    }
+
+    fn build_turn_bridges(
+        &self,
+        bot_id: &BotId,
+        thread_id: &str,
+        folder: Option<&Path>,
+    ) -> (
+        Arc<dyn coven_tools::ApprovalSink>,
+        Arc<dyn coven_tools::BotHostCallbacks>,
+    ) {
+        let root = folder
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.settings.project.clone());
+        let approval = Arc::new(BotApprovalBridge {
+            bot_id: Some(bot_id.clone()),
+            thread_id: thread_id.to_string(),
+            active_threads: Arc::clone(&self.active_threads),
+            lua: Arc::clone(&self.lua),
+            hub: Arc::clone(&self.hub),
+            folder: root.clone(),
+        });
+        let callbacks = Arc::new(BotCallbacksBridge {
+            bot_id: bot_id.clone(),
+            thread_id: thread_id.to_string(),
+            hub: Arc::clone(&self.hub),
+            folder: root,
+        });
+        (approval, callbacks)
+    }
+
+    fn record_thread_activity(
+        &self,
+        bot_id: &BotId,
+        thread_id: &str,
+        first_prompt: Option<&str>,
+        folder: Option<&Path>,
+    ) {
+        let mut guard = self.threads.lock().unwrap_or_else(|p| p.into_inner());
+        let key = (bot_id.as_str().to_string(), thread_id.to_string());
+        let fallback_title = first_prompt
+            .and_then(|p| p.lines().find(|l| !l.trim().is_empty()))
+            .map(|l| l.trim().chars().take(72).collect::<String>())
+            .unwrap_or_else(|| bot_id.as_str().to_string());
+        let entry = guard.entry(key).or_insert_with(|| StoredBotThread {
+            bot_id: bot_id.as_str().to_string(),
+            thread_id: thread_id.to_string(),
+            title: fallback_title.clone(),
+            updated_at: utc_stamp(),
+            folder: folder.map(|p| p.display().to_string()),
+        });
+        entry.updated_at = utc_stamp();
+        if entry.title == bot_id.as_str() && !fallback_title.is_empty() {
+            entry.title = fallback_title;
+        }
+        save_threads(&self.threads_path, &guard);
+    }
+}
+
+pub(crate) fn resolve_model_base_url(settings: &Settings) -> String {
+    if let Some(url) = settings
+        .model_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        return url.to_string();
+    }
+    for key in ["OPENAI_BASE_URL", "SUPERGLUE_GATEWAY_URL"] {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            return val.trim().to_string();
+        }
+    }
+    "https://api.openai.com".to_string()
+}
+
+pub(crate) fn resolve_credentials(settings: &Settings, base_url: &str) -> ProviderCredentials {
+    let mut creds = ProviderCredentials::from_env();
+    if let Some(api_key) = settings
+        .model_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        creds.insert_key(ProviderId::OpenAi, api_key);
+        creds.insert_base_url(ProviderId::OpenAi, base_url);
+    } else if settings.model_base_url.is_some() {
+        creds.insert_base_url(ProviderId::OpenAi, base_url);
+    }
+    creds
+}
+
+fn model_fields_from_spec(spec: &coven::BotSpec) -> (String, String, Vec<String>, Vec<String>) {
+    let current = spec
+        .model
+        .clone()
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| DEFAULT_BOT_MODEL.to_string());
+    let thinking = spec
+        .thinking
+        .clone()
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| DEFAULT_BOT_THINKING.to_string());
+    let mut models: Vec<String> = BOT_MODELS.iter().map(|m| (*m).to_string()).collect();
+    if !models.contains(&current) {
+        models.insert(0, current.clone());
+    }
+    let levels = BOT_LEVELS.iter().map(|l| (*l).to_string()).collect();
+    (current, thinking, models, levels)
+}
+
+fn load_threads(path: &Path) -> BTreeMap<(String, String), StoredBotThread> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
+        return BTreeMap::new();
+    };
+    let mut map = BTreeMap::new();
+    for item in items {
+        let Some(bot_id) = item.get("bot_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(thread_id) = item.get("thread_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
+        let updated_at = item
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let folder = item
+            .get("folder")
+            .and_then(Value::as_str)
+            .filter(|f| !f.is_empty())
+            .map(str::to_string);
+        map.insert(
+            (bot_id.to_string(), thread_id.to_string()),
+            StoredBotThread {
+                bot_id: bot_id.to_string(),
+                thread_id: thread_id.to_string(),
+                title,
+                updated_at,
+                folder,
+            },
+        );
+    }
+    map
+}
+
+fn save_threads(path: &Path, map: &BTreeMap<(String, String), StoredBotThread>) {
+    let items: Vec<Value> = map
+        .values()
+        .map(|item| {
+            json!({
+                "bot_id": item.bot_id,
+                "thread_id": item.thread_id,
+                "title": item.title,
+                "updated_at": item.updated_at,
+                "folder": item.folder,
+            })
+        })
+        .collect();
+    let Ok(serialized) = serde_json::to_string_pretty(&items) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, serialized).is_ok() {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        let _ = fs::rename(&tmp, path);
+    }
+}

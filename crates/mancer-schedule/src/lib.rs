@@ -8,7 +8,9 @@ mod error;
 mod gate;
 mod when;
 
-pub use board::{Board, Origin, Policy, Row, Run, Saved, event_spec, format_unix, schedule_spec};
+pub use board::{
+    Board, Finish, Origin, Policy, Row, Run, Saved, Stopped, event_spec, format_unix, schedule_spec,
+};
 pub use error::ScheduleError;
 pub use gate::{
     CHAIN_CAP, CatchUp, Overlap, Owner, Spec, When, parse_catch_up, parse_overlap,

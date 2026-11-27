@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use mlua::{Function, Lua, Table, UserData, UserDataMethods, Value};
 
+use mancer_protocol::valid_job_target;
 use mancer_schedule::{
     CatchUp, Origin, Overlap, Owner, Policy, Spec, event_spec, parse_catch_up, parse_overlap,
     parse_rate, parse_when, read_header, schedule_spec,
@@ -14,6 +15,8 @@ pub struct FireReport {
     pub result: String,
     pub message: String,
     pub prompt: String,
+    pub agent: String,
+    pub project: Option<String>,
     pub emits: Vec<String>,
     pub worktree: bool,
 }
@@ -42,20 +45,28 @@ impl UserData for FireState {
             {
                 return Err(mlua::Error::external("a job records one session"));
             }
-            let agent = bounded(
+            let raw_agent = bounded(
                 spec.get::<Option<String>>("agent")?.unwrap_or_default(),
                 128,
             )?;
+            let agent = if raw_agent.is_empty() {
+                "mine".to_string()
+            } else {
+                raw_agent
+            };
+            if !valid_job_target(&agent) {
+                return Err(mlua::Error::external("invalid session agent"));
+            }
             let project = bounded(
                 spec.get::<Option<String>>("project")?.unwrap_or_default(),
-                256,
+                4_096,
             )?;
             let prompt = bounded(
                 spec.get::<Option<String>>("prompt")?.unwrap_or_default(),
                 4_096,
             )?;
             let worktree = spec.get::<Option<bool>>("worktree")?.unwrap_or(false);
-            if agent.contains(['\n', '\r']) || project.contains(['\n', '\r']) {
+            if project.contains(['\0', '\n', '\r']) || prompt.contains('\0') {
                 return Err(mlua::Error::external("invalid session field"));
             }
             *this
@@ -217,11 +228,20 @@ pub fn fire(lua: &Lua, name: &str, event: &str, service: &str) -> mlua::Result<F
         .as_ref()
         .map(|session| session.prompt.clone())
         .unwrap_or_default();
+    let agent = session
+        .as_ref()
+        .map(|session| session.agent.clone())
+        .unwrap_or_default();
+    let project = session
+        .as_ref()
+        .and_then(|session| (!session.project.is_empty()).then(|| session.project.clone()));
     let worktree = session.as_ref().is_some_and(|session| session.worktree);
     Ok(FireReport {
         result: result_text(session.as_ref(), &notes),
         message: message_text(session.as_ref(), &notes),
         prompt,
+        agent,
+        project,
         emits,
         worktree,
     })
@@ -304,12 +324,27 @@ pub fn fill_loaded(slot: &Mutex<Vec<Spec>>, text: &str, from: usize) {
     if !text.starts_with("-- @mancer managed\n") {
         return;
     }
+    let agent = quoted_field(text, "agent = ").unwrap_or_else(|| "mine".to_string());
     let project = quoted_field(text, "project = ").unwrap_or_default();
     let prompt = quoted_field(text, "prompt = ").unwrap_or_default();
+    let worktree = bool_field(text, "worktree = ").unwrap_or(false);
     let mut specs = slot.lock().unwrap_or_else(|poison| poison.into_inner());
     for spec in specs.iter_mut().skip(from) {
+        spec.agent.clone_from(&agent);
         spec.project.clone_from(&project);
         spec.prompt.clone_from(&prompt);
+        spec.worktree = worktree;
+    }
+}
+
+fn bool_field(text: &str, key: &str) -> Option<bool> {
+    let rest = text.get(text.find(key)? + key.len()..)?.trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
     }
 }
 

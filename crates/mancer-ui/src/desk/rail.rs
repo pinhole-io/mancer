@@ -1,12 +1,18 @@
-//! Left rail. Threads, reviews, and jobs.
+//! Left rail. Chief coordinator, Bots, Threads, Reviews, Jobs, and Services.
+
+use std::collections::{BTreeMap, HashMap};
 
 use gpui::{AnyElement, Context, Entity, MouseButton, SharedString, div, prelude::*, px};
-use mancer_protocol::{JobStatus, ReviewRow, ServiceStatus, ThreadRow};
+use mancer_protocol::{
+    BotId, BotSummary, JobStatus, OpenTarget, PermissionRequest, ReviewRow, ServiceStatus,
+    ThreadRow, TurnSource,
+};
 
 use crate::composer::Composer;
 use crate::mention::short_age;
 use crate::style;
 
+use super::bots::{bots_rail_pane, chief_needs_attention, chief_rail_row};
 use super::services::service_pane;
 use super::*;
 
@@ -29,9 +35,31 @@ pub(super) struct RailSide<'a> {
 
 pub(super) struct RailList<'a> {
     pub(super) rows: &'a [ThreadRow],
-    pub(super) active: &'a str,
-    pub(super) active_agent: &'a str,
-    pub(super) working: Option<(&'a str, &'a str, u8)>,
+    pub(super) active_target: Option<&'a TurnSource>,
+    pub(super) active_bot: Option<&'a BotId>,
+    pub(super) chief_selected: bool,
+    pub(super) chief_working: Option<u8>,
+    pub(super) bots: &'a [BotSummary],
+    pub(super) runs: &'a HashMap<TurnSource, ActiveRun>,
+    pub(super) approvals: &'a BTreeMap<ApprovalKey, PermissionRequest>,
+    pub(super) takeovers: &'a BTreeMap<BotId, TakeoverState>,
+    pub(super) phase: u8,
+}
+
+pub(super) fn target_short_label(target: &TurnSource) -> String {
+    match target {
+        TurnSource::Agent { agent, .. } => agent.clone(),
+        TurnSource::Bot { bot_id, .. } => format!("bot:{bot_id}"),
+        TurnSource::Chief { .. } => "chief".to_string(),
+    }
+}
+
+pub(super) fn target_element_key(target: &TurnSource) -> String {
+    match target {
+        TurnSource::Agent { agent, thread_id } => format!("agent:{agent}:{thread_id}"),
+        TurnSource::Bot { bot_id, thread_id } => format!("bot:{bot_id}:{thread_id}"),
+        TurnSource::Chief { thread_id } => format!("chief:{thread_id}"),
+    }
 }
 
 pub(super) fn rail(
@@ -43,49 +71,70 @@ pub(super) fn rail(
 ) -> impl IntoElement {
     let RailList {
         rows,
-        active,
-        active_agent,
-        working,
+        active_target,
+        active_bot,
+        chief_selected,
+        chief_working,
+        bots,
+        runs,
+        approvals,
+        takeovers,
+        phase,
     } = list;
     let RailSide {
         services,
         reviews,
         jobs,
     } = side;
-    let mut list = div()
+
+    let chief_attention = chief_needs_attention(approvals);
+    let chief_row = chief_rail_row(cx, chief_selected, chief_working, chief_attention);
+    let bots_section = bots_rail_pane(cx, bots, active_bot, approvals, takeovers, runs, phase);
+
+    let mut thread_list = div()
         .id("threads")
         .flex_1()
         .min_h(px(0.))
         .overflow_y_scroll()
         .flex()
         .flex_col();
+
     for row in rows {
-        let id = row.id.clone();
-        let agent = row.agent.clone();
-        let delete_id = row.id.clone();
-        let delete_agent = row.agent.clone();
-        let selected = row.id == active && row.agent == active_agent;
-        let title: SharedString = row.preview.clone().into();
-        let age: SharedString = format!("{}  {}", row.agent, short_age(&row.updated_at)).into();
-        let element_id = format!("{}:{}", row.agent, row.id);
-        let work = working
-            .and_then(|(agent, id, phase)| (row.agent == agent && row.id == id).then_some(phase));
-        list = list.child(style::thread_row(
+        let open_target = OpenTarget::from(row.target.clone());
+        let open_folder = row.folder.clone();
+        let delete_target = row.target.clone();
+        let selected = active_target == Some(&row.target);
+        let title: SharedString = row.title.clone().into();
+        let waiting_approval = approvals
+            .values()
+            .any(|req| req.source.as_turn_source().as_ref() == Some(&row.target));
+        let running = runs.contains_key(&row.target) && !waiting_approval;
+        let who = target_short_label(&row.target);
+        let age_part = short_age(&row.updated_at);
+        let age: SharedString = if waiting_approval {
+            format!("! {who}  {age_part}").into()
+        } else {
+            format!("{who}  {age_part}").into()
+        };
+        let element_id = target_element_key(&row.target);
+        let work = running.then_some(phase);
+        thread_list = thread_list.child(style::thread_row(
             &element_id,
             title,
             age,
             selected,
             work,
             cx.listener(move |desk, _, _, cx| {
-                desk.open_thread(Some(agent.clone()), Some(id.clone()));
+                desk.open_target(open_target.clone(), open_folder.clone());
                 cx.notify();
             }),
             cx.listener(move |desk, _, _, cx| {
-                desk.delete_thread(delete_agent.clone(), delete_id.clone());
+                desk.delete_thread(delete_target.clone());
                 cx.notify();
             }),
         ));
     }
+
     let threads = div()
         .flex_1()
         .min_h(px(0.))
@@ -107,13 +156,16 @@ pub(super) fn rail(
                 .child(style::search_mark())
                 .child(div().flex_1().min_w(px(0.)).h_full().child(search)),
         )
-        .child(list);
+        .child(thread_list);
+
     style::pane()
         .w(px(width))
         .flex_shrink_0()
         .h_full()
         .flex()
         .flex_col()
+        .child(chief_row)
+        .child(bots_section)
         .child(threads)
         .child(review_pane(cx, reviews))
         .child(job_pane(cx, jobs))
@@ -135,7 +187,7 @@ pub(super) fn review_pane(cx: &mut Context<Desk>, reviews: ReviewView<'_>) -> im
         error,
     } = reviews;
     let mut pane = style::side_block("reviews")
-        .max_h(px(220.))
+        .max_h(px(200.))
         .child(style::meta("Review"));
     if rows.is_empty() && error.is_empty() {
         return pane.child(style::meta("No reviews."));
@@ -223,7 +275,7 @@ pub(super) fn review_diff_body(id: &str, text: &str) -> AnyElement {
 
 pub(super) fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoElement {
     let JobView { rows } = jobs;
-    let mut pane = style::side_block("jobs").max_h(px(220.)).child(
+    let mut pane = style::side_block("jobs").max_h(px(200.)).child(
         div()
             .w_full()
             .flex()
@@ -262,6 +314,7 @@ pub(super) fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoEl
         let run_id = id.clone();
         let pause_id = id.clone();
         let session = job.session.clone();
+        let job_agent = job.agent.clone();
         let title: SharedString = job.name.clone().into();
         let when: SharedString = format!("{} · {}", job.when, job.next).into();
         let pause_glyph: SharedString = if job.paused {
@@ -339,6 +392,16 @@ pub(super) fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoEl
                 )
                 .child(marks),
         );
+        if (!job.agent.is_empty() && job.agent != "mine") || job.worktree {
+            let mut tags = Vec::new();
+            if !job.agent.is_empty() && job.agent != "mine" {
+                tags.push(job.agent.clone());
+            }
+            if job.worktree {
+                tags.push("worktree".to_string());
+            }
+            item = item.child(style::meta(tags.join(" · ")));
+        }
         if job.owner == "agent" {
             let label: SharedString = if job.created_by.is_empty() {
                 "agent".into()
@@ -350,7 +413,7 @@ pub(super) fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoEl
                 label,
                 cx.listener(move |desk, _, _, cx| {
                     if !session.is_empty() {
-                        desk.open_thread(None, Some(session.clone()));
+                        desk.open_job_session(&job_agent, &session);
                     }
                     cx.notify();
                 }),
@@ -364,6 +427,7 @@ pub(super) fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoEl
     }
     pane
 }
+
 pub(super) fn resize_handle() -> impl IntoElement {
     style::resize_bar().on_drag(RailDrag, |_: &RailDrag, _, _, cx| cx.new(|_| DragGhost))
 }

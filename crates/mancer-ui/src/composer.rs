@@ -63,6 +63,10 @@ impl Composer {
         Self::field(placeholder, true, true, cx)
     }
 
+    pub fn area(placeholder: &str, cx: &mut Context<Self>) -> Self {
+        Self::field(placeholder, false, false, cx)
+    }
+
     fn field(placeholder: &str, compact: bool, boxed: bool, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),

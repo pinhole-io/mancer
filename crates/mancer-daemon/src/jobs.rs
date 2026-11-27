@@ -1,7 +1,7 @@
 //! Socket methods for schedules and triggers.
 //!
 //! The callback runs on the Lua thread. A session request is recorded.
-//! The chief starts that worker later. `mancer.notify.whatsapp` is recorded
+//! The daemon starts that worker later. `mancer.notify.whatsapp` is recorded
 //! and is not sent.
 
 use std::collections::VecDeque;
@@ -14,9 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mancer_lua::{Reload, Runtime};
+use mancer_protocol::valid_job_target;
 use mancer_schedule::{
-    Board, CHAIN_CAP, Row, Run, Saved, format_unix, parse_catch_up, parse_overlap, parse_rate,
-    parse_when, rate_label, read_header, schedule_label, valid_event_name, valid_name,
+    Board, CHAIN_CAP, Finish, Row, Run, Saved, format_unix, parse_catch_up, parse_overlap,
+    parse_rate, parse_when, rate_label, read_header, schedule_label, valid_event_name, valid_name,
 };
 
 const FIRE_BUDGET: u32 = 16;
@@ -28,6 +29,8 @@ pub struct JobAsk {
     pub run: u64,
     pub name: String,
     pub prompt: String,
+    pub agent: String,
+    pub project: Option<String>,
     pub worktree: bool,
 }
 
@@ -53,6 +56,7 @@ pub struct AgentDraft {
     pub prompt: String,
     pub project: String,
     pub agent: String,
+    pub target_agent: String,
     pub reason: String,
     pub worktree: bool,
 }
@@ -65,6 +69,8 @@ pub struct JobDraft {
     pub rate: String,
     pub prompt: String,
     pub project: String,
+    pub agent: String,
+    pub worktree: bool,
     pub previous: String,
 }
 
@@ -100,10 +106,7 @@ impl JobHost {
 
     pub fn run(&self, lua: &Runtime, op: JobOp) -> Result<serde_json::Value, String> {
         match op {
-            JobOp::List => Ok(serde_json::json!({
-                "jobs": self.rows(),
-                "runs": self.listed_runs(),
-            })),
+            JobOp::List => Ok(self.list_json()),
             JobOp::Run(name) => {
                 let mut budget = FIRE_BUDGET;
                 self.launch(
@@ -118,7 +121,7 @@ impl JobHost {
                     &mut budget,
                 )?;
                 self.store()?;
-                Ok(serde_json::json!({}))
+                Ok(self.list_json())
             }
             JobOp::Pause(name) => {
                 self.board
@@ -127,7 +130,7 @@ impl JobHost {
                     .pause(&name)
                     .map_err(|error| error.to_string())?;
                 self.store()?;
-                Ok(serde_json::json!({}))
+                Ok(self.list_json())
             }
             JobOp::Resume(name) => {
                 self.board
@@ -136,17 +139,24 @@ impl JobHost {
                     .resume(&name)
                     .map_err(|error| error.to_string())?;
                 self.store()?;
-                Ok(serde_json::json!({}))
+                Ok(self.list_json())
             }
             JobOp::Save(draft) => {
                 self.save(lua, &draft)?;
-                Ok(serde_json::json!({}))
+                Ok(self.list_json())
             }
             JobOp::Remove(name) => {
                 self.remove(lua, &name)?;
-                Ok(serde_json::json!({}))
+                Ok(self.list_json())
             }
         }
+    }
+
+    pub fn list_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "jobs": self.rows(),
+            "runs": self.listed_runs(),
+        })
     }
 
     pub fn tick(&self, lua: &Runtime) -> Result<Vec<String>, String> {
@@ -251,35 +261,50 @@ impl JobHost {
             return Err(error.to_string());
         }
         let fired = lua.fire_job(name, event, service);
-        let (result, message, prompt, emits, worktree) = match fired {
+        let (result, message, prompt, agent, project, emits, worktree) = match fired {
             Ok(report) => (
                 report.result,
                 report.message,
                 report.prompt,
+                report.agent,
+                report.project,
                 report.emits,
                 report.worktree,
             ),
             Err(error) => {
                 let text = error.to_string();
-                (text.clone(), text, String::new(), Vec::new(), false)
+                (
+                    text.clone(),
+                    text,
+                    String::new(),
+                    String::new(),
+                    None,
+                    Vec::new(),
+                    false,
+                )
             }
         };
         let stopped = self
             .board
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .finish(name, &result, &message, prompt.is_empty(), now_unix());
+            .finish_run(Finish {
+                name,
+                result: &result,
+                message: &message,
+                agent: &agent,
+                project: project.as_deref().unwrap_or(""),
+                worktree,
+                done: prompt.is_empty(),
+                now: now_unix(),
+            });
         if let Some(run) = stopped.run.filter(|_| !prompt.is_empty()) {
-            if worktree {
-                self.board
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .set_worktree(run, true);
-            }
             self.enqueue(JobAsk {
                 run,
                 name: name.to_string(),
                 prompt,
+                agent,
+                project,
                 worktree,
             });
         }
@@ -417,6 +442,14 @@ impl JobHost {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .bind_thread(run, thread);
+        self.store()
+    }
+
+    pub fn set_target(&self, run: u64, agent: &str, project: &str) -> Result<(), String> {
+        self.board
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .set_target(run, agent, project);
         self.store()
     }
 
@@ -584,6 +617,8 @@ fn requeue(board: &Board) -> VecDeque<JobAsk> {
             run: run.id,
             name: run.name.clone(),
             prompt: run.message.clone(),
+            agent: run.agent.clone(),
+            project: (!run.project.is_empty()).then(|| run.project.clone()),
             worktree: run.worktree,
         });
     }
@@ -601,6 +636,7 @@ fn run_rows(board: &Board) -> Vec<serde_json::Value> {
                 message: run.message.clone(),
                 response: run.response.clone(),
                 thread: run.thread.clone(),
+                agent: run.agent.clone(),
                 done: run.done,
             };
             serde_json::to_value(&row).unwrap_or_else(|_| serde_json::json!({}))
@@ -629,6 +665,8 @@ fn row_json(_dir: Option<&Path>, row: Row) -> serde_json::Value {
         rate: row.rate.clone(),
         prompt: row.prompt.clone(),
         project: row.project.clone(),
+        agent: row.agent.clone(),
+        worktree: row.worktree,
         managed: row.schedule && row.owner == "user" && !row.prompt.is_empty(),
     };
     serde_json::to_value(&status).unwrap_or_else(|_| serde_json::json!({}))
@@ -638,25 +676,35 @@ fn render_job(draft: &JobDraft) -> Result<String, String> {
     if !valid_name(&draft.name) {
         return Err("invalid job name".to_string());
     }
-    if draft.prompt.len() > 4_096 || draft.project.len() > 256 {
+    if draft.prompt.len() > 4_096 || draft.project.len() > 4_096 {
         return Err("a job field is too long".to_string());
     }
-    if draft.project.contains(['\n', '\r']) || draft.prompt.contains('\0') {
+    if draft.project.contains(['\0', '\n', '\r']) || draft.prompt.contains('\0') {
         return Err("invalid session field".to_string());
+    }
+    let target_agent = if draft.agent.is_empty() {
+        "mine"
+    } else {
+        draft.agent.as_str()
+    };
+    if !valid_job_target(target_agent) {
+        return Err("invalid session agent".to_string());
     }
     let schedule = parse_when(&draft.when).map_err(|error| error.to_string())?;
     let catch_up = parse_catch_up(&draft.catch_up).map_err(|error| error.to_string())?;
     let overlap = parse_overlap(&draft.overlap).map_err(|error| error.to_string())?;
     let rate = parse_rate(&draft.rate).map_err(|error| error.to_string())?;
     Ok(format!(
-        "-- @mancer managed\nmancer.every({}, {{\n  name = {},\n  catch_up = {},\n  overlap = {},\n  rate = {},\n}}, function(ctx)\n  ctx:session({{\n    agent = \"mine\",\n    project = {},\n    prompt = {},\n    worktree = false,\n  }})\nend)\n",
+        "-- @mancer managed\nmancer.every({}, {{\n  name = {},\n  catch_up = {},\n  overlap = {},\n  rate = {},\n}}, function(ctx)\n  ctx:session({{\n    agent = {},\n    project = {},\n    prompt = {},\n    worktree = {},\n  }})\nend)\n",
         lua_quote(&schedule_label(&schedule)),
         lua_quote(&draft.name),
         lua_quote(catch_up.as_str()),
         lua_quote(overlap.as_str()),
         lua_quote(&rate_label(rate)),
+        lua_quote(target_agent),
         lua_quote(&draft.project),
         lua_quote(&draft.prompt),
+        lua_bool(draft.worktree),
     ))
 }
 
@@ -683,12 +731,20 @@ fn render_agent(draft: &AgentDraft) -> Result<String, String> {
     if !valid_name(&draft.name) || !valid_name(&draft.agent) {
         return Err("invalid job name".to_string());
     }
-    if draft.prompt.len() > 4_096 || draft.project.len() > 256 || draft.reason.len() > 120 {
+    let target_agent = if draft.target_agent.is_empty() {
+        "mine"
+    } else {
+        draft.target_agent.as_str()
+    };
+    if !valid_job_target(target_agent) {
+        return Err("invalid session agent".to_string());
+    }
+    if draft.prompt.len() > 4_096 || draft.project.len() > 4_096 || draft.reason.len() > 120 {
         return Err("a job field is too long".to_string());
     }
-    if draft.project.contains(['\n', '\r'])
+    if draft.project.contains(['\0', '\n', '\r'])
         || draft.prompt.contains('\0')
-        || draft.reason.contains(['\n', '\r'])
+        || draft.reason.contains(['\0', '\n', '\r'])
     {
         return Err("invalid session field".to_string());
     }
@@ -700,9 +756,10 @@ fn render_agent(draft: &AgentDraft) -> Result<String, String> {
         "schedule" => {
             let schedule = parse_when(&draft.when).map_err(|error| error.to_string())?;
             format!(
-                "mancer.every({}, {{\n  name = {},\n  catch_up = \"once\",\n  overlap = \"skip\",\n  rate = \"1m\",\n}}, function(ctx)\n  ctx:session({{\n    agent = \"mine\",\n    project = {},\n    prompt = {},\n    worktree = {},\n  }})\nend)\n",
+                "mancer.every({}, {{\n  name = {},\n  catch_up = \"once\",\n  overlap = \"skip\",\n  rate = \"1m\",\n}}, function(ctx)\n  ctx:session({{\n    agent = {},\n    project = {},\n    prompt = {},\n    worktree = {},\n  }})\nend)\n",
                 lua_quote(&schedule_label(&schedule)),
                 lua_quote(&draft.name),
+                lua_quote(target_agent),
                 lua_quote(&draft.project),
                 lua_quote(&draft.prompt),
                 lua_bool(draft.worktree),
@@ -713,9 +770,10 @@ fn render_agent(draft: &AgentDraft) -> Result<String, String> {
                 return Err("invalid event name".to_string());
             }
             format!(
-                "mancer.on({}, {{\n  name = {},\n}}, function(ctx, _ev)\n  ctx:session({{\n    agent = \"mine\",\n    project = {},\n    prompt = {},\n    worktree = {},\n  }})\nend)\n",
+                "mancer.on({}, {{\n  name = {},\n}}, function(ctx, _ev)\n  ctx:session({{\n    agent = {},\n    project = {},\n    prompt = {},\n    worktree = {},\n  }})\nend)\n",
                 lua_quote(&draft.when),
                 lua_quote(&draft.name),
+                lua_quote(target_agent),
                 lua_quote(&draft.project),
                 lua_quote(&draft.prompt),
                 lua_bool(draft.worktree),
@@ -966,28 +1024,35 @@ mod tests {
             overlap: "skip".to_string(),
             rate: "60s".to_string(),
             prompt: "say \"hi\"".to_string(),
-            project: "acme".to_string(),
+            project: "/srv/acme".to_string(),
+            agent: "bot:qa-1".to_string(),
+            worktree: true,
             previous: previous.to_string(),
         }
     }
 
     #[test]
-    fn a_saved_job_round_trips_and_a_custom_file_stays() {
+    fn a_saved_job_round_trips_and_a_custom_file_stays() -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!("mancer-job-ui-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("dir");
-        let lua =
-            Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default())).expect("lua");
-        let host = JobHost::open(&lua, Some(dir.clone())).expect("host");
-        host.run(&lua, JobOp::Save(draft("triage", "")))
-            .expect("save");
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let lua = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
+            .map_err(|error| error.to_string())?;
+        let host = JobHost::open(&lua, Some(dir.clone()))?;
+        host.run(&lua, JobOp::Save(draft("triage", "")))?;
         let path = dir.join("automations").join("triage.lua");
-        let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        let mode = fs::metadata(&path)
+            .map_err(|error| error.to_string())?
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
-        let listed = host.run(&lua, JobOp::List).expect("list");
+        let listed = host.run(&lua, JobOp::List)?;
         let job = &listed["jobs"][0];
         assert_eq!(job["prompt"], Value::String("say \"hi\"".to_string()));
-        assert_eq!(job["project"], "acme");
+        assert_eq!(job["project"], "/srv/acme");
+        assert_eq!(job["agent"], "bot:qa-1");
+        assert_eq!(job["worktree"], true);
         assert_eq!(job["managed"], true);
         assert_eq!(job["rate"], "1m");
         let custom = dir.join("automations").join("custom.lua");
@@ -995,34 +1060,37 @@ mod tests {
             &custom,
             "mancer.every(\"hourly\", { name = \"custom\" }, function() end)\n",
         )
-        .expect("custom");
+        .map_err(|error| error.to_string())?;
         let refused = host.run(&lua, JobOp::Save(draft("custom", "")));
         assert!(refused.is_err());
         assert!(
             fs::read_to_string(&custom)
-                .expect("custom text")
+                .map_err(|error| error.to_string())?
                 .contains("hourly")
         );
-        host.run(&lua, JobOp::Save(draft("morning", "triage")))
-            .expect("rename");
+        host.run(&lua, JobOp::Save(draft("morning", "triage")))?;
         assert!(!path.exists());
-        host.run(&lua, JobOp::Remove("morning".to_string()))
-            .expect("remove");
+        host.run(&lua, JobOp::Remove("morning".to_string()))?;
         assert!(host.run(&lua, JobOp::Save(draft("../x", ""))).is_err());
-        host.run(&lua, JobOp::Save(draft("triage", "")))
-            .expect("save again");
-        host.run(&lua, JobOp::Run("triage".to_string()))
-            .expect("run");
-        let listed = host.run(&lua, JobOp::List).expect("runs");
+        host.run(&lua, JobOp::Save(draft("triage", "")))?;
+        host.run(&lua, JobOp::Run("triage".to_string()))?;
+        let listed = host.run(&lua, JobOp::List)?;
         assert_eq!(listed["runs"][0]["name"], "triage");
         assert_eq!(listed["runs"][0]["message"], "say \"hi\"");
+        assert_eq!(listed["runs"][0]["agent"], "bot:qa-1");
         assert_eq!(listed["runs"][0]["done"], false);
         assert_eq!(listed["runs"][0]["response"], "");
-        let host = JobHost::open(&lua, Some(dir.clone())).expect("reload");
-        let listed = host.run(&lua, JobOp::List).expect("kept");
+        let host = JobHost::open(&lua, Some(dir.clone()))?;
+        let listed = host.run(&lua, JobOp::List)?;
         assert_eq!(listed["runs"][0]["message"], "say \"hi\"");
+        assert_eq!(listed["runs"][0]["agent"], "bot:qa-1");
         assert_eq!(listed["runs"][0]["done"], false);
+        let ask = host.take_ask().ok_or_else(|| "missing ask".to_string())?;
+        assert_eq!(ask.agent, "bot:qa-1");
+        assert_eq!(ask.project.as_deref(), Some("/srv/acme"));
+        assert!(ask.worktree);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     fn agent_draft(name: &str) -> AgentDraft {
@@ -1033,23 +1101,25 @@ mod tests {
             prompt: "check the logs".to_string(),
             project: "acme".to_string(),
             agent: "harn".to_string(),
+            target_agent: "mine".to_string(),
             reason: "watch".to_string(),
             worktree: false,
         }
     }
 
     #[test]
-    fn an_agent_job_is_tagged_capped_and_paused() {
+    fn an_agent_job_is_tagged_capped_and_paused() -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!("mancer-agent-job-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("dir");
-        let lua =
-            Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default())).expect("lua");
-        let host = JobHost::open(&lua, Some(dir.clone())).expect("host");
-        host.save_agent(&lua, &agent_draft("watch")).expect("save");
-        let listed = host.run(&lua, JobOp::List).expect("list");
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let lua = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
+            .map_err(|error| error.to_string())?;
+        let host = JobHost::open(&lua, Some(dir.clone()))?;
+        host.save_agent(&lua, &agent_draft("watch"))?;
+        let listed = host.run(&lua, JobOp::List)?;
         assert_eq!(listed["jobs"][0]["created_by"], "harn");
-        let audit = fs::read_to_string(dir.join("automations").join("audit.log")).expect("audit");
+        let audit = fs::read_to_string(dir.join("automations").join("audit.log"))
+            .map_err(|error| error.to_string())?;
         assert!(audit.contains("automations.save watch"));
         assert!(!audit.contains("check the logs"));
         let mut other = agent_draft("watch");
@@ -1063,51 +1133,61 @@ mod tests {
             if index == 0 {
                 draft.name = "watch".to_string();
             }
-            host.save_agent(&lua, &draft).expect("slot");
+            host.save_agent(&lua, &draft)?;
         }
         assert!(host.save_agent(&lua, &agent_draft("extra")).is_err());
         assert!(host.save_agent(&lua, &agent_draft("../x")).is_err());
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn an_agent_job_keeps_the_worktree_flag() {
+    fn an_agent_job_keeps_the_worktree_flag() -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!("mancer-agent-tree-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("dir");
-        let lua =
-            Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default())).expect("lua");
-        let host = JobHost::open(&lua, Some(dir.clone())).expect("host");
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let lua = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
+            .map_err(|error| error.to_string())?;
+        let host = JobHost::open(&lua, Some(dir.clone()))?;
         let mut tree = agent_draft("trees");
         tree.worktree = true;
-        host.save_agent(&lua, &tree).expect("tree");
+        tree.target_agent = "chief".to_string();
+        host.save_agent(&lua, &tree)?;
         let text = fs::read_to_string(dir.join("automations").join("agent").join("trees.lua"))
-            .expect("tree file");
+            .map_err(|error| error.to_string())?;
         assert!(text.contains("worktree = true"));
-        let fired = lua.fire_job("trees", "", "").expect("fire");
+        assert!(text.contains("agent = \"chief\""));
+        let fired = lua
+            .fire_job("trees", "", "")
+            .map_err(|error| error.to_string())?;
         assert!(fired.worktree);
-        host.run(&lua, JobOp::Run("trees".to_string()))
-            .expect("run");
-        let host = JobHost::open(&lua, Some(dir.clone())).expect("reload");
-        let ask = host.take_ask().expect("ask");
+        assert_eq!(fired.agent, "chief");
+        host.run(&lua, JobOp::Run("trees".to_string()))?;
+        let host = JobHost::open(&lua, Some(dir.clone()))?;
+        let ask = host.take_ask().ok_or_else(|| "missing ask".to_string())?;
         assert!(ask.worktree);
+        assert_eq!(ask.agent, "chief");
         assert_eq!(ask.prompt, "check the logs");
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn a_job_list_frame_runs_without_a_socket() {
+    fn a_job_list_frame_runs_without_a_socket() -> Result<(), String> {
         let frame = mancer_protocol::ClientFrame::JobList {
             id: 1,
-            session_id: mancer_protocol::SessionId::new("desk").expect("session"),
+            session_id: mancer_protocol::SessionId::new("desk")
+                .map_err(|error| error.to_string())?,
         };
         let mancer_protocol::ClientFrame::JobList { .. } = frame else {
-            panic!("job list frame");
+            return Err("expected job list frame".to_string());
         };
-        let lua = Runtime::open(None, Arc::new(InMemoryStore::default())).expect("lua");
-        let host = JobHost::open(&lua, None).expect("host");
-        let listed = host.run(&lua, JobOp::List).expect("list");
+        let lua = Runtime::open(None, Arc::new(InMemoryStore::default()))
+            .map_err(|error| error.to_string())?;
+        let host = JobHost::open(&lua, None)?;
+        let listed = host.run(&lua, JobOp::List)?;
         assert!(listed.get("jobs").is_some());
         assert!(listed.get("runs").is_some());
+        Ok(())
     }
 }

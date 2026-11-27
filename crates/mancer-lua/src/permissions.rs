@@ -340,7 +340,7 @@ fn inside_config(resolved: &Path, full: &Path, config: &Path) -> bool {
     if let Some(config_real) = canonicalize_existing(config) {
         return resolved.starts_with(&config_real);
     }
-    normalize(full).starts_with(&normalize(config))
+    normalize(full).starts_with(normalize(config))
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -504,11 +504,14 @@ fn parse_duration(value: &str) -> Result<Duration, LuaError> {
 mod tests {
     use super::*;
 
-    fn project(name: &str) -> PathBuf {
+    fn project(name: &str) -> Result<PathBuf, LuaError> {
         let path = std::env::temp_dir().join(format!("mancer-perm-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("project");
-        path
+        std::fs::create_dir_all(&path).map_err(|source| LuaError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(path)
     }
 
     fn query<'a>(
@@ -530,7 +533,7 @@ mod tests {
     #[test]
     fn balanced_preset_matches_the_design_rules() -> Result<(), LuaError> {
         let permissions = Permissions::balanced()?;
-        let root = project("design");
+        let root = project("design")?;
         let file = root.join("src/main.rs");
         let allow_cargo = permissions.decide(&query(
             ToolKind::Execute,
@@ -577,7 +580,7 @@ mod tests {
     #[test]
     fn a_compound_cargo_command_is_denied() -> Result<(), LuaError> {
         let permissions = Permissions::balanced()?;
-        let root = project("compound");
+        let root = project("compound")?;
         let outcome = permissions.decide(&query(
             ToolKind::Execute,
             Some("cargo test && rm -rf /"),
@@ -593,7 +596,7 @@ mod tests {
     #[test]
     fn cargo_tester_is_not_allowed() -> Result<(), LuaError> {
         let permissions = Permissions::balanced()?;
-        let root = project("tester");
+        let root = project("tester")?;
         let outcome = permissions.decide(&query(
             ToolKind::Execute,
             Some("cargo tester"),
@@ -609,10 +612,13 @@ mod tests {
     #[test]
     fn a_symlink_outside_the_project_is_not_inside() -> Result<(), LuaError> {
         let permissions = Permissions::balanced()?;
-        let root = project("symlink");
-        let outside = project("symlink-out");
+        let root = project("symlink")?;
+        let outside = project("symlink-out")?;
         let link = root.join("link");
-        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+        std::os::unix::fs::symlink(&outside, &link).map_err(|source| LuaError::Io {
+            path: link.clone(),
+            source,
+        })?;
         let paths = [link.join("secret")];
         let outcome = permissions.decide(&query(ToolKind::Edit, None, &paths, &root, None));
         assert_eq!(outcome, Outcome::Ask);
@@ -624,7 +630,7 @@ mod tests {
     #[test]
     fn a_second_location_outside_the_project_is_not_allowed() -> Result<(), LuaError> {
         let permissions = Permissions::balanced()?;
-        let root = project("locations");
+        let root = project("locations")?;
         let paths = [root.join("src/main.rs"), PathBuf::from("/etc/passwd")];
         let outcome = permissions.decide(&query(ToolKind::Edit, None, &paths, &root, None));
         assert_eq!(outcome, Outcome::Ask);
@@ -635,9 +641,12 @@ mod tests {
     #[test]
     fn a_config_path_is_outside_the_allow() -> Result<(), LuaError> {
         let permissions = Permissions::balanced()?;
-        let root = project("config");
+        let root = project("config")?;
         let config = root.join("examples/config");
-        std::fs::create_dir_all(&config).expect("config");
+        std::fs::create_dir_all(&config).map_err(|source| LuaError::Io {
+            path: config.clone(),
+            source,
+        })?;
         let paths = [config.join("config.lua")];
         let outcome =
             permissions.decide(&query(ToolKind::Edit, None, &paths, &root, Some(&config)));
@@ -649,7 +658,7 @@ mod tests {
     #[test]
     fn a_read_outside_the_project_asks() -> Result<(), LuaError> {
         let permissions = Permissions::balanced()?;
-        let root = project("read");
+        let root = project("read")?;
         let paths = [PathBuf::from("/etc/passwd")];
         let outcome = permissions.decide(&query(ToolKind::Read, None, &paths, &root, None));
         assert_eq!(outcome, Outcome::Ask);

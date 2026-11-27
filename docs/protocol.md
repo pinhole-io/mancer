@@ -1,26 +1,56 @@
 # Local protocol
 
-The desktop client and `mancerd` speak newline-delimited JSON-RPC 2.0 on a Unix socket.
+The desktop client and `mancerd` use newline-delimited JSON-RPC 2.0 on a local Unix socket.
 
-There is no TCP listener. Remote and web transports are still open.
+`mancerd` does not open a TCP listener.
 
 ## Socket
 
-- Path: `$XDG_RUNTIME_DIR/mancer/mancerd.sock`
-- Fallback: `~/.mancer/mancerd.sock`
+- Primary path: `$XDG_RUNTIME_DIR/mancer/mancerd.sock`
+- Fallback path: `~/.mancer/mancerd.sock`
 - Directory mode: `0700`
 - Socket mode: `0700`
 
 ## Frames
 
-- One JSON object per line.
-- A line ends with `\n`. A trailing `\r` is allowed.
-- A frame larger than 1 MiB is rejected.
-- A bad frame returns a JSON-RPC error when the frame has an id.
-- A bad frame with no id becomes a `session/event` error.
-- The open session stays as it was.
+- Each line holds one JSON object.
+- Each line ends with `\n`, with an optional `\r` before `\n`.
+- `mancerd` rejects a frame that is larger than 1 MiB.
+- `mancerd` returns a JSON-RPC error when a bad frame has an `id`.
+- `mancerd` sends a `session/event` error when a bad frame has no `id`.
 
-## Methods
+## Source types
+
+A `BotId` has 1 to 32 characters from `a-z`, `0-9`, and `-`.
+`mancerd` rejects the reserved bot ids `owner`, `chief`, and `mine`.
+
+### `TurnSource`
+
+`TurnSource` identifies an open thread on an agent, a bot, or the chief.
+
+```json
+{ "kind": "agent", "agent": "harn", "thread_id": "t-1" }
+```
+
+```json
+{ "kind": "bot", "bot_id": "qa-bot", "thread_id": "t-2" }
+```
+
+```json
+{ "kind": "chief", "thread_id": "main" }
+```
+
+### `OpenTarget`
+
+`OpenTarget` selects an existing thread or asks `mancerd` to create a new thread.
+Omit `thread_id` to create a new thread. Omit `agent` on `"kind": "agent"` to use the default running agent.
+
+### `RequestSource`
+
+`RequestSource` identifies the caller that asked for an approval.
+It uses the three `TurnSource` variants plus `{ "kind": "mcp", "caller": "..." }`.
+
+## Session methods
 
 ### `session/start`
 
@@ -29,36 +59,42 @@ Params: `{}`
 Result:
 
 ```json
-{ "session_id": "..." }
+{ "session_id": "...", "project": "/home/user/work" }
 ```
 
-A second start returns error `-32001`. The first session stays open.
+Multiple clients can connect at the same time. Each client receives its own `session_id` and the default `project` path.
 
-### `session/prompt`
+### `session/open`
 
 Params:
 
 ```json
-{ "session_id": "...", "text": "..." }
+{
+  "session_id": "...",
+  "target": { "kind": "agent", "agent": "harn", "thread_id": "t-1" },
+  "folder": "/home/user/work"
+}
 ```
 
-Result: `{}`
+`folder` is optional. When present, `folder` must be an absolute host path.
 
-The result arrives when the turn ends. Events arrive before that result.
-
-### `session/decide`
-
-Params:
+Result:
 
 ```json
-{ "session_id": "...", "request_id": "...", "decision": "allow" }
+{
+  "target": { "kind": "agent", "agent": "harn", "thread_id": "t-1" },
+  "folder": "/home/user/work",
+  "title": "New thread",
+  "updated_at": "2026-11-26T12:00:00.000Z",
+  "model": "...",
+  "thinking": "none",
+  "levels": ["none", "low", "medium", "high"],
+  "models": ["..."],
+  "lines": [ { "role": "user", "text": "..." } ]
+}
 ```
 
-`decision` is `allow` or `deny`.
-
-Result: `{}`
-
-One permission is open at a time. A decide with no open permission returns error `-32003`.
+`role` is `user`, `assistant`, `thinking`, or `tool`. `folder` is `null` when the target has no host directory.
 
 ### `session/threads`
 
@@ -71,51 +107,30 @@ Params:
 Result:
 
 ```json
-{ "threads": [ { "id": "...", "agent": "harn", "preview": "New thread", "updated_at": "..." } ] }
-```
-
-`preview` is the first prompt. An empty conversation uses `New thread`. `updated_at` is UTC, `YYYY-MM-DDTHH:MM:SS.mmmZ`. `agent` is the agent that owns the thread. The list merges every running agent. Two agents can use the same thread id.
-
-### `session/open`
-
-Params:
-
-```json
-{ "session_id": "...", "agent": "harn", "thread_id": "..." }
-```
-
-Omit `thread_id` to create a thread. Omit `agent` to use the only running agent. When several agents are running, the omitted agent is the first running agent.
-
-Result:
-
-```json
 {
-  "id": "...",
-  "agent": "harn",
-  "preview": "New thread",
-  "updated_at": "...",
-  "model": "...",
-  "thinking": "none",
-  "levels": ["none", "low", "medium", "high"],
-  "models": ["..."],
-  "folder": "/home/user/work",
-  "lines": [ { "role": "user", "text": "..." } ]
+  "threads": [
+    {
+      "target": { "kind": "agent", "agent": "harn", "thread_id": "t-1" },
+      "title": "New thread",
+      "updated_at": "2026-11-26T12:00:00.000Z",
+      "folder": "/home/user/work"
+    }
+  ]
 }
 ```
 
-`role` is `user`, `assistant`, `thinking`, or `tool`. `thinking` is the model reasoning. `tool` is one tool call, result, or block. `models` lists the models the agent offers. `folder` is the thread directory. The lines are the visible transcript, newest last. A long transcript keeps the newest lines. Older lines stay in Harn.
-
-A thread switch is rejected while a turn or a permission is open. The error is `-32004`.
+The list merges threads from running agents, bots, and the chief.
 
 ### `session/delete`
 
 Params:
 
 ```json
-{ "session_id": "...", "agent": "harn", "thread_id": "..." }
+{
+  "session_id": "...",
+  "target": { "kind": "agent", "agent": "harn", "thread_id": "t-1" }
+}
 ```
-
-Omit `agent` with the same rule as `session/open`.
 
 Result:
 
@@ -123,9 +138,113 @@ Result:
 { "opened": null }
 ```
 
-`opened` is the next thread when the deleted thread was on screen. It uses the same fields as `session/open`. A delete is rejected while a turn or a permission is open.
+`opened` holds the replacement `OpenedThread` when one is opened, or `null`.
 
 ### `session/models`
+
+Params:
+
+```json
+{
+  "session_id": "...",
+  "target": { "kind": "agent", "agent": "harn", "thread_id": "t-1" }
+}
+```
+
+Result:
+
+```json
+{ "current": "...", "thinking": "none", "models": ["..."], "levels": ["none", "low"] }
+```
+
+### `session/model`
+
+Params:
+
+```json
+{
+  "session_id": "...",
+  "target": { "kind": "agent", "agent": "harn", "thread_id": "t-1" },
+  "model": "..."
+}
+```
+
+Result:
+
+```json
+{ "current": "...", "thinking": "none", "models": ["..."], "levels": ["none", "low"] }
+```
+
+This call sets the model on `target`.
+
+### `session/thinking`
+
+Params:
+
+```json
+{
+  "session_id": "...",
+  "target": { "kind": "agent", "agent": "harn", "thread_id": "t-1" },
+  "level": "low"
+}
+```
+
+Result: `{}`
+
+This call sets the reasoning level on `target`.
+
+### `session/prompt`
+
+Params:
+
+```json
+{
+  "session_id": "...",
+  "target": { "kind": "agent", "agent": "harn", "thread_id": "t-1" },
+  "text": "..."
+}
+```
+
+Result: `{}`
+
+Streamed updates arrive as `session/event` frames before the `session/prompt` result.
+
+### `session/cancel`
+
+Params:
+
+```json
+{
+  "session_id": "...",
+  "target": { "kind": "agent", "agent": "harn", "thread_id": "t-1" }
+}
+```
+
+Result: `{}`
+
+This call cancels an active turn on `target`.
+
+### `session/paths`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/home/user/work", "query": "src" }
+```
+
+`folder` must be an absolute host path. `query` may be empty.
+
+Result:
+
+```json
+{ "paths": ["src/main.rs"] }
+```
+
+The list holds at most 20 relative workspace paths.
+
+## Approval methods
+
+### `approval/list`
 
 Params:
 
@@ -136,56 +255,148 @@ Params:
 Result:
 
 ```json
-{ "current": "...", "thinking": "none", "models": ["..."], "levels": ["none", "low"] }
+{
+  "approvals": [
+    {
+      "id": "req-1",
+      "source": { "kind": "agent", "agent": "harn", "thread_id": "t-1" },
+      "kind": "execute",
+      "title": "Run cargo test",
+      "command": "cargo test",
+      "project": "/home/user/work",
+      "input": "cargo test",
+      "expires_unix": 1700000030,
+      "requires_human": false
+    }
+  ]
+}
 ```
 
-`models` leaves out embedding models. `levels` is the reasoning list for the current model. A catalog failure returns a short error. The current model stays.
+`kind` is `read`, `edit`, `execute`, or `fetch`. Optional fields on an approval are `command`, `path`, `project`, `resource`, and `expires_unix`.
 
-### `session/model`
+### `session/decide`
 
 Params:
 
 ```json
-{ "session_id": "...", "model": "..." }
+{ "session_id": "...", "request_id": "req-1", "decision": "allow_always" }
+```
+
+`decision` is `allow`, `allow_always`, or `deny`.
+
+Result: `{}`
+
+If `request_id` is not waiting, `mancerd` returns error `-32003`.
+
+## Bot methods
+
+### `bot/list`
+
+Params:
+
+```json
+{ "session_id": "..." }
 ```
 
 Result:
 
 ```json
-{ "levels": ["none", "low"] }
+{
+  "bots": [
+    {
+      "config": {
+        "id": "qa-bot",
+        "name": "QA Bot",
+        "role_prompt": "Test web flows.",
+        "vm_mode": "hybrid",
+        "model": "...",
+        "thinking": "medium",
+        "profile_id": "default",
+        "credential_aliases": ["github"],
+        "project": "/home/user/work"
+      },
+      "presence": { "state": "idle" }
+    }
+  ]
+}
 ```
 
-This sets the model on the active thread. It does not write a Mancer config key. `levels` is the reasoning list for the new model. A change is rejected while a turn or a permission is open.
+`vm_mode` is `coding`, `browser`, or `hybrid`.
+`presence.state` is `idle`, `booting_vm`, `working`, `waiting_approval`, `human_takeover` (`view_url`, `reason`), `sleeping` (`wake_unix`, `note`), or `failed` (`error`).
 
-### `session/thinking`
+### `bot/save`
 
 Params:
 
 ```json
-{ "session_id": "...", "level": "low" }
+{ "session_id": "...", "bot": { "id": "qa-bot", "name": "QA Bot", "role_prompt": "...", "vm_mode": "coding", "model": "...", "thinking": "low", "credential_aliases": [] } }
+```
+
+Result: one `BotSummary` object (`config` and `presence`).
+
+### `bot/delete`
+
+Params:
+
+```json
+{ "session_id": "...", "bot_id": "qa-bot" }
 ```
 
 Result: `{}`
 
-This sets the reasoning level on the active thread. A level the model does not accept is rejected. A change is rejected while a turn or a permission is open.
-
-### `session/paths`
+### `bot/wake`
 
 Params:
 
 ```json
-{ "session_id": "...", "query": "src" }
+{ "session_id": "...", "bot_id": "qa-bot", "prompt": "Check open pull requests." }
 ```
 
-`query` may be empty.
+`prompt` is optional.
+
+Result: `{}`
+
+### `bot/pause`
+
+Params:
+
+```json
+{ "session_id": "...", "bot_id": "qa-bot" }
+```
+
+Result: `{}`
+
+### `bot/live_view`
+
+Params:
+
+```json
+{ "session_id": "...", "bot_id": "qa-bot", "interactive": true }
+```
 
 Result:
 
 ```json
-{ "paths": ["src/main.rs"] }
+{
+  "ws_url": "ws://127.0.0.1:42000/ws",
+  "view_url": "http://127.0.0.1:42000/view",
+  "width": 1280,
+  "height": 800,
+  "interactive": true
+}
 ```
 
-The list has at most 20 workspace paths. The window inserts `@` plus the path.
+### `bot/release_takeover`
+
+Params:
+
+```json
+{ "session_id": "...", "bot_id": "qa-bot" }
+```
+
+Result: `{}`
+
+## Service methods
 
 ### `service/list`
 
@@ -201,7 +412,7 @@ Result:
 { "services": [ { "id": "local/api", "name": "api", "state": "running", "port": 41000, "on_crash": "report" } ] }
 ```
 
-`state` is `stopped`, `starting`, `running`, `unhealthy`, `backing_off`, or `failed`. `on_crash` is `report` or `investigate`. `investigate` is recorded only. It does not start an agent. This call does not wait for a turn.
+`state` is `stopped`, `starting`, `running`, `unhealthy`, `backing_off`, or `failed`. `on_crash` is `report` or `investigate`.
 
 ### `service/logs`
 
@@ -217,7 +428,7 @@ Result:
 { "text": "..." }
 ```
 
-`text` is the tail of the process output. It does not include environment values.
+`text` holds the tail of the process output and excludes environment values.
 
 ### `service/start`
 
@@ -227,9 +438,7 @@ Params:
 { "session_id": "...", "name": "api", "project": "/work/acme", "run": "cargo run --bin api" }
 ```
 
-Result: one service object, the same fields as a list row.
-
-This starts an ephemeral service for the session. The result arrives when the process is spawned. It does not wait until the process is healthy. A second copy of the same name gets another port.
+Result: one `ServiceStatus` object.
 
 ### `service/stop`
 
@@ -261,15 +470,19 @@ Params:
 
 Result: `{}`
 
-This writes `automations/agent/<name>.lua` in the config directory and reloads it. The file mode is `0600`. A missing config directory is an error.
+This call writes `automations/agent/<name>.lua` with mode `0600` and reloads the config.
+
+## Review methods
 
 ### `review/list`
 
 Params:
 
 ```json
-{ "session_id": "..." }
+{ "session_id": "...", "folder": "/work/acme" }
 ```
+
+`folder` must be an absolute host path at a git root.
 
 Result:
 
@@ -277,14 +490,12 @@ Result:
 { "reviews": [ { "id": "abc", "branch": "mancer/abc", "path": "/work/acme/.mancer/worktrees/abc", "base_ref": "abc123" } ] }
 ```
 
-The list is the daemon's task worktrees for the project directory. It does not include another agent's trees. If the project directory is not the git root, the call returns an error. This call does not wait for a turn.
-
 ### `review/diff`
 
 Params:
 
 ```json
-{ "session_id": "...", "id": "abc" }
+{ "session_id": "...", "folder": "/work/acme", "id": "abc" }
 ```
 
 Result:
@@ -293,31 +504,33 @@ Result:
 { "diff": "..." }
 ```
 
-`diff` is capped. The base is the recorded base, then `HEAD`.
-
 ### `review/accept`
 
 Params:
 
 ```json
-{ "session_id": "...", "id": "abc" }
+{ "session_id": "...", "folder": "/work/acme", "id": "abc" }
 ```
 
 Result: `{}`
 
-This merges `mancer/<id>` into the current branch, then removes the worktree and the branch. The merge is allowed on `main` and `master`. There is no push.
+This call merges `mancer/<id>` into the current branch, removes the worktree, and deletes the branch.
 
 ### `review/toss`
 
 Params:
 
 ```json
-{ "session_id": "...", "id": "abc" }
+{ "session_id": "...", "folder": "/work/acme", "id": "abc" }
 ```
 
 Result: `{}`
 
-This removes the worktree and the branch. An unmerged branch is refused.
+**Warning:** This call discards uncommitted and unmerged work in `mancer/<id>`.
+
+`mancerd` removes the worktree and force-deletes `mancer/<id>`, even when the branch has unmerged commits.
+
+## Config methods
 
 ### `config/get`
 
@@ -339,8 +552,6 @@ Result:
 }
 ```
 
-`section` is `agents`. An unknown section is an error. `from_cli` is true when `--agent` replaced the list. `state` is `running` or `failed`. `error` is empty when the process started.
-
 ### `config/set`
 
 Params:
@@ -353,25 +564,34 @@ Params:
 }
 ```
 
-Result: the same object as `config/get`, after the daemon applies the list.
+Result: the updated `AgentSection` object.
 
-The daemon writes `agents.lua`. It starts a new name, stops a removed name, and restarts a name whose arguments changed. `from_cli` true refuses the write. A turn or a permission blocks the call.
+An agent `name` has 1 to 32 characters from `a-z`, `0-9`, and `-`. `argv` holds 1 to 32 strings of at most 256 bytes each. `mancerd` executes the program directly without a shell.
 
-A name is 1–32 characters from `a-z`, `0-9`, and `-`. The list holds 1–16 agents. `argv` holds 1–32 strings. Each string is at most 256 bytes and has no NUL or newline. The daemon starts that program with that argument vector. It does not use a shell.
+## Job methods
 
 ### `job/list`
 
-Params: `{ "session_id": "..." }`
+Params:
+
+```json
+{ "session_id": "..." }
+```
 
 Result: `{ "jobs": [ ... ], "runs": [ ... ] }`
 
-A job has `id`, `name`, `when`, `next`, `last_result`, `paused`, `owner`, `created_by`, `session`, `kind`, `catch_up`, `overlap`, `rate`, `prompt`, `project`, and `managed`. `kind` is `schedule` or `event`. A run has `name`, `at`, `message`, `response`, `thread`, and `done`.
+Each job includes `id`, `name`, `when`, `next`, `last_result`, `paused`, `owner`, `created_by`, `session`, `kind`, `catch_up`, `overlap`, `rate`, `prompt`, `project`, `agent`, `worktree`, and `managed`.
+Each run includes `name`, `at`, `message`, `response`, `thread`, `agent`, and `done`.
 
 ### `job/run`, `job/pause`, `job/resume`, `job/remove`
 
-Params: `{ "session_id": "...", "id": "..." }`
+Params:
 
-Result: the same object as `job/list`.
+```json
+{ "session_id": "...", "id": "..." }
+```
+
+Result: the updated `JobList` object.
 
 ### `job/save`
 
@@ -387,21 +607,27 @@ Params:
   "rate": "15m",
   "prompt": "...",
   "project": "/home/user/work",
+  "agent": "bot:qa-bot",
+  "worktree": true,
   "previous": ""
 }
 ```
 
-`catch_up` is `skip`, `once`, or `all`. `overlap` is `skip`, `queue`, or `parallel`. `previous` renames a managed job. Result: the same object as `job/list`.
+`agent` accepts `mine`, `chief`, a valid agent name, or `bot:<bot_id>`. `catch_up` is `skip`, `once`, or `all`. `overlap` is `skip`, `queue`, or `parallel`.
+
+Result: the updated `JobList` object.
+
+## Filesystem methods
 
 ### `fs/list`
 
 Params:
 
 ```json
-{ "session_id": "...", "path": "src" }
+{ "session_id": "...", "folder": "/home/user/work", "path": "src" }
 ```
 
-`path` is relative to the active thread folder. An empty path lists that folder.
+`folder` is an absolute host directory. `path` is relative to `folder` and may be empty.
 
 Result:
 
@@ -413,14 +639,14 @@ Result:
 }
 ```
 
-`kind` is `dir` or `file`. The list holds at most 2,000 entries. A path with `..`, an absolute path, or a symlink that leaves the folder is an error.
+`mancerd` rejects any `path` or symlink that leaves `folder`.
 
 ### `fs/read`
 
 Params:
 
 ```json
-{ "session_id": "...", "path": "src/main.rs" }
+{ "session_id": "...", "folder": "/home/user/work", "path": "src/main.rs" }
 ```
 
 Result:
@@ -429,7 +655,7 @@ Result:
 { "path": "src/main.rs", "text": "...", "version": "1710000000:0:12" }
 ```
 
-`text` is UTF-8 and at most 512 KiB. A binary file is an error. `version` is the modification time and the byte length.
+`text` is UTF-8 and at most 512 KiB.
 
 ### `fs/write`
 
@@ -438,13 +664,14 @@ Params:
 ```json
 {
   "session_id": "...",
+  "folder": "/home/user/work",
   "path": "src/main.rs",
   "text": "...",
   "expected_version": "1710000000:0:12"
 }
 ```
 
-`expected_version` may be omitted. When it is set and the file changed, the call returns an error and the file stays as it was.
+`expected_version` is optional. When `expected_version` does not match the current file version, `mancerd` rejects the write.
 
 Result:
 
@@ -452,25 +679,23 @@ Result:
 { "path": "src/main.rs", "version": "1710000001:0:14" }
 ```
 
-The write is atomic. The file stays inside the active thread folder.
+## Terminal methods
 
 ### `terminal/open`
 
 Params:
 
 ```json
-{ "session_id": "...", "cols": 80, "rows": 24 }
+{ "session_id": "...", "folder": "/home/user/work", "cols": 80, "rows": 24 }
 ```
 
-`cols` is 2–500. `rows` is 2–200. A session holds at most 4 terminals.
+`folder` is an absolute host directory. `cols` is 2 to 500. `rows` is 2 to 200.
 
 Result:
 
 ```json
 { "terminal_id": "t1", "cwd": "/home/user/work" }
 ```
-
-The shell starts in the active thread folder. Output arrives as `terminal_output` events.
 
 ### `terminal/write`
 
@@ -480,7 +705,7 @@ Params:
 { "session_id": "...", "terminal_id": "t1", "data": "bHM=" }
 ```
 
-`data` is base64. The decoded bytes are at most 64 KiB.
+`data` is base64 and decodes to at most 64 KiB.
 
 Result: `{}`
 
@@ -504,41 +729,40 @@ Params:
 
 Result: `{}`
 
-This stops the shell. A later `terminal_exit` event may also arrive.
-
 ## Events
 
 Method: `session/event`
 
-The params object has a `type` field.
+Each notification carries a `type` tag in `params`.
 
 | `type` | Fields |
 | --- | --- |
-| `assistant` | `text` |
-| `thinking` | `text` |
-| `tool` | `id`, `text`, `input`, `output` |
-| `permission_requested` | `request` (`id`, `kind`, `title`, optional `command`, optional `path`) |
-| `memory` | `marker` (`injected` or `saved`), `text` |
-| `turn_ended` | none |
-| `error` | `message` |
+| `assistant` | `source` (`TurnSource`), `text` |
+| `thinking` | `source` (`TurnSource`), `text` |
+| `tool` | `source` (`TurnSource`), `id`, `text`, `input`, `output` |
+| `memory` | `source` (`TurnSource`), `marker` (`injected` or `saved`), `text` |
+| `turn_ended` | `source` (`TurnSource`) |
+| `error` | optional `source` (`TurnSource`), `message` |
+| `permission_requested` | `request` (`PermissionRequest`) |
+| `approval_resolved` | `request_id`, `decision` (`allow`, `allow_always`, or `deny`) |
+| `bot_changed` | `bot` (`BotSummary`) |
+| `takeover_requested` | `bot_id`, `thread_id`, `reason`, `view_url`, `ws_url` |
 | `service` | `id`, `name`, `state`, `on_crash` |
 | `job` | `id` |
 | `review` | `id` |
 | `terminal_output` | `terminal_id`, `data` (base64 bytes) |
 | `terminal_exit` | `terminal_id`, `code` |
 
-`kind` is `read`, `edit`, `execute`, or `fetch`.
-
 ## Errors
 
 | Code | Meaning |
 | --- | --- |
-| `-32700` | The frame is not JSON |
-| `-32600` | The frame is not a request |
-| `-32601` | The method is unknown |
-| `-32602` | The params are invalid |
-| `-32001` | A session is already open |
-| `-32002` | The session id does not match |
-| `-32003` | No permission is waiting |
-| `-32004` | A turn is already running, or the turn failed |
-| `-32005` | The daemon hit an internal failure |
+| `-32700` | The frame is not valid JSON |
+| `-32600` | The frame is not a valid request |
+| `-32601` | The method name is unknown |
+| `-32602` | The request parameters are invalid |
+| `-32001` | Session limit error |
+| `-32002` | The `session_id` is unknown |
+| `-32003` | The `request_id` has no open approval |
+| `-32004` | A turn is already running on the target, or the turn failed |
+| `-32005` | `mancerd` hit an internal failure |

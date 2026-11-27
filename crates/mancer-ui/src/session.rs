@@ -7,23 +7,41 @@ use std::thread;
 use std::time::Duration;
 
 use mancer_protocol::{
-    AgentConfig, AgentSection, Client, Decision, FsEntry, FsFile, FsWritten, JobList, JobSave,
-    ModelList, OpenedThread, ReviewRow, ServerNotice, ServiceStatus, SessionId, ThreadRow,
+    AgentConfig, AgentSection, BotConfig, BotId, BotSummary, Client, Decision, FsEntry, FsFile,
+    FsWritten, JobList, JobSave, LiveViewOpened, ModelList, OpenTarget, OpenedThread,
+    PermissionRequest, RequestId, ReviewRow, ServerNotice, ServiceStatus, SessionId, ThreadRow,
+    TurnSource, valid_host_folder,
 };
 
 pub(crate) struct Loaded {
-    pub(super) threads: Vec<ThreadRow>,
-    pub(super) opened: Option<Result<OpenedThread, String>>,
-    pub(super) models: Option<Result<ModelList, String>>,
+    pub(crate) default_project: String,
+    pub(crate) threads: Vec<ThreadRow>,
+    pub(crate) opened: Option<Result<OpenedThread, String>>,
+    pub(crate) models: Option<Result<ModelList, String>>,
 }
 
 pub(crate) enum Note {
     Status(String),
     Notice(ServerNotice),
-    Decided(Decision),
-    PromptDone,
-    PromptFailed(String),
-    DecideFailed(String),
+    Approvals(Vec<PermissionRequest>),
+    Decided {
+        request_id: RequestId,
+        decision: Decision,
+    },
+    DecideFailed {
+        request_id: RequestId,
+        message: String,
+    },
+    PromptDone {
+        target: TurnSource,
+    },
+    PromptFailed {
+        target: TurnSource,
+        message: String,
+    },
+    Cancelled {
+        target: TurnSource,
+    },
     Loaded(Loaded),
     Threads(Vec<ThreadRow>),
     Opened {
@@ -34,19 +52,34 @@ pub(crate) enum Note {
         ticket: u64,
         message: String,
     },
-    Models(ModelList),
-    Thinking(String),
+    Models {
+        target: TurnSource,
+        list: ModelList,
+    },
+    Thinking {
+        target: TurnSource,
+        level: String,
+    },
     Paths {
+        folder: String,
         query: String,
         paths: Vec<String>,
     },
     CallFailed(String),
     Deleted {
-        agent: String,
-        id: String,
+        target: TurnSource,
         opened: Option<OpenedThread>,
     },
     Agents(AgentSection),
+    Bots(Vec<BotSummary>),
+    BotSaved(BotSummary),
+    BotDeleted(BotId),
+    BotFailed(String),
+    LiveViewOpened {
+        bot_id: BotId,
+        opened: LiveViewOpened,
+    },
+    TakeoverReleased(BotId),
     Services(Vec<ServiceStatus>),
     ServiceLogs {
         id: String,
@@ -94,48 +127,97 @@ impl Link {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum Command {
-    Prompt(String),
-    Decide(mancer_protocol::RequestId, Decision),
+    Prompt {
+        target: TurnSource,
+        text: String,
+    },
+    Cancel {
+        target: TurnSource,
+    },
+    Decide(RequestId, Decision),
+    Approvals,
     Open {
-        agent: Option<String>,
-        id: Option<String>,
-        folder: String,
+        target: OpenTarget,
+        folder: Option<String>,
         ticket: u64,
     },
     Refresh,
-    Model(String),
-    Thinking(String),
-    Models,
-    Paths(String),
+    Model {
+        target: TurnSource,
+        model: String,
+    },
+    Thinking {
+        target: TurnSource,
+        level: String,
+    },
+    Models {
+        target: TurnSource,
+    },
+    Paths {
+        folder: String,
+        query: String,
+    },
     Delete {
-        agent: String,
-        id: String,
+        target: TurnSource,
     },
     ConfigGet,
     ConfigSet(Vec<AgentConfig>),
+    BotList,
+    BotSave(BotConfig),
+    BotDelete(BotId),
+    BotWake {
+        bot_id: BotId,
+        prompt: Option<String>,
+    },
+    BotPause(BotId),
+    BotLiveView {
+        bot_id: BotId,
+        interactive: bool,
+    },
+    BotReleaseTakeover(BotId),
     Services,
     ServiceLogs(String),
     ServiceStop(String),
     ServiceRestart(String),
-    ReviewDiff(String),
-    ReviewAccept(String),
-    ReviewToss(String),
-    Reviews,
+    ReviewDiff {
+        folder: String,
+        id: String,
+    },
+    ReviewAccept {
+        folder: String,
+        id: String,
+    },
+    ReviewToss {
+        folder: String,
+        id: String,
+    },
+    Reviews {
+        folder: String,
+    },
     Jobs,
     JobRun(String),
     JobPause(String),
     JobResume(String),
     JobSave(JobSave),
     JobRemove(String),
-    FsList(String),
-    FsRead(String),
+    FsList {
+        folder: String,
+        path: String,
+    },
+    FsRead {
+        folder: String,
+        path: String,
+    },
     FsWrite {
+        folder: String,
         path: String,
         text: String,
         version: Option<String>,
     },
     TerminalOpen {
+        folder: String,
         cols: u16,
         rows: u16,
     },
@@ -172,24 +254,26 @@ impl Link {
         }
     }
 
-    pub(crate) fn prompt(&self, text: String) {
-        let _ = self.commands.send(Command::Prompt(text));
+    pub(crate) fn prompt(&self, target: TurnSource, text: String) {
+        let _ = self.commands.send(Command::Prompt { target, text });
     }
 
-    pub(crate) fn decide(&self, id: mancer_protocol::RequestId, decision: Decision) {
+    pub(crate) fn cancel(&self, target: TurnSource) {
+        let _ = self.commands.send(Command::Cancel { target });
+    }
+
+    pub(crate) fn decide(&self, id: RequestId, decision: Decision) {
         let _ = self.commands.send(Command::Decide(id, decision));
     }
 
-    pub(crate) fn open(
-        &self,
-        agent: Option<String>,
-        id: Option<String>,
-        folder: String,
-        ticket: u64,
-    ) {
+    #[allow(dead_code)]
+    pub(crate) fn approvals(&self) {
+        let _ = self.commands.send(Command::Approvals);
+    }
+
+    pub(crate) fn open(&self, target: OpenTarget, folder: Option<String>, ticket: u64) {
         let _ = self.commands.send(Command::Open {
-            agent,
-            id,
+            target,
             folder,
             ticket,
         });
@@ -199,24 +283,24 @@ impl Link {
         let _ = self.commands.send(Command::Refresh);
     }
 
-    pub(crate) fn set_model(&self, model: String) {
-        let _ = self.commands.send(Command::Model(model));
+    pub(crate) fn set_model(&self, target: TurnSource, model: String) {
+        let _ = self.commands.send(Command::Model { target, model });
     }
 
-    pub(crate) fn set_thinking(&self, level: String) {
-        let _ = self.commands.send(Command::Thinking(level));
+    pub(crate) fn set_thinking(&self, target: TurnSource, level: String) {
+        let _ = self.commands.send(Command::Thinking { target, level });
     }
 
-    pub(crate) fn models(&self) {
-        let _ = self.commands.send(Command::Models);
+    pub(crate) fn models(&self, target: TurnSource) {
+        let _ = self.commands.send(Command::Models { target });
     }
 
-    pub(crate) fn paths(&self, query: String) {
-        let _ = self.commands.send(Command::Paths(query));
+    pub(crate) fn paths(&self, folder: String, query: String) {
+        let _ = self.commands.send(Command::Paths { folder, query });
     }
 
-    pub(crate) fn delete(&self, agent: String, id: String) {
-        let _ = self.commands.send(Command::Delete { agent, id });
+    pub(crate) fn delete(&self, target: TurnSource) {
+        let _ = self.commands.send(Command::Delete { target });
     }
 
     pub(crate) fn config_get(&self) {
@@ -225,6 +309,37 @@ impl Link {
 
     pub(crate) fn config_set(&self, agents: Vec<AgentConfig>) {
         let _ = self.commands.send(Command::ConfigSet(agents));
+    }
+
+    pub(crate) fn bots(&self) {
+        let _ = self.commands.send(Command::BotList);
+    }
+
+    pub(crate) fn bot_save(&self, bot: BotConfig) {
+        let _ = self.commands.send(Command::BotSave(bot));
+    }
+
+    pub(crate) fn bot_delete(&self, bot_id: BotId) {
+        let _ = self.commands.send(Command::BotDelete(bot_id));
+    }
+
+    pub(crate) fn bot_wake(&self, bot_id: BotId, prompt: Option<String>) {
+        let _ = self.commands.send(Command::BotWake { bot_id, prompt });
+    }
+
+    pub(crate) fn bot_pause(&self, bot_id: BotId) {
+        let _ = self.commands.send(Command::BotPause(bot_id));
+    }
+
+    pub(crate) fn bot_live_view(&self, bot_id: BotId, interactive: bool) {
+        let _ = self.commands.send(Command::BotLiveView {
+            bot_id,
+            interactive,
+        });
+    }
+
+    pub(crate) fn bot_release_takeover(&self, bot_id: BotId) {
+        let _ = self.commands.send(Command::BotReleaseTakeover(bot_id));
     }
 
     pub(crate) fn services(&self) {
@@ -243,20 +358,20 @@ impl Link {
         let _ = self.commands.send(Command::ServiceRestart(id));
     }
 
-    pub(crate) fn review_diff(&self, id: String) {
-        let _ = self.commands.send(Command::ReviewDiff(id));
+    pub(crate) fn review_diff(&self, folder: String, id: String) {
+        let _ = self.commands.send(Command::ReviewDiff { folder, id });
     }
 
-    pub(crate) fn review_accept(&self, id: String) {
-        let _ = self.commands.send(Command::ReviewAccept(id));
+    pub(crate) fn review_accept(&self, folder: String, id: String) {
+        let _ = self.commands.send(Command::ReviewAccept { folder, id });
     }
 
-    pub(crate) fn review_toss(&self, id: String) {
-        let _ = self.commands.send(Command::ReviewToss(id));
+    pub(crate) fn review_toss(&self, folder: String, id: String) {
+        let _ = self.commands.send(Command::ReviewToss { folder, id });
     }
 
-    pub(crate) fn reviews(&self) {
-        let _ = self.commands.send(Command::Reviews);
+    pub(crate) fn reviews(&self, folder: String) {
+        let _ = self.commands.send(Command::Reviews { folder });
     }
 
     pub(crate) fn jobs(&self) {
@@ -283,24 +398,33 @@ impl Link {
         let _ = self.commands.send(Command::JobRemove(id));
     }
 
-    pub(crate) fn fs_list(&self, path: String) {
-        let _ = self.commands.send(Command::FsList(path));
+    pub(crate) fn fs_list(&self, folder: String, path: String) {
+        let _ = self.commands.send(Command::FsList { folder, path });
     }
 
-    pub(crate) fn fs_read(&self, path: String) {
-        let _ = self.commands.send(Command::FsRead(path));
+    pub(crate) fn fs_read(&self, folder: String, path: String) {
+        let _ = self.commands.send(Command::FsRead { folder, path });
     }
 
-    pub(crate) fn fs_write(&self, path: String, text: String, version: Option<String>) {
+    pub(crate) fn fs_write(
+        &self,
+        folder: String,
+        path: String,
+        text: String,
+        version: Option<String>,
+    ) {
         let _ = self.commands.send(Command::FsWrite {
+            folder,
             path,
             text,
             version,
         });
     }
 
-    pub(crate) fn terminal_open(&self, cols: u16, rows: u16) {
-        let _ = self.commands.send(Command::TerminalOpen { cols, rows });
+    pub(crate) fn terminal_open(&self, folder: String, cols: u16, rows: u16) {
+        let _ = self
+            .commands
+            .send(Command::TerminalOpen { folder, cols, rows });
     }
 
     pub(crate) fn terminal_write(&self, terminal_id: String, data: Vec<u8>) {
@@ -328,89 +452,18 @@ pub(crate) fn connect_loop(slot: Arc<Slot>, notes: Sender<Note>, path: PathBuf) 
         let connected = lock(&slot.client).is_some();
         if !connected {
             match Client::connect(&path).and_then(|client| {
-                let session = client.session_start()?;
-                Ok((client, session))
+                let started = client.session_start()?;
+                Ok((client, started))
             }) {
-                Ok((client, session)) => {
+                Ok((client, started)) => {
                     let client = Arc::new(client);
+                    let session = started.session_id;
+                    let default_project = started.project;
                     *lock(&slot.session) = Some(session.clone());
                     *lock(&slot.client) = Some(Arc::clone(&client));
                     reported_missing = false;
                     let _ = notes.send(Note::Status("Connected.".into()));
-                    match client.threads(&session) {
-                        Ok(threads) => {
-                            let (opened, models) = if threads.is_empty() {
-                                (None, None)
-                            } else {
-                                let first = threads.first();
-                                let open_agent = first.and_then(|row| {
-                                    if row.agent.is_empty() {
-                                        None
-                                    } else {
-                                        Some(row.agent.clone())
-                                    }
-                                });
-                                let open_id = first.map(|row| row.id.clone());
-                                let opened = client
-                                    .open_thread(
-                                        &session,
-                                        open_agent.as_deref(),
-                                        open_id.as_deref(),
-                                        None,
-                                    )
-                                    .map_err(|error| error.to_string());
-                                let models = if opened.is_ok() {
-                                    Some(client.models(&session).map_err(|error| error.to_string()))
-                                } else {
-                                    None
-                                };
-                                (Some(opened), models)
-                            };
-                            let _ = notes.send(Note::Loaded(Loaded {
-                                threads,
-                                opened,
-                                models,
-                            }));
-                            match client.config_get(&session) {
-                                Ok(section) => {
-                                    let _ = notes.send(Note::Agents(section));
-                                }
-                                Err(error) => {
-                                    let _ = notes.send(Note::CallFailed(error.to_string()));
-                                }
-                            }
-                            match client.services(&session) {
-                                Ok(services) => {
-                                    let _ = notes.send(Note::Services(services));
-                                }
-                                Err(error) => {
-                                    let _ = notes.send(Note::CallFailed(error.to_string()));
-                                }
-                            }
-                            match client.jobs(&session) {
-                                Ok(jobs) => {
-                                    let _ = notes.send(Note::Jobs(jobs));
-                                }
-                                Err(error) => {
-                                    let _ = notes.send(Note::CallFailed(error.to_string()));
-                                }
-                            }
-                            match client.reviews(&session) {
-                                Ok(rows) => {
-                                    let _ = notes.send(Note::Reviews(rows));
-                                }
-                                Err(error) => {
-                                    let _ = notes.send(Note::ReviewFailed {
-                                        id: String::new(),
-                                        message: error.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            let _ = notes.send(Note::Status(error.to_string()));
-                        }
-                    }
+                    load_initial_session(&client, &session, default_project, &notes);
                 }
                 Err(error) => {
                     let missing = matches!(error, mancer_protocol::ProtocolError::Io { .. });
@@ -449,6 +502,106 @@ pub(crate) fn connect_loop(slot: Arc<Slot>, notes: Sender<Note>, path: PathBuf) 
     }
 }
 
+pub(crate) fn load_initial_session(
+    client: &Client,
+    session: &SessionId,
+    default_project: String,
+    notes: &Sender<Note>,
+) {
+    let mut review_folder = valid_host_folder(&default_project).then(|| default_project.clone());
+    match client.threads(session) {
+        Ok(threads) => {
+            let (opened, models) = if let Some(first) = threads.first() {
+                let open_target = OpenTarget::from(first.target.clone());
+                let opened = client
+                    .open_thread(session, &open_target, first.folder.as_deref())
+                    .map_err(|error| error.to_string());
+                if let Ok(opened_thread) = &opened
+                    && let Some(folder) = opened_thread
+                        .folder
+                        .as_deref()
+                        .filter(|folder| valid_host_folder(folder))
+                {
+                    review_folder = Some(folder.to_string());
+                }
+                let models = match &opened {
+                    Ok(opened_thread) => Some(
+                        client
+                            .models(session, &opened_thread.target)
+                            .map_err(|error| error.to_string()),
+                    ),
+                    Err(_) => None,
+                };
+                (Some(opened), models)
+            } else {
+                (None, None)
+            };
+            let _ = notes.send(Note::Loaded(Loaded {
+                default_project,
+                threads,
+                opened,
+                models,
+            }));
+        }
+        Err(error) => {
+            let _ = notes.send(Note::Status(error.to_string()));
+        }
+    }
+    match client.bots(session) {
+        Ok(bots) => {
+            let _ = notes.send(Note::Bots(bots));
+        }
+        Err(error) => {
+            let _ = notes.send(Note::CallFailed(error.to_string()));
+        }
+    }
+    match client.approvals(session) {
+        Ok(approvals) => {
+            let _ = notes.send(Note::Approvals(approvals));
+        }
+        Err(error) => {
+            let _ = notes.send(Note::CallFailed(error.to_string()));
+        }
+    }
+    match client.config_get(session) {
+        Ok(section) => {
+            let _ = notes.send(Note::Agents(section));
+        }
+        Err(error) => {
+            let _ = notes.send(Note::CallFailed(error.to_string()));
+        }
+    }
+    match client.services(session) {
+        Ok(services) => {
+            let _ = notes.send(Note::Services(services));
+        }
+        Err(error) => {
+            let _ = notes.send(Note::CallFailed(error.to_string()));
+        }
+    }
+    match client.jobs(session) {
+        Ok(jobs) => {
+            let _ = notes.send(Note::Jobs(jobs));
+        }
+        Err(error) => {
+            let _ = notes.send(Note::CallFailed(error.to_string()));
+        }
+    }
+    if let Some(folder) = review_folder {
+        match client.reviews(session, &folder) {
+            Ok(rows) => {
+                let _ = notes.send(Note::Reviews(rows));
+            }
+            Err(error) => {
+                let _ = notes.send(Note::ReviewFailed {
+                    id: String::new(),
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+}
+
 pub(crate) fn command_loop(slot: Arc<Slot>, commands: Receiver<Command>, notes: Sender<Note>) {
     while let Ok(command) = commands.recv() {
         if ordered_terminal(&command) {
@@ -475,29 +628,53 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
     let client = lock(&slot.client).clone();
     let session = lock(&slot.session).clone();
     let (Some(client), Some(session)) = (client, session) else {
+        let message = "The daemon has no session yet.".to_string();
         let note = match command {
-            Command::Prompt(_) => Note::PromptFailed("The daemon has no session yet.".into()),
-            Command::Decide(_, _) => Note::DecideFailed("The daemon has no session yet.".into()),
-            _ => Note::CallFailed("The daemon has no session yet.".into()),
+            Command::Prompt { target, .. } => Note::PromptFailed { target, message },
+            Command::Decide(request_id, _) => Note::DecideFailed {
+                request_id,
+                message,
+            },
+            Command::Open { ticket, .. } => Note::OpenFailed { ticket, message },
+            Command::BotSave(_) | Command::BotDelete(_) => Note::BotFailed(message),
+            _ => Note::CallFailed(message),
         };
         let _ = notes.send(note);
         return;
     };
     let note = match command {
-        Command::Prompt(text) => match client.prompt(&session, &text) {
-            Ok(()) => Note::PromptDone,
-            Err(error) => Note::PromptFailed(error.to_string()),
+        Command::Prompt { target, text } => match client.prompt(&session, &target, &text) {
+            Ok(()) => Note::PromptDone { target },
+            Err(error) => Note::PromptFailed {
+                target,
+                message: error.to_string(),
+            },
         },
-        Command::Decide(id, decision) => match client.decide(&session, &id, decision) {
-            Ok(()) => Note::Decided(decision),
-            Err(error) => Note::DecideFailed(error.to_string()),
+        Command::Cancel { target } => match client.cancel(&session, &target) {
+            Ok(()) => Note::Cancelled { target },
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::Decide(request_id, decision) => {
+            match client.decide(&session, &request_id, decision) {
+                Ok(()) => Note::Decided {
+                    request_id,
+                    decision,
+                },
+                Err(error) => Note::DecideFailed {
+                    request_id,
+                    message: error.to_string(),
+                },
+            }
+        }
+        Command::Approvals => match client.approvals(&session) {
+            Ok(rows) => Note::Approvals(rows),
+            Err(error) => Note::CallFailed(error.to_string()),
         },
         Command::Open {
-            agent,
-            id,
+            target,
             folder,
             ticket,
-        } => match client.open_thread(&session, agent.as_deref(), id.as_deref(), Some(&folder)) {
+        } => match client.open_thread(&session, &target, folder.as_deref()) {
             Ok(opened) => Note::Opened { opened, ticket },
             Err(error) => Note::OpenFailed {
                 ticket,
@@ -508,28 +685,31 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             Ok(rows) => Note::Threads(rows),
             Err(error) => Note::CallFailed(error.to_string()),
         },
-        Command::Model(model) => match client.set_model(&session, &model) {
-            Ok(list) => Note::Models(list),
+        Command::Model { target, model } => match client.set_model(&session, &target, &model) {
+            Ok(list) => Note::Models { target, list },
             Err(error) => Note::CallFailed(error.to_string()),
         },
-        Command::Thinking(level) => match client.set_thinking(&session, &level) {
-            Ok(()) => Note::Thinking(level),
+        Command::Thinking { target, level } => match client.set_thinking(&session, &target, &level)
+        {
+            Ok(()) => Note::Thinking { target, level },
             Err(error) => Note::CallFailed(error.to_string()),
         },
-        Command::Models => match client.models(&session) {
-            Ok(list) => Note::Models(list),
+        Command::Models { target } => match client.models(&session, &target) {
+            Ok(list) => Note::Models { target, list },
             Err(error) => Note::CallFailed(error.to_string()),
         },
-        Command::Paths(query) => match client.paths(&session, &query) {
-            Ok(paths) => Note::Paths { query, paths },
+        Command::Paths { folder, query } => match client.paths(&session, &folder, &query) {
+            Ok(paths) => Note::Paths {
+                folder,
+                query,
+                paths,
+            },
             Err(error) => Note::CallFailed(error.to_string()),
         },
-        Command::Delete { agent, id } => {
-            match client.delete_thread(&session, Some(agent.as_str()), &id) {
-                Ok(opened) => Note::Deleted { agent, id, opened },
-                Err(error) => Note::CallFailed(error.to_string()),
-            }
-        }
+        Command::Delete { target } => match client.delete_thread(&session, &target) {
+            Ok(opened) => Note::Deleted { target, opened },
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
         Command::ConfigGet => match client.config_get(&session) {
             Ok(section) => Note::Agents(section),
             Err(error) => Note::CallFailed(error.to_string()),
@@ -538,6 +718,50 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             Ok(section) => Note::Agents(section),
             Err(error) => Note::CallFailed(error.to_string()),
         },
+        Command::BotList => match client.bots(&session) {
+            Ok(rows) => Note::Bots(rows),
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::BotSave(bot) => match client.bot_save(&session, &bot) {
+            Ok(summary) => Note::BotSaved(summary),
+            Err(error) => Note::BotFailed(error.to_string()),
+        },
+        Command::BotDelete(bot_id) => match client.bot_delete(&session, &bot_id) {
+            Ok(()) => Note::BotDeleted(bot_id),
+            Err(error) => Note::BotFailed(error.to_string()),
+        },
+        Command::BotWake { bot_id, prompt } => {
+            match client.bot_wake(&session, &bot_id, prompt.as_deref()) {
+                Ok(()) => match client.bots(&session) {
+                    Ok(rows) => Note::Bots(rows),
+                    Err(error) => Note::CallFailed(error.to_string()),
+                },
+                Err(error) => Note::CallFailed(error.to_string()),
+            }
+        }
+        Command::BotPause(bot_id) => match client.bot_pause(&session, &bot_id) {
+            Ok(()) => match client.bots(&session) {
+                Ok(rows) => Note::Bots(rows),
+                Err(error) => Note::CallFailed(error.to_string()),
+            },
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::BotLiveView {
+            bot_id,
+            interactive,
+        } => match client.bot_live_view(&session, &bot_id, interactive) {
+            Ok(opened) => {
+                launch_browser(&opened.view_url);
+                Note::LiveViewOpened { bot_id, opened }
+            }
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::BotReleaseTakeover(bot_id) => {
+            match client.bot_release_takeover(&session, &bot_id) {
+                Ok(()) => Note::TakeoverReleased(bot_id),
+                Err(error) => Note::CallFailed(error.to_string()),
+            }
+        }
         Command::Services => match client.services(&session) {
             Ok(rows) => Note::Services(rows),
             Err(error) => Note::CallFailed(error.to_string()),
@@ -560,15 +784,30 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             },
             Err(error) => Note::CallFailed(error.to_string()),
         },
-        Command::ReviewDiff(id) => match client.review_diff(&session, &id) {
+        Command::ReviewDiff { folder, id } => match client.review_diff(&session, &folder, &id) {
             Ok(text) => Note::ReviewDiff { id, text },
             Err(error) => Note::ReviewFailed {
                 id,
                 message: error.to_string(),
             },
         },
-        Command::ReviewAccept(id) => match client.review_accept(&session, &id) {
-            Ok(()) => match client.reviews(&session) {
+        Command::ReviewAccept { folder, id } => {
+            match client.review_accept(&session, &folder, &id) {
+                Ok(()) => match client.reviews(&session, &folder) {
+                    Ok(rows) => Note::Reviews(rows),
+                    Err(error) => Note::ReviewFailed {
+                        id,
+                        message: error.to_string(),
+                    },
+                },
+                Err(error) => Note::ReviewFailed {
+                    id,
+                    message: error.to_string(),
+                },
+            }
+        }
+        Command::ReviewToss { folder, id } => match client.review_toss(&session, &folder, &id) {
+            Ok(()) => match client.reviews(&session, &folder) {
                 Ok(rows) => Note::Reviews(rows),
                 Err(error) => Note::ReviewFailed {
                     id,
@@ -577,6 +816,13 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             },
             Err(error) => Note::ReviewFailed {
                 id,
+                message: error.to_string(),
+            },
+        },
+        Command::Reviews { folder } => match client.reviews(&session, &folder) {
+            Ok(rows) => Note::Reviews(rows),
+            Err(error) => Note::ReviewFailed {
+                id: String::new(),
                 message: error.to_string(),
             },
         },
@@ -619,14 +865,7 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             },
             Err(error) => Note::CallFailed(error.to_string()),
         },
-        Command::Reviews => match client.reviews(&session) {
-            Ok(rows) => Note::Reviews(rows),
-            Err(error) => Note::ReviewFailed {
-                id: String::new(),
-                message: error.to_string(),
-            },
-        },
-        Command::FsList(path) => match client.fs_list(&session, &path) {
+        Command::FsList { folder, path } => match client.fs_list(&session, &folder, &path) {
             Ok(list) => Note::FsListed {
                 root: list.root,
                 path: list.path,
@@ -637,7 +876,7 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
                 message: error.to_string(),
             },
         },
-        Command::FsRead(path) => match client.fs_read(&session, &path) {
+        Command::FsRead { folder, path } => match client.fs_read(&session, &folder, &path) {
             Ok(file) => Note::FsRead(file),
             Err(error) => Note::FsFailed {
                 path,
@@ -645,23 +884,26 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             },
         },
         Command::FsWrite {
+            folder,
             path,
             text,
             version,
-        } => match client.fs_write(&session, &path, &text, version.as_deref()) {
+        } => match client.fs_write(&session, &folder, &path, &text, version.as_deref()) {
             Ok(written) => Note::FsWritten(written),
             Err(error) => Note::FsFailed {
                 path,
                 message: error.to_string(),
             },
         },
-        Command::TerminalOpen { cols, rows } => match client.terminal_open(&session, cols, rows) {
-            Ok(opened) => Note::TerminalOpened {
-                terminal_id: opened.terminal_id,
-                cwd: opened.cwd,
-            },
-            Err(error) => Note::TerminalFailed(error.to_string()),
-        },
+        Command::TerminalOpen { folder, cols, rows } => {
+            match client.terminal_open(&session, &folder, cols, rows) {
+                Ok(opened) => Note::TerminalOpened {
+                    terminal_id: opened.terminal_id,
+                    cwd: opened.cwd,
+                },
+                Err(error) => Note::TerminalFailed(error.to_string()),
+            }
+        }
         Command::TerminalWrite { terminal_id, data } => {
             match client.terminal_write(&session, &terminal_id, &data) {
                 Ok(()) => return,
@@ -682,23 +924,88 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
                 Err(error) => Note::TerminalFailed(error.to_string()),
             }
         }
-        Command::ReviewToss(id) => match client.review_toss(&session, &id) {
-            Ok(()) => match client.reviews(&session) {
-                Ok(rows) => Note::Reviews(rows),
-                Err(error) => Note::ReviewFailed {
-                    id,
-                    message: error.to_string(),
-                },
-            },
-            Err(error) => Note::ReviewFailed {
-                id,
-                message: error.to_string(),
-            },
-        },
     };
     let _ = notes.send(note);
 }
 
+/// Accept only bounded `http://` and `https://` URLs with no whitespace or control characters.
+pub(crate) fn safe_browser_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() > 2048
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn launch_browser(raw_url: &str) {
+    let Some(url) = safe_browser_url(raw_url) else {
+        return;
+    };
+    #[cfg(not(test))]
+    {
+        let _ = thread::Builder::new()
+            .name("mancer-open-url".to_string())
+            .spawn(move || {
+                open_url_blocking(&url);
+            });
+    }
+    #[cfg(test)]
+    {
+        let _ = url;
+    }
+}
+
+#[cfg(not(test))]
+fn open_url_blocking(url: &str) {
+    use std::process::{Command as ProcessCommand, Stdio};
+    let programs: [&str; 2] = if cfg!(target_os = "macos") {
+        ["open", "xdg-open"]
+    } else {
+        ["xdg-open", "open"]
+    };
+    for program in programs {
+        let status = ProcessCommand::new(program)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if status.is_ok() {
+            break;
+        }
+    }
+}
+
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_browser_url_allows_only_clean_http_links() {
+        assert_eq!(
+            safe_browser_url("http://127.0.0.1:42000/view").as_deref(),
+            Some("http://127.0.0.1:42000/view")
+        );
+        assert_eq!(
+            safe_browser_url("https://localhost:8443/live").as_deref(),
+            Some("https://localhost:8443/live")
+        );
+        assert!(safe_browser_url("--evil-flag").is_none());
+        assert!(safe_browser_url("file:///etc/passwd").is_none());
+        assert!(safe_browser_url("javascript:alert(1)").is_none());
+        assert!(safe_browser_url("http://127.0.0.1/has space").is_none());
+    }
 }

@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use crate::codec::{ServerLine, decode_server_line, encode_request, read_frame, write_frame};
 use crate::error::ProtocolError;
 use crate::message::{
-    AgentConfig, AgentSection, Decision, FsFile, FsListing, FsWritten, JobList, JobSave,
+    AgentConfig, AgentSection, ApprovalList, BotConfig, BotId, BotList, BotSummary, Decision,
+    DeletedThread, FsFile, FsListing, FsWritten, JobList, JobSave, LiveViewOpened,
+    METHOD_APPROVAL_LIST, METHOD_BOT_DELETE, METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW,
+    METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL,
     METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_FS_LIST,
     METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE,
     METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
@@ -21,9 +24,10 @@ use crate::message::{
     METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
     METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
     METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE,
-    METHOD_THINKING, METHOD_THREADS, ModelList, OpenedThread, PathList, RequestId, ReviewDiff,
-    ReviewList, ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId,
-    TerminalOpened, ThreadList, ThreadRow,
+    METHOD_THINKING, METHOD_THREADS, ModelList, OpenTarget, OpenedThread, PathList,
+    PermissionRequest, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList,
+    ServiceLogs, ServiceStatus, SessionId, SessionStarted, TerminalOpened, ThreadList, ThreadRow,
+    TurnSource,
 };
 
 enum Pending {
@@ -77,19 +81,35 @@ impl Client {
         Ok(Self { shared })
     }
 
-    pub fn session_start(&self) -> Result<SessionId, ProtocolError> {
+    pub fn session_start(&self) -> Result<SessionStarted, ProtocolError> {
         let value = self.call(METHOD_START, json!({}))?;
-        let raw = value
-            .get("session_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ProtocolError::Message("the daemon omitted session_id".to_string()))?;
-        SessionId::new(raw)
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
     }
 
-    pub fn prompt(&self, session: &SessionId, text: &str) -> Result<(), ProtocolError> {
+    pub fn prompt(
+        &self,
+        session: &SessionId,
+        target: &TurnSource,
+        text: &str,
+    ) -> Result<(), ProtocolError> {
         self.call(
             METHOD_PROMPT,
-            json!({ "session_id": session.as_str(), "text": text }),
+            json!({
+                "session_id": session.as_str(),
+                "target": target,
+                "text": text,
+            }),
+        )?;
+        Ok(())
+    }
+
+    pub fn cancel(&self, session: &SessionId, target: &TurnSource) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_CANCEL,
+            json!({
+                "session_id": session.as_str(),
+                "target": target,
+            }),
         )?;
         Ok(())
     }
@@ -100,19 +120,25 @@ impl Client {
         request: &RequestId,
         decision: Decision,
     ) -> Result<(), ProtocolError> {
-        let word = match decision {
-            Decision::Allow => "allow",
-            Decision::Deny => "deny",
-        };
         self.call(
             METHOD_DECIDE,
             json!({
                 "session_id": session.as_str(),
                 "request_id": request.as_str(),
-                "decision": word,
+                "decision": decision.as_str(),
             }),
         )?;
         Ok(())
+    }
+
+    pub fn approvals(&self, session: &SessionId) -> Result<Vec<PermissionRequest>, ProtocolError> {
+        let value = self.call(
+            METHOD_APPROVAL_LIST,
+            json!({ "session_id": session.as_str() }),
+        )?;
+        let list: ApprovalList = serde_json::from_value(value)
+            .map_err(|source| ProtocolError::Json(source.to_string()))?;
+        Ok(list.approvals)
     }
 
     pub fn threads(&self, session: &SessionId) -> Result<Vec<ThreadRow>, ProtocolError> {
@@ -125,17 +151,13 @@ impl Client {
     pub fn open_thread(
         &self,
         session: &SessionId,
-        agent: Option<&str>,
-        thread_id: Option<&str>,
+        target: &OpenTarget,
         folder: Option<&str>,
     ) -> Result<OpenedThread, ProtocolError> {
-        let mut params = json!({ "session_id": session.as_str() });
-        if let Some(agent) = agent.filter(|agent| !agent.is_empty()) {
-            params["agent"] = json!(agent);
-        }
-        if let Some(thread_id) = thread_id {
-            params["thread_id"] = json!(thread_id);
-        }
+        let mut params = json!({
+            "session_id": session.as_str(),
+            "target": target,
+        });
         if let Some(folder) = folder.filter(|folder| !folder.is_empty()) {
             params["folder"] = json!(folder);
         }
@@ -143,23 +165,48 @@ impl Client {
         serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
     }
 
-    pub fn models(&self, session: &SessionId) -> Result<ModelList, ProtocolError> {
-        let value = self.call(METHOD_MODELS, json!({ "session_id": session.as_str() }))?;
-        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
-    }
-
-    pub fn set_model(&self, session: &SessionId, model: &str) -> Result<ModelList, ProtocolError> {
+    pub fn models(
+        &self,
+        session: &SessionId,
+        target: &TurnSource,
+    ) -> Result<ModelList, ProtocolError> {
         let value = self.call(
-            METHOD_MODEL,
-            json!({ "session_id": session.as_str(), "model": model }),
+            METHOD_MODELS,
+            json!({ "session_id": session.as_str(), "target": target }),
         )?;
         serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
     }
 
-    pub fn set_thinking(&self, session: &SessionId, level: &str) -> Result<(), ProtocolError> {
+    pub fn set_model(
+        &self,
+        session: &SessionId,
+        target: &TurnSource,
+        model: &str,
+    ) -> Result<ModelList, ProtocolError> {
+        let value = self.call(
+            METHOD_MODEL,
+            json!({
+                "session_id": session.as_str(),
+                "target": target,
+                "model": model,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn set_thinking(
+        &self,
+        session: &SessionId,
+        target: &TurnSource,
+        level: &str,
+    ) -> Result<(), ProtocolError> {
         self.call(
             METHOD_THINKING,
-            json!({ "session_id": session.as_str(), "level": level }),
+            json!({
+                "session_id": session.as_str(),
+                "target": target,
+                "level": level,
+            }),
         )?;
         Ok(())
     }
@@ -167,19 +214,18 @@ impl Client {
     pub fn delete_thread(
         &self,
         session: &SessionId,
-        agent: Option<&str>,
-        thread_id: &str,
+        target: &TurnSource,
     ) -> Result<Option<OpenedThread>, ProtocolError> {
-        let mut params = json!({ "session_id": session.as_str(), "thread_id": thread_id });
-        if let Some(agent) = agent.filter(|agent| !agent.is_empty()) {
-            params["agent"] = json!(agent);
-        }
-        let value = self.call(METHOD_DELETE, params)?;
-        let opened = value.get("opened").cloned().unwrap_or(Value::Null);
-        if opened.is_null() {
-            return Ok(None);
-        }
-        serde_json::from_value(opened).map_err(|source| ProtocolError::Json(source.to_string()))
+        let value = self.call(
+            METHOD_DELETE,
+            json!({
+                "session_id": session.as_str(),
+                "target": target,
+            }),
+        )?;
+        let deleted: DeletedThread = serde_json::from_value(value)
+            .map_err(|source| ProtocolError::Json(source.to_string()))?;
+        Ok(deleted.opened)
     }
 
     pub fn config_get(&self, session: &SessionId) -> Result<AgentSection, ProtocolError> {
@@ -210,10 +256,19 @@ impl Client {
         serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
     }
 
-    pub fn paths(&self, session: &SessionId, query: &str) -> Result<Vec<String>, ProtocolError> {
+    pub fn paths(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        query: &str,
+    ) -> Result<Vec<String>, ProtocolError> {
         let value = self.call(
             METHOD_PATHS,
-            json!({ "session_id": session.as_str(), "query": query }),
+            json!({
+                "session_id": session.as_str(),
+                "folder": folder,
+                "query": query,
+            }),
         )?;
         let list: PathList = serde_json::from_value(value)
             .map_err(|source| ProtocolError::Json(source.to_string()))?;
@@ -283,38 +338,69 @@ impl Client {
         Ok(())
     }
 
-    pub fn reviews(&self, session: &SessionId) -> Result<Vec<ReviewRow>, ProtocolError> {
+    pub fn service_persist(
+        &self,
+        session: &SessionId,
+        service_id: &str,
+    ) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_SERVICE_PERSIST,
+            json!({ "session_id": session.as_str(), "service_id": service_id }),
+        )?;
+        Ok(())
+    }
+
+    pub fn reviews(
+        &self,
+        session: &SessionId,
+        folder: &str,
+    ) -> Result<Vec<ReviewRow>, ProtocolError> {
         let value = self.call(
             METHOD_REVIEW_LIST,
-            json!({ "session_id": session.as_str() }),
+            json!({ "session_id": session.as_str(), "folder": folder }),
         )?;
         let list: ReviewList = serde_json::from_value(value)
             .map_err(|source| ProtocolError::Json(source.to_string()))?;
         Ok(list.reviews)
     }
 
-    pub fn review_diff(&self, session: &SessionId, id: &str) -> Result<String, ProtocolError> {
+    pub fn review_diff(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        id: &str,
+    ) -> Result<String, ProtocolError> {
         let value = self.call(
             METHOD_REVIEW_DIFF,
-            json!({ "session_id": session.as_str(), "id": id }),
+            json!({ "session_id": session.as_str(), "folder": folder, "id": id }),
         )?;
         let diff: ReviewDiff = serde_json::from_value(value)
             .map_err(|source| ProtocolError::Json(source.to_string()))?;
         Ok(diff.diff)
     }
 
-    pub fn review_accept(&self, session: &SessionId, id: &str) -> Result<(), ProtocolError> {
+    pub fn review_accept(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        id: &str,
+    ) -> Result<(), ProtocolError> {
         self.call(
             METHOD_REVIEW_ACCEPT,
-            json!({ "session_id": session.as_str(), "id": id }),
+            json!({ "session_id": session.as_str(), "folder": folder, "id": id }),
         )?;
         Ok(())
     }
 
-    pub fn review_toss(&self, session: &SessionId, id: &str) -> Result<(), ProtocolError> {
+    pub fn review_toss(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        id: &str,
+    ) -> Result<(), ProtocolError> {
         self.call(
             METHOD_REVIEW_TOSS,
-            json!({ "session_id": session.as_str(), "id": id }),
+            json!({ "session_id": session.as_str(), "folder": folder, "id": id }),
         )?;
         Ok(())
     }
@@ -360,40 +446,151 @@ impl Client {
                 "rate": draft.rate,
                 "prompt": draft.prompt,
                 "project": draft.project,
+                "agent": draft.agent,
+                "worktree": draft.worktree,
                 "previous": draft.previous,
             }),
         )?;
         Ok(())
     }
 
-    /// List one directory under the active thread folder.
-    pub fn fs_list(&self, session: &SessionId, path: &str) -> Result<FsListing, ProtocolError> {
+    pub fn job_remove(&self, session: &SessionId, id: &str) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_JOB_REMOVE,
+            json!({ "session_id": session.as_str(), "id": id }),
+        )?;
+        Ok(())
+    }
+
+    pub fn bots(&self, session: &SessionId) -> Result<Vec<BotSummary>, ProtocolError> {
+        let value = self.call(METHOD_BOT_LIST, json!({ "session_id": session.as_str() }))?;
+        let list: BotList = serde_json::from_value(value)
+            .map_err(|source| ProtocolError::Json(source.to_string()))?;
+        Ok(list.bots)
+    }
+
+    pub fn bot_save(
+        &self,
+        session: &SessionId,
+        bot: &BotConfig,
+    ) -> Result<BotSummary, ProtocolError> {
+        let value = self.call(
+            METHOD_BOT_SAVE,
+            json!({ "session_id": session.as_str(), "bot": bot }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn bot_delete(&self, session: &SessionId, bot_id: &BotId) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_BOT_DELETE,
+            json!({ "session_id": session.as_str(), "bot_id": bot_id }),
+        )?;
+        Ok(())
+    }
+
+    pub fn bot_wake(
+        &self,
+        session: &SessionId,
+        bot_id: &BotId,
+        prompt: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        let mut params = json!({
+            "session_id": session.as_str(),
+            "bot_id": bot_id,
+        });
+        if let Some(prompt) = prompt.filter(|prompt| !prompt.is_empty()) {
+            params["prompt"] = json!(prompt);
+        }
+        self.call(METHOD_BOT_WAKE, params)?;
+        Ok(())
+    }
+
+    pub fn bot_pause(&self, session: &SessionId, bot_id: &BotId) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_BOT_PAUSE,
+            json!({ "session_id": session.as_str(), "bot_id": bot_id }),
+        )?;
+        Ok(())
+    }
+
+    pub fn bot_live_view(
+        &self,
+        session: &SessionId,
+        bot_id: &BotId,
+        interactive: bool,
+    ) -> Result<LiveViewOpened, ProtocolError> {
+        let value = self.call(
+            METHOD_BOT_LIVE_VIEW,
+            json!({
+                "session_id": session.as_str(),
+                "bot_id": bot_id,
+                "interactive": interactive,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn bot_release_takeover(
+        &self,
+        session: &SessionId,
+        bot_id: &BotId,
+    ) -> Result<(), ProtocolError> {
+        self.call(
+            METHOD_BOT_RELEASE_TAKEOVER,
+            json!({ "session_id": session.as_str(), "bot_id": bot_id }),
+        )?;
+        Ok(())
+    }
+
+    /// List one directory under `folder`.
+    pub fn fs_list(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        path: &str,
+    ) -> Result<FsListing, ProtocolError> {
         let value = self.call(
             METHOD_FS_LIST,
-            json!({ "session_id": session.as_str(), "path": path }),
+            json!({
+                "session_id": session.as_str(),
+                "folder": folder,
+                "path": path,
+            }),
         )?;
         serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
     }
 
-    /// Read one text file under the active thread folder.
-    pub fn fs_read(&self, session: &SessionId, path: &str) -> Result<FsFile, ProtocolError> {
+    /// Read one text file under `folder`.
+    pub fn fs_read(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        path: &str,
+    ) -> Result<FsFile, ProtocolError> {
         let value = self.call(
             METHOD_FS_READ,
-            json!({ "session_id": session.as_str(), "path": path }),
+            json!({
+                "session_id": session.as_str(),
+                "folder": folder,
+                "path": path,
+            }),
         )?;
         serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
     }
 
-    /// Write one text file. `expected_version` rejects a stale editor.
+    /// Write one text file under `folder`. `expected_version` rejects a stale editor.
     pub fn fs_write(
         &self,
         session: &SessionId,
+        folder: &str,
         path: &str,
         text: &str,
         expected_version: Option<&str>,
     ) -> Result<FsWritten, ProtocolError> {
         let mut params = json!({
             "session_id": session.as_str(),
+            "folder": folder,
             "path": path,
             "text": text,
         });
@@ -404,16 +601,22 @@ impl Client {
         serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
     }
 
-    /// Start a shell in the active thread folder.
+    /// Start a shell in `folder`.
     pub fn terminal_open(
         &self,
         session: &SessionId,
+        folder: &str,
         cols: u16,
         rows: u16,
     ) -> Result<TerminalOpened, ProtocolError> {
         let value = self.call(
             METHOD_TERMINAL_OPEN,
-            json!({ "session_id": session.as_str(), "cols": cols, "rows": rows }),
+            json!({
+                "session_id": session.as_str(),
+                "folder": folder,
+                "cols": cols,
+                "rows": rows,
+            }),
         )?;
         serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
     }
@@ -466,26 +669,6 @@ impl Client {
         self.call(
             METHOD_TERMINAL_CLOSE,
             json!({ "session_id": session.as_str(), "terminal_id": terminal_id }),
-        )?;
-        Ok(())
-    }
-
-    pub fn job_remove(&self, session: &SessionId, id: &str) -> Result<(), ProtocolError> {
-        self.call(
-            METHOD_JOB_REMOVE,
-            json!({ "session_id": session.as_str(), "id": id }),
-        )?;
-        Ok(())
-    }
-
-    pub fn service_persist(
-        &self,
-        session: &SessionId,
-        service_id: &str,
-    ) -> Result<(), ProtocolError> {
-        self.call(
-            METHOD_SERVICE_PERSIST,
-            json!({ "session_id": session.as_str(), "service_id": service_id }),
         )?;
         Ok(())
     }
@@ -551,6 +734,7 @@ fn read_loop(stream: UnixStream, shared: Arc<Shared>, alive: Arc<AtomicBool>) {
                 push_event(
                     &shared,
                     ServerNotice::Error {
+                        source: None,
                         message: error.to_string(),
                     },
                 );
@@ -585,6 +769,7 @@ fn dispatch_line(bytes: &[u8], shared: &Shared) {
         Err(error) => push_event(
             shared,
             ServerNotice::Error {
+                source: None,
                 message: error.to_string(),
             },
         ),
@@ -606,14 +791,16 @@ mod tests {
     use crate::codec::{
         ClientFrame, decode_client_frame, encode_error, encode_event, encode_result,
     };
-    use crate::error::{CODE_METHOD, CODE_SESSION_OPEN};
-    use crate::message::{MemoryMarker, ServerNotice};
+    use crate::error::CODE_METHOD;
+    use crate::message::{
+        BotPresence, BotVmMode, MemoryMarker, RequestSource, ServerNotice, SessionStarted, ToolKind,
+    };
     use crate::socket::prepare_socket_dir;
     use std::io::BufReader;
     use std::os::unix::net::UnixListener;
 
     #[test]
-    fn client_receives_events_before_the_prompt_result() -> Result<(), ProtocolError> {
+    fn client_receives_typed_events_and_bot_summaries() -> Result<(), ProtocolError> {
         let dir = std::env::temp_dir().join(format!("mancer-protocol-{}", std::process::id()));
         prepare_socket_dir(&dir)?;
         let path = dir.join("test.sock");
@@ -624,16 +811,22 @@ mod tests {
         })?;
         let server = std::thread::spawn(move || serve_one(listener));
         let client = Arc::new(Client::connect(&path)?);
-        let session = client.session_start()?;
+        let started = client.session_start()?;
+        assert_eq!(started.session_id.as_str(), "s-1");
+        assert_eq!(started.project, "/tmp/work");
+
+        let target = TurnSource::Agent {
+            agent: "harn".to_string(),
+            thread_id: "t-1".to_string(),
+        };
         let waiter = Arc::clone(&client);
-        let wait = std::thread::spawn(move || wait_for_assistant(&waiter));
-        client.prompt(&session, "hello")?;
+        let wait = std::thread::spawn(move || wait_for_event(&waiter));
+        client.prompt(&started.session_id, &target, "hello")?;
         let notice = wait.join().map_err(|_| ProtocolError::Stopped)??;
         match notice {
-            ServerNotice::Assistant { text } => {
-                if text != "hello back" {
-                    return Err(ProtocolError::Message(text));
-                }
+            ServerNotice::Assistant { source, text } => {
+                assert_eq!(source, target);
+                assert_eq!(text, "hello back");
             }
             other => {
                 return Err(ProtocolError::Message(format!(
@@ -641,23 +834,23 @@ mod tests {
                 )));
             }
         }
-        let again = client.session_start();
-        match again {
-            Err(ProtocolError::Message(message)) => assert!(message.contains("already open")),
-            Ok(_) => {
-                return Err(ProtocolError::Message(
-                    "a second start succeeded".to_string(),
-                ));
-            }
-            Err(error) => return Err(error),
-        }
+
+        let approvals = client.approvals(&started.session_id)?;
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].title, "Run cargo test");
+
+        let bots = client.bots(&started.session_id)?;
+        assert_eq!(bots.len(), 1);
+        assert_eq!(bots[0].config.id.as_str(), "qa-1");
+
+        client.cancel(&started.session_id, &target)?;
         drop(client);
         server.join().map_err(|_| ProtocolError::Stopped)??;
         let _ = std::fs::remove_file(&path);
         Ok(())
     }
 
-    fn wait_for_assistant(client: &Client) -> Result<ServerNotice, ProtocolError> {
+    fn wait_for_event(client: &Client) -> Result<ServerNotice, ProtocolError> {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
             if let Some(notice) = client.wait_event(Duration::from_millis(200))? {
@@ -679,80 +872,140 @@ mod tests {
             source,
         })?;
         let mut read = BufReader::new(stream);
-        let mut started = false;
         loop {
-            let bytes = read_frame(&mut read)?;
+            let bytes = match read_frame(&mut read) {
+                Ok(bytes) => bytes,
+                Err(ProtocolError::Disconnected) => return Ok(()),
+                Err(error) => return Err(error),
+            };
             match decode_client_frame(&bytes) {
-                ClientFrame::Start { id } if !started => {
-                    started = true;
-                    write_frame(
-                        &mut write,
-                        &encode_result(id, &json!({"session_id": "s-1"}))?,
-                    )?;
-                }
                 ClientFrame::Start { id } => {
-                    write_frame(
-                        &mut write,
-                        &encode_error(Some(id), CODE_SESSION_OPEN, "a session is already open")?,
-                    )?;
-                    return Ok(());
+                    let started = SessionStarted {
+                        session_id: SessionId::new("s-1")?,
+                        project: "/tmp/work".to_string(),
+                    };
+                    write_frame(&mut write, &encode_result(id, &started)?)?;
                 }
-                ClientFrame::Prompt { id, .. } => {
+                ClientFrame::Prompt { id, target, .. } => {
                     let notice = ServerNotice::Assistant {
+                        source: target.clone(),
                         text: "hello back".to_string(),
                     };
                     write_frame(&mut write, &encode_event(&notice)?)?;
                     write_frame(
                         &mut write,
                         &encode_event(&ServerNotice::Memory {
+                            source: target,
                             marker: MemoryMarker::Saved,
                             text: "memory saved".to_string(),
                         })?,
                     )?;
                     write_frame(&mut write, &encode_result(id, &json!({}))?)?;
                 }
+                ClientFrame::ApprovalList { id, .. } => {
+                    let list = ApprovalList {
+                        approvals: vec![PermissionRequest {
+                            id: RequestId::new("req-1")?,
+                            source: RequestSource::Chief {
+                                thread_id: "main".to_string(),
+                            },
+                            kind: ToolKind::Execute,
+                            title: "Run cargo test".to_string(),
+                            command: Some("cargo test".to_string()),
+                            path: None,
+                            project: Some("/tmp/work".to_string()),
+                            resource: None,
+                            input: "cargo test".to_string(),
+                            expires_unix: Some(1_700_000_000),
+                            requires_human: false,
+                        }],
+                    };
+                    write_frame(&mut write, &encode_result(id, &list)?)?;
+                }
+                ClientFrame::BotList { id, .. } => {
+                    let list = BotList {
+                        bots: vec![BotSummary {
+                            config: BotConfig {
+                                id: BotId::new("qa-1")?,
+                                name: "QA".to_string(),
+                                role_prompt: "Test".to_string(),
+                                vm_mode: BotVmMode::Browser,
+                                model: "gpt-5".to_string(),
+                                thinking: "low".to_string(),
+                                profile_id: None,
+                                credential_aliases: Vec::new(),
+                                project: None,
+                            },
+                            presence: BotPresence::Idle,
+                        }],
+                    };
+                    write_frame(&mut write, &encode_result(id, &list)?)?;
+                }
+                ClientFrame::Cancel { id, .. } => {
+                    write_frame(&mut write, &encode_result(id, &json!({}))?)?;
+                    return Ok(());
+                }
                 ClientFrame::Reject { id, code, message } => {
                     write_frame(&mut write, &encode_error(id, code, &message)?)?;
                 }
-                ClientFrame::Decide { .. } => {}
-                ClientFrame::Threads { id, .. }
-                | ClientFrame::Open { id, .. }
-                | ClientFrame::Models { id, .. }
-                | ClientFrame::Model { id, .. }
-                | ClientFrame::Thinking { id, .. }
-                | ClientFrame::Paths { id, .. }
-                | ClientFrame::Delete { id, .. }
-                | ClientFrame::ServiceList { id, .. }
-                | ClientFrame::ServiceLogs { id, .. }
-                | ClientFrame::ServiceStart { id, .. }
-                | ClientFrame::ServiceStop { id, .. }
-                | ClientFrame::ServiceRestart { id, .. }
-                | ClientFrame::ServicePersist { id, .. }
-                | ClientFrame::ReviewList { id, .. }
-                | ClientFrame::ReviewDiff { id, .. }
-                | ClientFrame::ReviewAccept { id, .. }
-                | ClientFrame::ReviewToss { id, .. }
-                | ClientFrame::JobList { id, .. }
-                | ClientFrame::JobRun { id, .. }
-                | ClientFrame::JobPause { id, .. }
-                | ClientFrame::JobResume { id, .. }
-                | ClientFrame::JobSave { id, .. }
-                | ClientFrame::JobRemove { id, .. }
-                | ClientFrame::ConfigGet { id, .. }
-                | ClientFrame::ConfigSet { id, .. }
-                | ClientFrame::FsList { id, .. }
-                | ClientFrame::FsRead { id, .. }
-                | ClientFrame::FsWrite { id, .. }
-                | ClientFrame::TerminalOpen { id, .. }
-                | ClientFrame::TerminalWrite { id, .. }
-                | ClientFrame::TerminalResize { id, .. }
-                | ClientFrame::TerminalClose { id, .. } => {
+                other => {
+                    let id = frame_id(&other);
                     write_frame(
                         &mut write,
-                        &encode_error(Some(id), CODE_METHOD, "unknown method")?,
+                        &encode_error(id, CODE_METHOD, "unknown method")?,
                     )?;
                 }
             }
+        }
+    }
+
+    fn frame_id(frame: &ClientFrame) -> Option<u64> {
+        match frame {
+            ClientFrame::Start { id }
+            | ClientFrame::Prompt { id, .. }
+            | ClientFrame::Cancel { id, .. }
+            | ClientFrame::Decide { id, .. }
+            | ClientFrame::ApprovalList { id, .. }
+            | ClientFrame::Threads { id, .. }
+            | ClientFrame::Open { id, .. }
+            | ClientFrame::Models { id, .. }
+            | ClientFrame::Model { id, .. }
+            | ClientFrame::Thinking { id, .. }
+            | ClientFrame::Paths { id, .. }
+            | ClientFrame::Delete { id, .. }
+            | ClientFrame::ServiceList { id, .. }
+            | ClientFrame::ServiceLogs { id, .. }
+            | ClientFrame::ServiceStart { id, .. }
+            | ClientFrame::ServiceStop { id, .. }
+            | ClientFrame::ServiceRestart { id, .. }
+            | ClientFrame::ServicePersist { id, .. }
+            | ClientFrame::ReviewList { id, .. }
+            | ClientFrame::ReviewDiff { id, .. }
+            | ClientFrame::ReviewAccept { id, .. }
+            | ClientFrame::ReviewToss { id, .. }
+            | ClientFrame::JobList { id, .. }
+            | ClientFrame::JobRun { id, .. }
+            | ClientFrame::JobPause { id, .. }
+            | ClientFrame::JobResume { id, .. }
+            | ClientFrame::JobSave { id, .. }
+            | ClientFrame::JobRemove { id, .. }
+            | ClientFrame::BotList { id, .. }
+            | ClientFrame::BotSave { id, .. }
+            | ClientFrame::BotDelete { id, .. }
+            | ClientFrame::BotWake { id, .. }
+            | ClientFrame::BotPause { id, .. }
+            | ClientFrame::BotLiveView { id, .. }
+            | ClientFrame::BotReleaseTakeover { id, .. }
+            | ClientFrame::ConfigGet { id, .. }
+            | ClientFrame::ConfigSet { id, .. }
+            | ClientFrame::FsList { id, .. }
+            | ClientFrame::FsRead { id, .. }
+            | ClientFrame::FsWrite { id, .. }
+            | ClientFrame::TerminalOpen { id, .. }
+            | ClientFrame::TerminalWrite { id, .. }
+            | ClientFrame::TerminalResize { id, .. }
+            | ClientFrame::TerminalClose { id, .. } => Some(*id),
+            ClientFrame::Reject { id, .. } => *id,
         }
     }
 }

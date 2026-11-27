@@ -1,30 +1,39 @@
-//! Socket accept loop, one session, and the prompt path.
+//! Concurrent connection registry, active turn registry, and non-blocking frame fan-out.
 
-use std::os::unix::net::UnixStream;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 
-use mancer_acp::PermissionAsk;
+use mancer_acp::AgentHandle;
 use mancer_protocol::{
-    CODE_NO_PERMISSION, CODE_NO_SESSION, CODE_SESSION_OPEN, CODE_TURN, Decision, PermissionRequest,
-    RequestId, ServerNotice, SessionId, cap, encode_error, encode_event, encode_result,
-    write_frame,
+    CODE_NO_SESSION, CODE_SESSION_OPEN, MAX_FRAME_BYTES, RequestId, ServerNotice, SessionId,
+    SessionStarted, TurnSource, cap, encode_error, encode_event, encode_result,
 };
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio_util::sync::CancellationToken;
 
-use super::turn::*;
+use super::approvals::PendingApproval;
 
-pub(super) struct PendingPermission {
-    pub(super) id: RequestId,
-    pub(super) request: PermissionRequest,
-    pub(super) rx: Receiver<Decision>,
+/// Maximum outbound frames buffered per socket connection before eviction.
+pub(crate) const CONN_QUEUE_CAP: usize = 512;
+
+/// Maximum concurrent turns allowed across all sources (`Agent`, `Bot`, `Chief`).
+pub(crate) const MAX_CONCURRENT_TURNS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ConnId(pub(crate) u64);
+
+pub(super) struct ConnEntry {
+    pub(super) tx: mpsc::Sender<Arc<[u8]>>,
+    pub(super) session: Option<SessionId>,
+    pub(super) cancel: CancellationToken,
 }
 
-pub(super) struct LivePermission {
-    pub(super) id: RequestId,
-    pub(super) tx: Sender<Decision>,
+pub(super) struct ActiveTurn {
+    pub(super) cancel: CancellationToken,
+    pub(super) acp_cancel: Option<(AgentHandle, String)>,
 }
 
 pub(super) struct TurnReply {
@@ -32,361 +41,304 @@ pub(super) struct TurnReply {
     pub(super) text: String,
 }
 
-pub(super) struct State {
-    pub(super) session: Option<SessionId>,
-    pub(super) turn_open: bool,
-    pub(super) pending: Option<LivePermission>,
-    pub(super) reply: Option<Sender<Result<TurnReply, String>>>,
-    pub(super) reply_thread: String,
+pub(super) struct OpenViewState {
     pub(super) open_agent: String,
     pub(super) open_thread: String,
     pub(super) open_folder: PathBuf,
     pub(super) open_seq: u64,
 }
 
-pub(super) struct Writer {
-    pub(super) generation: u64,
-    pub(super) stream: UnixStream,
-}
-
 pub(crate) struct Hub {
-    pub(super) writer: Mutex<Option<Writer>>,
-    pub(super) state: Mutex<State>,
-    pub(super) turn: Mutex<Option<JoinHandle<()>>>,
-    pub(super) next_id: AtomicU64,
-    pub(super) generation: AtomicU64,
-    pub(super) project: PathBuf,
-    pub(super) titles: Arc<crate::titles::Titles>,
+    connections: Mutex<HashMap<ConnId, ConnEntry>>,
+    active_turns: Mutex<HashMap<TurnSource, ActiveTurn>>,
+    pub(super) approvals: Mutex<BTreeMap<u64, PendingApproval>>,
+    view: Mutex<OpenViewState>,
+    next_id: AtomicU64,
+    next_conn: AtomicU64,
+    pub(crate) project: PathBuf,
+    pub(crate) titles: Arc<crate::titles::Titles>,
 }
 
 impl Hub {
     pub(crate) fn new(project: PathBuf, titles: Arc<crate::titles::Titles>) -> Self {
         Self {
-            writer: Mutex::new(None),
-            state: Mutex::new(State {
-                session: None,
-                turn_open: false,
-                pending: None,
-                reply: None,
-                reply_thread: String::new(),
+            connections: Mutex::new(HashMap::new()),
+            active_turns: Mutex::new(HashMap::new()),
+            approvals: Mutex::new(BTreeMap::new()),
+            view: Mutex::new(OpenViewState {
                 open_agent: String::new(),
                 open_thread: String::new(),
                 open_folder: project.clone(),
                 open_seq: 0,
             }),
-            titles,
-            turn: Mutex::new(None),
             next_id: AtomicU64::new(1),
-            generation: AtomicU64::new(1),
+            next_conn: AtomicU64::new(1),
             project,
+            titles,
         }
     }
 
-    pub(super) fn attach(&self, stream: UnixStream) -> u64 {
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
-        *lock(&self.writer) = Some(Writer { generation, stream });
-        generation
-    }
-
-    pub(super) fn detach(&self, generation: u64) {
-        let mut writer = lock(&self.writer);
-        if writer
-            .as_ref()
-            .is_some_and(|current| current.generation == generation)
-        {
-            *writer = None;
-        }
-    }
-
-    pub(super) fn ready(
+    pub(super) fn attach_conn(
         &self,
+        tx: mpsc::Sender<Arc<[u8]>>,
+        cancel: CancellationToken,
+    ) -> ConnId {
+        let id = ConnId(self.next_conn.fetch_add(1, Ordering::Relaxed));
+        lock(&self.connections).insert(
+            id,
+            ConnEntry {
+                tx,
+                session: None,
+                cancel,
+            },
+        );
+        id
+    }
+
+    pub(super) fn detach_conn(&self, conn_id: ConnId) -> Option<SessionId> {
+        let removed = lock(&self.connections).remove(&conn_id)?;
+        removed.cancel.cancel();
+        removed.session
+    }
+
+    pub(super) fn check_session(
+        &self,
+        conn_id: ConnId,
         session: &SessionId,
-        block: bool,
     ) -> Result<(), (i64, &'static str)> {
-        let state = lock(&self.state);
-        if state.session.as_ref() != Some(session) {
+        let conns = lock(&self.connections);
+        let Some(entry) = conns.get(&conn_id) else {
+            return Err((CODE_NO_SESSION, "the session is closed"));
+        };
+        if entry.session.as_ref() != Some(session) {
             return Err((CODE_NO_SESSION, "the session id does not match"));
-        }
-        if block && (state.turn_open || state.pending.is_some()) {
-            return Err((CODE_TURN, "a turn is already running"));
         }
         Ok(())
     }
 
-    pub(super) fn start_session(&self, id: u64) {
-        let mut state = lock(&self.state);
-        if state.session.is_some() {
-            drop(state);
-            self.send_error(Some(id), CODE_SESSION_OPEN, "a session is already open");
-            return;
-        }
-        let session =
-            match SessionId::new(format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed))) {
-                Ok(session) => session,
-                Err(error) => {
-                    drop(state);
-                    self.send_error(Some(id), error.code(), &error.to_string());
-                    return;
-                }
+    pub(super) fn start_session(&self, conn_id: ConnId, id: u64) {
+        let session = {
+            let mut conns = lock(&self.connections);
+            let Some(entry) = conns.get_mut(&conn_id) else {
+                return;
             };
-        state.session = Some(session.clone());
-        drop(state);
-        self.send_result(id, &serde_json::json!({ "session_id": session.as_str() }));
-    }
-
-    pub(super) fn answer(
-        &self,
-        id: u64,
-        session: &SessionId,
-        request: &RequestId,
-        decision: Decision,
-    ) {
-        let mut state = lock(&self.state);
-        if state.session.as_ref() != Some(session) {
-            drop(state);
-            self.send_error(Some(id), CODE_NO_SESSION, "the session id does not match");
-            return;
-        }
-        let pending = state.pending.take();
-        let Some(pending) = pending else {
-            drop(state);
-            self.send_error(Some(id), CODE_NO_PERMISSION, "no permission is waiting");
-            return;
-        };
-        if pending.id != *request {
-            state.pending = Some(pending);
-            drop(state);
-            self.send_error(Some(id), CODE_NO_PERMISSION, "no permission is waiting");
-            return;
-        }
-        drop(state);
-        let _ = pending.tx.send(decision);
-        self.send_result(id, &serde_json::json!({}));
-    }
-
-    pub(super) fn spawn_turn(self: &Arc<Self>, job: TurnJob) {
-        {
-            let mut state = lock(&self.state);
-            if state.session.as_ref() != Some(&job.session) {
-                drop(state);
+            if entry.session.is_some() {
+                drop(conns);
                 self.send_error(
-                    Some(job.id),
-                    CODE_NO_SESSION,
-                    "the session id does not match",
+                    conn_id,
+                    Some(id),
+                    CODE_SESSION_OPEN,
+                    "a session is already open",
                 );
                 return;
             }
-            if state.turn_open {
-                drop(state);
-                self.send_error(Some(job.id), CODE_TURN, "a turn is already running");
-                return;
-            }
-            state.turn_open = true;
-        }
-        self.launch_turn(job);
-    }
-
-    pub(super) fn claim_turn(&self) -> bool {
-        let mut state = lock(&self.state);
-        if state.turn_open {
-            return false;
-        }
-        state.turn_open = true;
-        true
-    }
-
-    pub(super) fn turn_busy(&self) -> bool {
-        lock(&self.state).turn_open
-    }
-
-    pub(super) fn session_id(&self) -> Option<SessionId> {
-        lock(&self.state).session.clone()
-    }
-
-    pub(super) fn launch_turn(self: &Arc<Self>, job: TurnJob) {
-        let previous = lock(&self.turn).take();
-        if let Some(handle) = previous {
-            let _ = handle.join();
-        }
-        let hub = Arc::clone(self);
-        let id = job.id;
-        let job_run = job.job_run;
-        let job_name = job.job_name.clone();
-        let jobs = Arc::clone(&job.jobs);
-        match std::thread::Builder::new()
-            .name("mancer-turn".to_string())
-            .spawn(move || {
-                run_turn(hub, job);
-            }) {
-            Ok(handle) => *lock(&self.turn) = Some(handle),
-            Err(error) => {
-                self.end_turn();
-                let message = error.to_string();
-                self.finish_reply(Err(message.clone()));
-                if let Some(run) = job_run {
-                    note_answer(&jobs, self, run, &message);
-                    if let Some(name) = job_name {
-                        self.send_event(ServerNotice::Job { id: name });
-                    }
-                    self.send_event(ServerNotice::TurnEnded);
-                } else {
-                    self.send_error(Some(id), CODE_TURN, "the turn failed");
+            let raw = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+            match SessionId::new(raw) {
+                Ok(sid) => {
+                    entry.session = Some(sid.clone());
+                    sid
                 }
-                self.send_event(ServerNotice::Error {
-                    message: cap(&message),
-                });
+                Err(error) => {
+                    drop(conns);
+                    self.send_error(conn_id, Some(id), error.code(), &error.to_string());
+                    return;
+                }
             }
+        };
+        let started = SessionStarted {
+            session_id: session,
+            project: self.project.display().to_string(),
+        };
+        match serde_json::to_value(&started) {
+            Ok(val) => self.send_result(conn_id, id, &val),
+            Err(error) => self.send_error(conn_id, Some(id), -32603, &error.to_string()),
         }
     }
 
-    pub(super) fn end_turn(&self) {
-        lock(&self.state).turn_open = false;
+    pub(crate) fn try_begin_turn(
+        &self,
+        source: TurnSource,
+        acp_cancel: Option<(AgentHandle, String)>,
+    ) -> Result<CancellationToken, &'static str> {
+        let mut active = lock(&self.active_turns);
+        if active.contains_key(&source) {
+            return Err("a turn is already running");
+        }
+        if active.len() >= MAX_CONCURRENT_TURNS {
+            return Err("too many turns are running");
+        }
+        let cancel = CancellationToken::new();
+        active.insert(
+            source,
+            ActiveTurn {
+                cancel: cancel.clone(),
+                acp_cancel,
+            },
+        );
+        Ok(cancel)
     }
 
-    pub(super) fn next_turn_id(&self) -> u64 {
+    pub(crate) fn set_acp_cancel(&self, source: &TurnSource, handle: AgentHandle, thread: String) {
+        let mut active = lock(&self.active_turns);
+        if let Some(slot) = active.get_mut(source) {
+            slot.acp_cancel = Some((handle, thread));
+        }
+    }
+
+    pub(crate) fn end_turn_source(&self, source: &TurnSource) {
+        lock(&self.active_turns).remove(source);
+    }
+
+    pub(crate) fn is_source_busy(&self, source: &TurnSource) -> bool {
+        lock(&self.active_turns).contains_key(source)
+    }
+
+    pub(crate) fn any_turn_busy(&self) -> bool {
+        !lock(&self.active_turns).is_empty()
+    }
+
+    pub(crate) fn active_turn_count(&self) -> usize {
+        lock(&self.active_turns).len()
+    }
+
+    pub(crate) fn cancel_turn_source(
+        &self,
+        source: &TurnSource,
+    ) -> Option<(CancellationToken, Option<(AgentHandle, String)>)> {
+        let active = lock(&self.active_turns);
+        let slot = active.get(source)?;
+        slot.cancel.cancel();
+        Some((slot.cancel.clone(), slot.acp_cancel.clone()))
+    }
+
+    pub(crate) fn next_turn_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub(super) fn arm_reply(&self, sender: Sender<Result<TurnReply, String>>) {
-        lock(&self.state).reply = Some(sender);
-    }
-
-    pub(super) fn note_reply_thread(&self, thread: String) {
-        lock(&self.state).reply_thread = thread;
+    pub(crate) fn next_request_id(&self) -> Option<(u64, RequestId)> {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        RequestId::new(format!("r{seq}")).ok().map(|id| (seq, id))
     }
 
     pub(super) fn begin_open(&self) -> u64 {
-        let mut state = lock(&self.state);
-        state.open_seq = state.open_seq.wrapping_add(1);
-        state.open_seq
+        let mut view = lock(&self.view);
+        view.open_seq = view.open_seq.wrapping_add(1);
+        view.open_seq
     }
 
     pub(super) fn finish_open(&self, seq: u64, agent: String, thread: String, folder: PathBuf) {
-        let mut state = lock(&self.state);
-        if state.open_seq == seq {
-            state.open_agent = agent;
-            state.open_thread = thread;
+        let mut view = lock(&self.view);
+        if view.open_seq == seq {
+            view.open_agent = agent;
+            view.open_thread = thread;
             if folder.is_dir() {
-                state.open_folder = folder;
+                view.open_folder = folder;
             }
-        }
-    }
-
-    /// The folder the open thread uses. File and terminal calls stay inside it.
-    pub(super) fn workspace_root(&self) -> PathBuf {
-        let state = lock(&self.state);
-        if state.open_folder.as_os_str().is_empty() {
-            self.project.clone()
-        } else {
-            state.open_folder.clone()
         }
     }
 
     pub(super) fn open_agent(&self) -> String {
-        lock(&self.state).open_agent.clone()
+        lock(&self.view).open_agent.clone()
     }
 
     pub(super) fn open_thread(&self) -> String {
-        lock(&self.state).open_thread.clone()
+        lock(&self.view).open_thread.clone()
     }
 
     pub(super) fn clear_open_thread(&self, agent: &str, thread: &str) {
-        let mut state = lock(&self.state);
-        if state.open_agent == agent && state.open_thread == thread {
-            state.open_thread.clear();
+        let mut view = lock(&self.view);
+        if view.open_agent == agent && view.open_thread == thread {
+            view.open_thread.clear();
         }
     }
 
-    pub(super) fn take_reply_thread(&self) -> String {
-        std::mem::take(&mut lock(&self.state).reply_thread)
-    }
-
-    pub(super) fn finish_reply(&self, result: Result<TurnReply, String>) {
-        if let Some(sender) = lock(&self.state).reply.take() {
-            let _ = sender.send(result);
-        }
-    }
-
-    pub(super) fn drop_reply(&self) {
-        lock(&self.state).reply.take();
-    }
-
-    pub(super) fn join_turn(&self) {
-        let handle = lock(&self.turn).take();
-        if let Some(handle) = handle {
-            let _ = handle.join();
-        }
-    }
-
-    pub(super) fn begin_permission(&self, ask: &PermissionAsk) -> Option<PendingPermission> {
-        let id =
-            RequestId::new(format!("r{}", self.next_id.fetch_add(1, Ordering::Relaxed))).ok()?;
-        let (tx, rx) = mpsc::channel();
-        let mut state = lock(&self.state);
-        if state.pending.is_some() {
-            return None;
-        }
-        state.pending = Some(LivePermission { id: id.clone(), tx });
-        Some(PendingPermission {
-            id: id.clone(),
-            request: PermissionRequest {
-                id,
-                kind: ask.kind,
-                title: ask.title.clone(),
-                command: ask.command.clone(),
-                path: shown_paths(&ask.paths),
-            },
-            rx,
-        })
-    }
-
-    pub(super) fn clear_permission(&self, id: &RequestId) {
-        let mut state = lock(&self.state);
-        if state
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.id == *id)
-        {
-            state.pending = None;
-        }
-    }
-
-    pub(super) fn deny_pending(&self) {
-        if let Some(pending) = lock(&self.state).pending.take() {
-            let _ = pending.tx.send(Decision::Deny);
-        }
-    }
-
-    pub(super) fn send_result(&self, id: u64, result: &serde_json::Value) {
-        match encode_result(id, result) {
-            Ok(bytes) => self.write(&bytes),
-            Err(error) => self.send_event(ServerNotice::Error {
-                message: cap(&error.to_string()),
+    pub(crate) fn send_result(&self, conn_id: ConnId, id: u64, result: &serde_json::Value) {
+        match encode_result(id, result).ok().and_then(pack_frame) {
+            Some(frame) => self.unicast_frame(conn_id, frame),
+            None => self.send_event(ServerNotice::Error {
+                source: None,
+                message: cap("the result frame exceeded 1 MiB"),
             }),
         }
     }
 
-    pub(super) fn send_error(&self, id: Option<u64>, code: i64, message: &str) {
-        if let Ok(bytes) = encode_error(id, code, message) {
-            self.write(&bytes);
+    pub(crate) fn send_error(&self, conn_id: ConnId, id: Option<u64>, code: i64, message: &str) {
+        if let Some(frame) = encode_error(id, code, message).ok().and_then(pack_frame) {
+            self.unicast_frame(conn_id, frame);
         }
     }
 
     pub(crate) fn send_event(&self, notice: ServerNotice) {
-        if let Ok(bytes) = encode_event(&notice) {
-            self.write(&bytes);
+        let Some(frame) = encode_event(&notice).ok().and_then(pack_frame) else {
+            return;
+        };
+        let mut evicted = Vec::new();
+        {
+            let mut conns = lock(&self.connections);
+            for (&cid, entry) in conns.iter() {
+                if entry.session.is_none() {
+                    continue;
+                }
+                if let Err(TrySendError::Full(_) | TrySendError::Closed(_)) =
+                    entry.tx.try_send(Arc::clone(&frame))
+                {
+                    evicted.push(cid);
+                }
+            }
+            for cid in evicted {
+                if let Some(removed) = conns.remove(&cid) {
+                    removed.cancel.cancel();
+                }
+            }
         }
     }
 
-    pub(super) fn write(&self, bytes: &[u8]) {
-        let mut writer = lock(&self.writer);
-        let Some(current) = writer.as_mut() else {
+    pub(crate) fn send_session_event(&self, session: &SessionId, notice: ServerNotice) {
+        let Some(frame) = encode_event(&notice).ok().and_then(pack_frame) else {
             return;
         };
-        if write_frame(&mut current.stream, bytes).is_err() {
-            *writer = None;
+        let mut evicted = Vec::new();
+        {
+            let mut conns = lock(&self.connections);
+            for (&cid, entry) in conns.iter() {
+                if entry.session.as_ref() != Some(session) {
+                    continue;
+                }
+                if let Err(TrySendError::Full(_) | TrySendError::Closed(_)) =
+                    entry.tx.try_send(Arc::clone(&frame))
+                {
+                    evicted.push(cid);
+                }
+            }
+            for cid in evicted {
+                if let Some(removed) = conns.remove(&cid) {
+                    removed.cancel.cancel();
+                }
+            }
         }
     }
+
+    fn unicast_frame(&self, conn_id: ConnId, frame: Arc<[u8]>) {
+        let mut conns = lock(&self.connections);
+        let should_evict = match conns.get(&conn_id) {
+            Some(entry) => matches!(
+                entry.tx.try_send(frame),
+                Err(TrySendError::Full(_) | TrySendError::Closed(_))
+            ),
+            None => false,
+        };
+        if should_evict && let Some(removed) = conns.remove(&conn_id) {
+            removed.cancel.cancel();
+        }
+    }
+}
+
+fn pack_frame(mut bytes: Vec<u8>) -> Option<Arc<[u8]>> {
+    if bytes.len() > MAX_FRAME_BYTES {
+        return None;
+    }
+    bytes.push(b'\n');
+    Some(Arc::from(bytes))
 }
 
 pub(super) fn shown_paths(paths: &[String]) -> Option<String> {

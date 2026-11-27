@@ -1,0 +1,309 @@
+//! Durable approval queue and Lua permission gating.
+//!
+//! Pending approvals live in `Hub` keyed by `RequestId`, survive client
+//! disconnects until `expires_unix`, and broadcast `ApprovalResolved` on
+//! explicit user decision or timeout expiry.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use mancer_acp::PermissionAsk;
+use mancer_lua::{Outcome, Reload, Runtime};
+use mancer_protocol::{
+    ApprovalList, CODE_NO_PERMISSION, Decision, MAX_FRAME_BYTES, PermissionRequest, RequestId,
+    RequestSource, ServerNotice, SessionId, ToolKind, cap,
+};
+use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::oneshot;
+
+use super::hub::{ConnId, Hub, lock, shown_paths};
+
+/// Default TTL (`15 minutes`) when no shorter wait is configured.
+pub(crate) const DEFAULT_APPROVAL_TTL: Duration = Duration::from_secs(900);
+
+pub(crate) struct PendingApproval {
+    pub(crate) request: PermissionRequest,
+    pub(crate) tx: oneshot::Sender<Decision>,
+    pub(crate) forbid_allow_always: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ApprovalSpec {
+    pub(crate) source: RequestSource,
+    pub(crate) kind: ToolKind,
+    pub(crate) title: String,
+    pub(crate) command: Option<String>,
+    pub(crate) path: Option<String>,
+    pub(crate) project: Option<String>,
+    pub(crate) resource: Option<String>,
+    pub(crate) input: String,
+    pub(crate) requires_human: bool,
+}
+
+impl ApprovalSpec {
+    pub(crate) fn from_acp(source: RequestSource, folder: &Path, ask: &PermissionAsk) -> Self {
+        Self {
+            source,
+            kind: ask.kind,
+            title: ask.title.clone(),
+            command: ask.command.clone(),
+            path: shown_paths(&ask.paths),
+            project: Some(folder.display().to_string()),
+            resource: None,
+            input: ask.input.clone(),
+            requires_human: false,
+        }
+    }
+
+    pub(crate) fn forbids_allow_always(&self) -> bool {
+        if self.requires_human {
+            return true;
+        }
+        let resource = self.resource.as_deref().unwrap_or("");
+        coven::is_allow_always_forbidden(&self.title, resource)
+    }
+}
+
+pub(crate) fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Runs an async future from a synchronous context without panicking whether called
+/// inside a multi-threaded Tokio worker (`block_in_place`) or an external OS thread.
+pub(crate) fn block_on_safe<F: Future>(handle: &Handle, fut: F) -> F::Output {
+    if let Ok(current) = Handle::try_current()
+        && current.runtime_flavor() == RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(|| current.block_on(fut))
+    } else {
+        handle.block_on(fut)
+    }
+}
+
+impl Hub {
+    pub(crate) fn list_approvals(&self) -> ApprovalList {
+        let guard = lock(&self.approvals);
+        let approvals = guard
+            .values()
+            .map(|entry| entry.request.clone())
+            .collect::<Vec<_>>();
+        ApprovalList { approvals }
+    }
+
+    pub(crate) fn answer(
+        &self,
+        conn_id: ConnId,
+        id: u64,
+        session: &SessionId,
+        request_id: &RequestId,
+        decision: Decision,
+    ) {
+        if let Err((code, message)) = self.check_session(conn_id, session) {
+            self.send_error(conn_id, Some(id), code, message);
+            return;
+        }
+        let removed = {
+            let mut guard = lock(&self.approvals);
+            let found_seq = guard
+                .iter()
+                .find_map(|(&seq, entry)| (&entry.request.id == request_id).then_some(seq));
+            found_seq.and_then(|seq| guard.remove(&seq))
+        };
+        let Some(pending) = removed else {
+            self.send_error(
+                conn_id,
+                Some(id),
+                CODE_NO_PERMISSION,
+                "no permission is waiting",
+            );
+            return;
+        };
+        let effective = if decision == Decision::AllowAlways && pending.forbid_allow_always {
+            Decision::Allow
+        } else {
+            decision
+        };
+        let _ = pending.tx.send(effective);
+        self.send_result(conn_id, id, &serde_json::json!({}));
+        self.send_event(ServerNotice::ApprovalResolved {
+            request_id: request_id.clone(),
+            decision: effective,
+        });
+    }
+
+    pub(crate) async fn request_approval_async(
+        self: &Arc<Self>,
+        spec: ApprovalSpec,
+        timeout: Option<Duration>,
+        unanswered: Decision,
+    ) -> Decision {
+        if spec_exceeds_frame(&spec) {
+            return Decision::Deny;
+        }
+        let ttl = timeout.unwrap_or(DEFAULT_APPROVAL_TTL);
+        let effective_unanswered = if spec.forbids_allow_always() {
+            Decision::Deny
+        } else {
+            unanswered
+        };
+        let (seq, request_id) = match self.next_request_id() {
+            Some(pair) => pair,
+            None => return Decision::Deny,
+        };
+        let expires_unix = Some(now_unix_secs().saturating_add(ttl.as_secs().max(1)));
+        let forbid_allow_always = spec.forbids_allow_always();
+        let request = PermissionRequest {
+            id: request_id.clone(),
+            source: spec.source,
+            kind: spec.kind,
+            title: spec.title,
+            command: spec.command,
+            path: spec.path,
+            project: spec.project,
+            resource: spec.resource,
+            input: spec.input,
+            expires_unix,
+            requires_human: spec.requires_human,
+        };
+        let (tx, rx) = oneshot::channel();
+        lock(&self.approvals).insert(
+            seq,
+            PendingApproval {
+                request: request.clone(),
+                tx,
+                forbid_allow_always,
+            },
+        );
+        self.send_event(ServerNotice::PermissionRequested { request });
+
+        let expiry_hub = Arc::clone(self);
+        let expiry_id = request_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            let expired = lock(&expiry_hub.approvals).remove(&seq);
+            if let Some(entry) = expired {
+                let _ = entry.tx.send(effective_unanswered);
+                expiry_hub.send_event(ServerNotice::ApprovalResolved {
+                    request_id: expiry_id,
+                    decision: effective_unanswered,
+                });
+            }
+        });
+
+        let resolved = rx.await.unwrap_or(effective_unanswered);
+        lock(&self.approvals).remove(&seq);
+        resolved
+    }
+}
+
+pub(crate) fn spec_exceeds_frame(spec: &ApprovalSpec) -> bool {
+    spec.title.len() > MAX_FRAME_BYTES / 2
+        || spec
+            .command
+            .as_ref()
+            .is_some_and(|cmd| cmd.len() > MAX_FRAME_BYTES / 2)
+        || spec
+            .path
+            .as_ref()
+            .is_some_and(|path| path.len() > MAX_FRAME_BYTES / 2)
+        || spec.input.len() > MAX_FRAME_BYTES / 2
+}
+
+pub(crate) fn permission_exceeds_frame(ask: &PermissionAsk) -> bool {
+    ask.title.len() > MAX_FRAME_BYTES / 2
+        || ask
+            .command
+            .as_ref()
+            .is_some_and(|command| command.len() > MAX_FRAME_BYTES / 2)
+        || ask
+            .paths
+            .iter()
+            .any(|path| path.len() > MAX_FRAME_BYTES / 2)
+        || ask.input.len() > MAX_FRAME_BYTES / 2
+}
+
+/// Harn names its approval `Approve tool call: mancer_services`.
+/// An older binary still sends `mcp__mancer__services`.
+pub(crate) fn desk_owns_mcp(title: &str) -> bool {
+    let name = title.strip_prefix("Approve tool call: ").unwrap_or(title);
+    let name = name.split(':').next().unwrap_or(name).trim();
+    name.starts_with("mancer_") || name.starts_with("mcp__mancer__")
+}
+
+/// Evaluates Lua permissions and, on `Outcome::Ask` (or whenever `requires_human` is true),
+/// enqueues a durable approval on `Hub`.
+///
+/// Security invariant: `requires_human` (`credential://` or `request_human_takeover`) is NEVER
+/// bypassed by `Outcome::Allow` (`Preset::Trusting`). Only `Outcome::Deny` rejects early.
+pub(crate) async fn evaluate_approval_async(
+    lua: &Runtime,
+    hub: &Arc<Hub>,
+    folder: &Path,
+    spec: ApprovalSpec,
+) -> Decision {
+    if let Ok(Reload::Failed(message)) = lua.reload_if_changed() {
+        hub.send_event(ServerNotice::Error {
+            source: spec.source.as_turn_source(),
+            message: cap(&message),
+        });
+    }
+    if spec_exceeds_frame(&spec) {
+        return Decision::Deny;
+    }
+    if !spec.requires_human && desk_owns_mcp(&spec.title) {
+        return Decision::Allow;
+    }
+
+    let paths: Vec<PathBuf> = spec
+        .path
+        .as_deref()
+        .map(|joined| joined.lines().map(PathBuf::from).collect())
+        .unwrap_or_default();
+    let outcome = lua.decide(spec.kind, spec.command.as_deref(), &paths, folder);
+    match outcome {
+        Ok(Outcome::Deny) => Decision::Deny,
+        Ok(Outcome::Allow) if !spec.forbids_allow_always() => Decision::Allow,
+        Ok(Outcome::Allow | Outcome::Ask) => {
+            let (timeout, unanswered) = match lua.permission_wait() {
+                Ok((wait, default_decision)) => (Some(wait), default_decision),
+                Err(_) => (Some(DEFAULT_APPROVAL_TTL), Decision::Deny),
+            };
+            hub.request_approval_async(spec, timeout, unanswered).await
+        }
+        Err(error) => {
+            hub.send_event(ServerNotice::Error {
+                source: spec.source.as_turn_source(),
+                message: cap(&error.to_string()),
+            });
+            Decision::Deny
+        }
+    }
+}
+
+pub(crate) fn decide_permission(
+    lua: &Runtime,
+    hub: &Arc<Hub>,
+    handle: &Handle,
+    source: RequestSource,
+    folder: &Path,
+    ask: PermissionAsk,
+) -> Decision {
+    if permission_exceeds_frame(&ask) {
+        return Decision::Deny;
+    }
+    let spec = ApprovalSpec::from_acp(source, folder, &ask);
+    block_on_safe(handle, evaluate_approval_async(lua, hub, folder, spec))
+}
+
+#[cfg(test)]
+pub(crate) fn wait_for_decision(
+    rx: &std::sync::mpsc::Receiver<Decision>,
+    timeout: Duration,
+    unanswered: Decision,
+) -> Decision {
+    rx.recv_timeout(timeout).unwrap_or(unanswered)
+}

@@ -1,12 +1,11 @@
-//! Job form and the run list.
+//! Job form (with target and worktree controls) and the run list.
 
 use gpui::{Context, MouseButton, ScrollHandle, SharedString, deferred, div, prelude::*, px};
-use mancer_protocol::JobRun;
+use mancer_protocol::{AgentConfig, BotSummary, JobRun, valid_job_target};
 
 use crate::style;
 
 use super::Desk;
-
 use super::*;
 
 pub(super) fn runs_modal(cx: &mut Context<Desk>, runs: &[JobRun]) -> impl IntoElement {
@@ -16,7 +15,12 @@ pub(super) fn runs_modal(cx: &mut Context<Desk>, runs: &[JobRun]) -> impl IntoEl
     }
     for (index, run) in runs.iter().enumerate() {
         let name: SharedString = run.name.clone().into();
-        let at: SharedString = run.at.clone().into();
+        let at: SharedString = if run.agent.is_empty() || run.agent == "mine" {
+            run.at.clone().into()
+        } else {
+            format!("{} · {}", run.agent, run.at).into()
+        };
+        let agent_spec = run.agent.clone();
         let thread = run.thread.clone();
         let prompt = run.message.clone();
         let response = run.response.clone();
@@ -37,6 +41,7 @@ pub(super) fn runs_modal(cx: &mut Context<Desk>, runs: &[JobRun]) -> impl IntoEl
                     MouseButton::Left,
                     cx.listener(move |desk, _, _, cx| {
                         desk.show_run(
+                            agent_spec.clone(),
                             thread.clone(),
                             title.clone(),
                             prompt.clone(),
@@ -124,12 +129,15 @@ pub(super) fn job_modal(
     cx: &mut Context<Desk>,
     form: &JobForm,
     fields: &JobFields,
+    roster: &[AgentConfig],
+    bots: &[BotSummary],
 ) -> impl IntoElement {
     let title: SharedString = if form.previous.is_empty() {
         "New job".into()
     } else {
         "Edit job".into()
     };
+    let targets = with_current(job_target_choices(roster, bots), &form.agent);
     style::scrim("job-modal")
         .on_mouse_down(
             MouseButton::Left,
@@ -142,7 +150,7 @@ pub(super) fn job_modal(
             style::dialog("job-modal-card")
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(style::title(title))
-                .child(job_form(cx, form, fields)),
+                .child(job_form(cx, form, fields, targets)),
         )
 }
 
@@ -150,13 +158,24 @@ pub(super) fn job_form(
     cx: &mut Context<Desk>,
     form: &JobForm,
     fields: &JobFields,
+    targets: Vec<(String, String)>,
 ) -> impl IntoElement {
+    let target_label = choice_label(&targets, &form.agent);
     let mut body = div()
         .flex()
         .flex_col()
         .gap_2()
         .child(style::meta("Name"))
         .child(fields.name.clone())
+        .child(style::meta("Target"))
+        .child(job_select(
+            cx,
+            "job-target",
+            JobMenu::Target,
+            form.menu == JobMenu::Target,
+            target_label,
+            targets,
+        ))
         .child(style::meta("When"))
         .child(job_select(
             cx,
@@ -230,6 +249,7 @@ pub(super) fn job_form(
         )
         .child(style::meta("Project"))
         .child(fields.project.clone())
+        .child(worktree_checkbox(cx, form.worktree))
         .child(style::meta("Prompt"))
         .child(fields.prompt.clone())
         .child(
@@ -255,6 +275,78 @@ pub(super) fn job_form(
                     }),
                 )),
         )
+}
+
+fn worktree_checkbox(cx: &mut Context<Desk>, checked: bool) -> impl IntoElement {
+    let box_edge = if checked {
+        style::focus_border()
+    } else {
+        style::border()
+    };
+    let box_bg = if checked {
+        style::selected()
+    } else {
+        style::raised()
+    };
+    let mark: SharedString = if checked { "✓".into() } else { " ".into() };
+    style::hover_row("job-worktree")
+        .flex()
+        .items_center()
+        .gap_2()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|desk, _, _, cx| {
+                desk.toggle_job_worktree();
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .w(px(16.))
+                .h(px(16.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(box_edge)
+                .bg(box_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(style::text())
+                .child(mark),
+        )
+        .child(
+            style::line_ink("Run in isolated git worktree")
+                .text_xs()
+                .text_color(style::text()),
+        )
+}
+
+pub(super) fn job_target_choices(
+    roster: &[AgentConfig],
+    bots: &[BotSummary],
+) -> Vec<(String, String)> {
+    let mut choices = vec![
+        ("mine".to_string(), "Mine (default)".to_string()),
+        ("chief".to_string(), "Chief".to_string()),
+    ];
+    for agent in roster {
+        if valid_job_target(&agent.name) && !choices.iter().any(|(value, _)| value == &agent.name) {
+            choices.push((agent.name.clone(), format!("Agent: {}", agent.name)));
+        }
+    }
+    for bot in bots {
+        let value = format!("bot:{}", bot.config.id);
+        let label = if bot.config.name.is_empty() {
+            format!("Bot: {}", bot.config.id)
+        } else {
+            format!("Bot: {} ({})", bot.config.name, bot.config.id)
+        };
+        if valid_job_target(&value) {
+            choices.push((value, label));
+        }
+    }
+    choices
 }
 
 pub(super) fn job_select(
@@ -543,6 +635,7 @@ pub(super) fn choice_label(choices: &[(String, String)], current: &str) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mancer_protocol::{BotConfig, BotId, BotPresence, BotVmMode};
 
     #[test]
     fn a_clock_schedule_keeps_the_picked_time() -> Result<(), String> {
@@ -559,6 +652,8 @@ mod tests {
             rate: "1m".to_string(),
             catch_up: "once".to_string(),
             overlap: "skip".to_string(),
+            agent: "chief".to_string(),
+            worktree: true,
             menu: JobMenu::Closed,
         };
         let text = when_text(&form);
@@ -568,6 +663,37 @@ mod tests {
         let every = clock_from("every 900s");
         if every.kind != JobKind::Every || every.every != "900s" {
             return Err("every did not keep 900s".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn job_target_choices_include_mine_chief_agents_and_bots() -> Result<(), String> {
+        let agents = vec![AgentConfig {
+            name: "harn".to_string(),
+            argv: vec!["harn".to_string()],
+            state: "running".to_string(),
+            error: String::new(),
+        }];
+        let bots = vec![BotSummary {
+            config: BotConfig {
+                id: BotId::new("triage").map_err(|err| err.to_string())?,
+                name: "Triage".to_string(),
+                role_prompt: String::new(),
+                vm_mode: BotVmMode::Coding,
+                model: String::new(),
+                thinking: String::new(),
+                profile_id: None,
+                credential_aliases: Vec::new(),
+                project: None,
+            },
+            presence: BotPresence::Idle,
+        }];
+        let choices = job_target_choices(&agents, &bots);
+        let values: Vec<&str> = choices.iter().map(|(value, _)| value.as_str()).collect();
+        assert_eq!(values, vec!["mine", "chief", "harn", "bot:triage"]);
+        for (value, _) in &choices {
+            assert!(valid_job_target(value), "{value} failed valid_job_target");
         }
         Ok(())
     }

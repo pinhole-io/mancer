@@ -1,10 +1,16 @@
-use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Component, Path};
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::ProtocolError;
 
 pub const METHOD_START: &str = "session/start";
 pub const METHOD_PROMPT: &str = "session/prompt";
+pub const METHOD_CANCEL: &str = "session/cancel";
 pub const METHOD_DECIDE: &str = "session/decide";
+pub const METHOD_APPROVAL_LIST: &str = "approval/list";
 pub const METHOD_THREADS: &str = "session/threads";
 pub const METHOD_OPEN: &str = "session/open";
 pub const METHOD_MODELS: &str = "session/models";
@@ -28,6 +34,13 @@ pub const METHOD_JOB_PAUSE: &str = "job/pause";
 pub const METHOD_JOB_RESUME: &str = "job/resume";
 pub const METHOD_JOB_SAVE: &str = "job/save";
 pub const METHOD_JOB_REMOVE: &str = "job/remove";
+pub const METHOD_BOT_LIST: &str = "bot/list";
+pub const METHOD_BOT_SAVE: &str = "bot/save";
+pub const METHOD_BOT_DELETE: &str = "bot/delete";
+pub const METHOD_BOT_WAKE: &str = "bot/wake";
+pub const METHOD_BOT_PAUSE: &str = "bot/pause";
+pub const METHOD_BOT_LIVE_VIEW: &str = "bot/live_view";
+pub const METHOD_BOT_RELEASE_TAKEOVER: &str = "bot/release_takeover";
 pub const METHOD_CONFIG_GET: &str = "config/get";
 pub const METHOD_CONFIG_SET: &str = "config/set";
 pub const METHOD_EVENT: &str = "session/event";
@@ -41,6 +54,8 @@ pub const METHOD_TERMINAL_CLOSE: &str = "terminal/close";
 
 /// Most bytes in one workspace path.
 pub const MAX_FS_PATH: usize = 1_024;
+/// Most bytes in one host folder path.
+pub const MAX_HOST_FOLDER: usize = 4_096;
 /// Most bytes in one file read or write.
 pub const MAX_FS_BYTES: usize = 512 * 1_024;
 /// Most decoded bytes in one terminal write.
@@ -65,6 +80,38 @@ pub fn valid_agent_name(name: &str) -> bool {
         && name
             .chars()
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+/// A bot id is 1–32 characters from `a-z`, `0-9`, and `-`, excluding reserved names.
+pub fn valid_bot_id(id: &str) -> bool {
+    valid_agent_name(id) && !matches!(id, "owner" | "chief" | "mine")
+}
+
+/// A job target is `"mine"`, `"chief"`, a valid agent name, or `"bot:<bot_id>"`.
+pub fn valid_job_target(target: &str) -> bool {
+    if let Some(bot_id) = target.strip_prefix("bot:") {
+        return valid_bot_id(bot_id);
+    }
+    target == "mine" || target == "chief" || (valid_agent_name(target) && target != "owner")
+}
+
+/// A thread id is 1–128 bytes with no NUL or newline.
+pub fn valid_thread_id(id: &str) -> bool {
+    (1..=128).contains(&id.len()) && !id.contains(['\0', '\n', '\r'])
+}
+
+/// A host folder is a non-empty absolute path with no `..` segment, NUL, or newline.
+pub fn valid_host_folder(folder: &str) -> bool {
+    if folder.is_empty()
+        || folder.len() > MAX_HOST_FOLDER
+        || folder.contains(['\0', '\n', '\r'])
+        || !Path::new(folder).is_absolute()
+    {
+        return false;
+    }
+    !Path::new(folder)
+        .components()
+        .any(|part| matches!(part, Component::ParentDir))
 }
 
 /// A workspace path is relative, has no `.` or `..` segment, and has no NUL.
@@ -141,10 +188,239 @@ impl RequestId {
 }
 
 fn parse_id(value: String, label: &str) -> Result<String, ProtocolError> {
-    if value.is_empty() || value.len() > 128 || value.contains(['\n', '\r']) {
+    if value.is_empty() || value.len() > 128 || value.contains(['\0', '\n', '\r']) {
         return Err(ProtocolError::Message(format!("invalid {label}")));
     }
     Ok(value)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct BotId(String);
+
+impl BotId {
+    pub fn new(value: impl Into<String>) -> Result<Self, ProtocolError> {
+        let value = value.into();
+        if !valid_bot_id(&value) {
+            return Err(ProtocolError::Message("invalid bot id".to_string()));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for BotId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for BotId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for BotId {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for BotId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotVmMode {
+    Coding,
+    Browser,
+    Hybrid,
+}
+
+impl BotVmMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Coding => "coding",
+            Self::Browser => "browser",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum BotPresence {
+    Idle,
+    BootingVm,
+    Working,
+    WaitingApproval,
+    HumanTakeover { view_url: String, reason: String },
+    Sleeping { wake_unix: u64, note: String },
+    Failed { error: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotConfig {
+    pub id: BotId,
+    pub name: String,
+    #[serde(default)]
+    pub role_prompt: String,
+    pub vm_mode: BotVmMode,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub thinking: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub credential_aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotSummary {
+    pub config: BotConfig,
+    pub presence: BotPresence,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotList {
+    pub bots: Vec<BotSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveViewOpened {
+    pub ws_url: String,
+    pub view_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub interactive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnSource {
+    Agent { agent: String, thread_id: String },
+    Bot { bot_id: BotId, thread_id: String },
+    Chief { thread_id: String },
+}
+
+impl TurnSource {
+    pub fn thread_id(&self) -> &str {
+        match self {
+            Self::Agent { thread_id, .. }
+            | Self::Bot { thread_id, .. }
+            | Self::Chief { thread_id } => thread_id,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Agent { agent, thread_id } => {
+                valid_agent_name(agent) && valid_thread_id(thread_id)
+            }
+            Self::Bot { bot_id, thread_id } => {
+                valid_bot_id(bot_id.as_str()) && valid_thread_id(thread_id)
+            }
+            Self::Chief { thread_id } => valid_thread_id(thread_id),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OpenTarget {
+    Agent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+    },
+    Bot {
+        bot_id: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+    },
+    Chief {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+    },
+}
+
+impl From<TurnSource> for OpenTarget {
+    fn from(source: TurnSource) -> Self {
+        match source {
+            TurnSource::Agent { agent, thread_id } => Self::Agent {
+                agent: Some(agent),
+                thread_id: Some(thread_id),
+            },
+            TurnSource::Bot { bot_id, thread_id } => Self::Bot {
+                bot_id,
+                thread_id: Some(thread_id),
+            },
+            TurnSource::Chief { thread_id } => Self::Chief {
+                thread_id: Some(thread_id),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RequestSource {
+    Agent { agent: String, thread_id: String },
+    Bot { bot_id: BotId, thread_id: String },
+    Chief { thread_id: String },
+    Mcp { caller: String },
+}
+
+impl From<TurnSource> for RequestSource {
+    fn from(source: TurnSource) -> Self {
+        match source {
+            TurnSource::Agent { agent, thread_id } => Self::Agent { agent, thread_id },
+            TurnSource::Bot { bot_id, thread_id } => Self::Bot { bot_id, thread_id },
+            TurnSource::Chief { thread_id } => Self::Chief { thread_id },
+        }
+    }
+}
+
+impl RequestSource {
+    pub fn as_turn_source(&self) -> Option<TurnSource> {
+        match self {
+            Self::Agent { agent, thread_id } => Some(TurnSource::Agent {
+                agent: agent.clone(),
+                thread_id: thread_id.clone(),
+            }),
+            Self::Bot { bot_id, thread_id } => Some(TurnSource::Bot {
+                bot_id: bot_id.clone(),
+                thread_id: thread_id.clone(),
+            }),
+            Self::Chief { thread_id } => Some(TurnSource::Chief {
+                thread_id: thread_id.clone(),
+            }),
+            Self::Mcp { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStarted {
+    pub session_id: SessionId,
+    pub project: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,7 +447,18 @@ impl ToolKind {
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Allow,
+    AllowAlways,
     Deny,
+}
+
+impl Decision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::AllowAlways => "allow_always",
+            Self::Deny => "deny",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,23 +471,38 @@ pub enum MemoryMarker {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRequest {
     pub id: RequestId,
+    pub source: RequestSource,
     pub kind: ToolKind,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub input: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_unix: Option<u64>,
+    #[serde(default)]
+    pub requires_human: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalList {
+    pub approvals: Vec<PermissionRequest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadRow {
-    pub id: String,
-    pub preview: String,
+    pub target: TurnSource,
+    pub title: String,
+    #[serde(default)]
     pub updated_at: String,
-    #[serde(default)]
-    pub agent: String,
-    #[serde(default)]
-    pub folder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,8 +527,12 @@ pub struct TranscriptLine {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenedThread {
-    pub id: String,
-    pub preview: String,
+    pub target: TurnSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
     pub updated_at: String,
     pub model: String,
     pub thinking: String,
@@ -235,10 +541,12 @@ pub struct OpenedThread {
     #[serde(default)]
     pub models: Vec<String>,
     pub lines: Vec<TranscriptLine>,
-    #[serde(default)]
-    pub agent: String,
-    #[serde(default)]
-    pub folder: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedThread {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened: Option<OpenedThread>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,10 +635,14 @@ pub struct JobStatus {
     pub rate: String,
     pub prompt: String,
     pub project: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub worktree: bool,
     pub managed: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobSave {
     pub name: String,
     pub when: String,
@@ -339,6 +651,8 @@ pub struct JobSave {
     pub rate: String,
     pub prompt: String,
     pub project: String,
+    pub agent: String,
+    pub worktree: bool,
     pub previous: String,
 }
 
@@ -355,6 +669,8 @@ pub struct JobRun {
     pub response: String,
     #[serde(default)]
     pub thread: String,
+    #[serde(default)]
+    pub agent: String,
     #[serde(default = "run_done")]
     pub done: bool,
 }
@@ -383,7 +699,7 @@ pub struct FsEntry {
     pub size: u64,
 }
 
-/// A directory under the active thread folder.
+/// A directory under the requested folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsListing {
     pub root: String,
@@ -406,7 +722,7 @@ pub struct FsWritten {
     pub version: String,
 }
 
-/// A live terminal in the active thread folder.
+/// A live terminal in a host folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalOpened {
     pub terminal_id: String,
@@ -417,27 +733,49 @@ pub struct TerminalOpened {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerNotice {
     Assistant {
+        source: TurnSource,
         text: String,
-    },
-    PermissionRequested {
-        request: PermissionRequest,
-    },
-    Memory {
-        marker: MemoryMarker,
-        text: String,
-    },
-    TurnEnded,
-    Error {
-        message: String,
     },
     Thinking {
+        source: TurnSource,
         text: String,
     },
     Tool {
+        source: TurnSource,
         id: String,
         text: String,
         input: String,
         output: String,
+    },
+    Memory {
+        source: TurnSource,
+        marker: MemoryMarker,
+        text: String,
+    },
+    TurnEnded {
+        source: TurnSource,
+    },
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<TurnSource>,
+        message: String,
+    },
+    PermissionRequested {
+        request: PermissionRequest,
+    },
+    ApprovalResolved {
+        request_id: RequestId,
+        decision: Decision,
+    },
+    BotChanged {
+        bot: BotSummary,
+    },
+    TakeoverRequested {
+        bot_id: BotId,
+        thread_id: String,
+        reason: String,
+        view_url: String,
+        ws_url: String,
     },
     Service {
         id: String,

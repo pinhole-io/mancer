@@ -9,11 +9,24 @@ use mancer_lua::AgentSpec;
 use mancer_protocol::{Decision, agent_name_from_program, cap};
 
 pub(crate) enum Brain {
-    Acp(AgentHandle),
+    Acp {
+        handle: AgentHandle,
+        thread_slot: Arc<Mutex<String>>,
+    },
     Harn(Box<Session>),
 }
 
-pub(crate) type Decide = Arc<dyn Fn(PermissionAsk) -> Decision + Send + Sync>;
+impl Brain {
+    pub(crate) fn set_thread_id(&self, id: &str) {
+        if let Self::Acp { thread_slot, .. } = self {
+            *thread_slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = id.to_string();
+        }
+    }
+}
+
+pub(crate) type Decide = Arc<dyn Fn(&str, &str, &Path, PermissionAsk) -> Decision + Send + Sync>;
 
 const MAX_LIVE_THREADS: usize = 16;
 
@@ -190,7 +203,7 @@ impl Roster {
         }
     }
 
-    pub(crate) fn from_cli(&self) -> bool {
+    pub(crate) fn is_from_cli(&self) -> bool {
         self.from_cli
     }
 
@@ -262,7 +275,7 @@ impl Roster {
         &self,
         requested: Option<&str>,
         thread: &str,
-    ) -> Result<(String, Arc<Brain>), String> {
+    ) -> Result<(String, Arc<Brain>, PathBuf), String> {
         if thread.is_empty() {
             return Err("open a thread first".to_string());
         }
@@ -277,13 +290,18 @@ impl Roster {
             .iter()
             .find(|live| live.id == thread)
             .ok_or_else(|| "that thread is not running".to_string())?;
-        Ok((name, Arc::clone(&live.brain)))
+        let folder = if live.folder.is_empty() {
+            self.project.clone()
+        } else {
+            PathBuf::from(&live.folder)
+        };
+        Ok((name, Arc::clone(&live.brain), folder))
     }
 
     pub(crate) fn latest_brain(
         &self,
         requested: Option<&str>,
-    ) -> Result<(String, Arc<Brain>), String> {
+    ) -> Result<(String, String, Arc<Brain>, PathBuf), String> {
         let name = self.pick(requested)?;
         let entry = self
             .entries
@@ -295,7 +313,12 @@ impl Roster {
             .iter()
             .max_by(|left, right| left.updated_at.cmp(&right.updated_at))
             .ok_or_else(|| "open a thread first".to_string())?;
-        Ok((name, Arc::clone(&live.brain)))
+        let folder = if live.folder.is_empty() {
+            self.project.clone()
+        } else {
+            PathBuf::from(&live.folder)
+        };
+        Ok((name, live.id.clone(), Arc::clone(&live.brain), folder))
     }
 
     pub(crate) fn touch(&mut self, name: &str, id: &str) {
@@ -417,6 +440,7 @@ pub(crate) fn store_thread(
     if id.is_empty() {
         return Err("the thread did not open".to_string());
     }
+    brain.set_thread_id(id);
     let mut roster = lock(roster);
     let entry = roster
         .entries
@@ -1033,13 +1057,24 @@ async fn launch(
     argv[0] = path.to_string_lossy().into_owned();
     let argv = launch_command(&argv);
     let decide = Arc::clone(decide);
+    let agent_name = spec.name.clone();
+    let folder_cb = folder.to_path_buf();
+    let thread_slot = Arc::new(Mutex::new(String::new()));
+    let thread_cb = Arc::clone(&thread_slot);
     let system = mancer_acp::compose_system(&spec.system);
     let handle = AgentHandle::launch(argv, project.to_path_buf(), mcp, system, move |ask| {
-        decide(ask)
+        let thread_id = thread_cb
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        decide(&agent_name, &thread_id, &folder_cb, ask)
     })
     .await
     .map_err(|error| cap(&error.to_string()))?;
-    Ok(Brain::Acp(handle))
+    Ok(Brain::Acp {
+        handle,
+        thread_slot,
+    })
 }
 
 async fn release(mut entry: Entry) {
@@ -1051,12 +1086,12 @@ async fn release(mut entry: Entry) {
 pub(crate) async fn release_brain(brain: Arc<Brain>) {
     match Arc::try_unwrap(brain) {
         Ok(Brain::Harn(session)) => session.shutdown().await,
-        Ok(Brain::Acp(_)) => {}
+        Ok(Brain::Acp { .. }) => {}
         Err(shared) => drop(shared),
     }
 }
 
-fn utc_stamp() -> String {
+pub(crate) fn utc_stamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -1232,17 +1267,18 @@ mod tests {
     }
 
     #[test]
-    fn the_mcp_binary_beside_the_daemon_wins() {
+    fn the_mcp_binary_beside_the_daemon_wins() -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!("mancer-bin-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let exe = dir.join("mancerd");
         let sibling = dir.join("mancer-mcp");
-        std::fs::write(&exe, b"").expect("exe");
-        std::fs::write(&sibling, b"").expect("mcp");
+        std::fs::write(&exe, b"").map_err(|error| error.to_string())?;
+        std::fs::write(&sibling, b"").map_err(|error| error.to_string())?;
         let found = locate_mancer_mcp(Some(&exe), |_| Some(PathBuf::from("/usr/bin/other")));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found, Some(sibling));
         assert!(locate_mancer_mcp(None, |_| None).is_none());
+        Ok(())
     }
 
     #[test]
@@ -1253,7 +1289,7 @@ mod tests {
 
     #[test]
     fn a_saved_agent_is_ready_before_any_thread_starts() {
-        let decide: Decide = Arc::new(|_| Decision::Deny);
+        let decide: Decide = Arc::new(|_, _, _, _| Decision::Deny);
         let mut roster =
             Roster::pending(Vec::new(), false, None, PathBuf::from("/tmp"), decide, None);
         roster.applying = false;

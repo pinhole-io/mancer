@@ -226,47 +226,47 @@ fn version_of(meta: &fs::Metadata) -> String {
 mod tests {
     use super::*;
 
-    fn scratch() -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "mancer-fs-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        fs::create_dir_all(path.join("src")).expect("dir");
-        path
+    fn scratch() -> Result<PathBuf, String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("mancer-fs-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(path.join("src")).map_err(|error| error.to_string())?;
+        Ok(path)
     }
 
     #[test]
-    fn a_parent_path_and_a_symlink_stay_inside_the_folder() {
-        let root = scratch();
-        let outside = scratch();
-        fs::write(outside.join("secret.txt"), "nope").expect("outside");
-        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("leak")).expect("link");
-        let listed = list(&root, "").expect("list");
+    fn a_parent_path_and_a_symlink_stay_inside_the_folder() -> Result<(), String> {
+        let root = scratch()?;
+        let outside = scratch()?;
+        fs::write(outside.join("secret.txt"), "nope").map_err(|error| error.to_string())?;
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("leak"))
+            .map_err(|error| error.to_string())?;
+        let listed = list(&root, "")?;
         assert!(listed.entries.iter().any(|entry| entry.name == "src"));
         assert!(read(&root, "../secret").is_err());
         assert!(read(&root, "leak").is_err());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+        Ok(())
     }
 
     #[test]
-    fn a_write_is_atomic_and_a_stale_version_is_refused() {
-        let root = scratch();
-        fs::write(root.join("src/main.rs"), "one").expect("seed");
-        let first = read(&root, "src/main.rs").expect("read");
+    fn a_write_is_atomic_and_a_stale_version_is_refused() -> Result<(), String> {
+        let root = scratch()?;
+        fs::write(root.join("src/main.rs"), "one").map_err(|error| error.to_string())?;
+        let first = read(&root, "src/main.rs")?;
         assert_eq!(first.text, "one");
-        let written = write(&root, "src/main.rs", "two", Some(&first.version)).expect("write");
-        assert_eq!(read(&root, "src/main.rs").expect("again").text, "two");
+        let written = write(&root, "src/main.rs", "two", Some(&first.version))?;
+        assert_eq!(read(&root, "src/main.rs")?.text, "two");
         let stale = write(&root, "src/main.rs", "three", Some(&first.version));
         assert!(stale.is_err());
-        assert_eq!(read(&root, "src/main.rs").expect("kept").text, "two");
+        assert_eq!(read(&root, "src/main.rs")?.text, "two");
         assert!(!written.version.is_empty());
-        fs::write(root.join("src/bin.dat"), [0, 1, 2]).expect("bin");
+        fs::write(root.join("src/bin.dat"), [0, 1, 2]).map_err(|error| error.to_string())?;
         assert!(read(&root, "src/bin.dat").is_err());
         let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }

@@ -1,4 +1,4 @@
-//! Code pane and terminal pane actions.
+//! Code pane and terminal pane actions, guarded by active host folder.
 
 use gpui::{Context, Window};
 use mancer_protocol::{FsEntry, FsEntryKind};
@@ -9,6 +9,11 @@ use super::{Desk, ToggleCode, ToggleTerminal};
 
 impl Desk {
     pub(super) fn toggle_code(&mut self, _: &ToggleCode, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_folder().is_none() {
+            self.code_open = false;
+            cx.notify();
+            return;
+        }
         self.code_open = !self.code_open;
         if self.code_open {
             self.sync_code_folder();
@@ -22,6 +27,11 @@ impl Desk {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_folder().is_none() {
+            self.terminal_open = false;
+            cx.notify();
+            return;
+        }
         self.terminal_open = !self.terminal_open;
         if self.terminal_open {
             self.terminal
@@ -30,24 +40,50 @@ impl Desk {
         cx.notify();
     }
 
+    /// Close or resync workspace panes when switching between host-backed and VM/Chief targets.
+    pub(super) fn sync_workspace_after_target_change(&mut self) {
+        if let Some(folder) = self.active_folder().map(str::to_owned) {
+            if self.code_open {
+                self.sync_code_folder();
+            }
+            self.link.reviews(folder);
+        } else {
+            self.code_open = false;
+            self.terminal_open = false;
+            self.mention = None;
+            self.path_query = None;
+            self.paths.clear();
+        }
+    }
+
     pub(super) fn sync_code_folder(&mut self) {
         if !self.code_open {
             return;
         }
-        if self.tree.root == self.thread.folder && self.tree.children.contains_key("") {
+        let Some(folder) = self.active_folder().map(str::to_owned) else {
+            self.code_open = false;
+            return;
+        };
+        if self.tree.root == folder && self.tree.children.contains_key("") {
             return;
         }
-        self.tree.set_root(self.thread.folder.clone());
-        self.link.fs_list(String::new());
+        self.tree.set_root(folder.clone());
+        self.link.fs_list(folder, String::new());
     }
 
     pub(crate) fn refresh_tree(&mut self) {
+        let Some(folder) = self.active_folder().map(str::to_owned) else {
+            return;
+        };
         self.tree.children.remove("");
         self.tree.loading.remove("");
-        self.link.fs_list(String::new());
+        self.link.fs_list(folder, String::new());
     }
 
     pub(crate) fn pick_tree(&mut self, path: &str) {
+        let Some(folder) = self.active_folder().map(str::to_owned) else {
+            return;
+        };
         let Some(row) = self.tree.rows().into_iter().find(|row| row.path == path) else {
             return;
         };
@@ -59,15 +95,18 @@ impl Desk {
             }
             if !self.tree.children.contains_key(path) {
                 self.tree.loading.insert(path.to_string());
-                self.link.fs_list(path.to_string());
+                self.link.fs_list(folder, path.to_string());
             }
             return;
         }
-        self.link.fs_read(path.to_string());
+        self.link.fs_read(folder, path.to_string());
     }
 
     pub(super) fn on_listed(&mut self, root: String, path: String, entries: Vec<FsEntry>) {
         if path.is_empty() && !root.is_empty() {
+            if self.active_folder() != Some(root.as_str()) {
+                return;
+            }
             self.tree.root = root;
         }
         self.tree.apply_list(&path, entries);
@@ -79,6 +118,12 @@ impl Desk {
     }
 
     pub(super) fn on_editor(&mut self, event: &EditorEvent, cx: &mut Context<Self>) {
+        let Some(folder) = self.active_folder().map(str::to_owned) else {
+            if matches!(event, EditorEvent::PaneClosed) {
+                cx.notify();
+            }
+            return;
+        };
         match event {
             EditorEvent::Save {
                 path,
@@ -86,9 +131,9 @@ impl Desk {
                 version,
             } => {
                 self.link
-                    .fs_write(path.clone(), text.clone(), version.clone());
+                    .fs_write(folder, path.clone(), text.clone(), version.clone());
             }
-            EditorEvent::Reload { path } => self.link.fs_read(path.clone()),
+            EditorEvent::Reload { path } => self.link.fs_read(folder, path.clone()),
             EditorEvent::PaneClosed => cx.notify(),
         }
     }
@@ -100,12 +145,22 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         match event {
-            TerminalEvent::Open { cols, rows } => self.link.terminal_open(*cols, *rows),
+            TerminalEvent::Open { cols, rows } => {
+                let Some(folder) = self.active_folder().map(str::to_owned) else {
+                    self.terminal_open = false;
+                    return;
+                };
+                self.link.terminal_open(folder, *cols, *rows);
+            }
             TerminalEvent::Restart { cols, rows } => {
                 if let Some(id) = terminal.read(cx).session_id() {
                     self.link.terminal_close(id.to_string());
                 }
-                self.link.terminal_open(*cols, *rows);
+                let Some(folder) = self.active_folder().map(str::to_owned) else {
+                    self.terminal_open = false;
+                    return;
+                };
+                self.link.terminal_open(folder, *cols, *rows);
             }
             TerminalEvent::Write { data } => {
                 if let Some(id) = terminal.read(cx).session_id() {
