@@ -1,91 +1,263 @@
 //! Job form (with target and worktree controls) and the run list.
 
-use gpui::{Context, MouseButton, ScrollHandle, SharedString, deferred, div, prelude::*, px};
+use gpui::{Div, Entity, MouseButton, SharedString, Window, div, prelude::*, px};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dialog::{DialogClose, DialogFooter};
+use gpui_kit::component::form::{Field, v_form};
+use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::select::Select;
+use gpui_kit::component::time_field::TimeField;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use mancer_protocol::{AgentConfig, BotSummary, JobRun, valid_job_target};
-
-use crate::style;
 
 use super::Desk;
 use super::*;
 
-pub(super) fn runs_modal(cx: &mut Context<Desk>, runs: &[JobRun]) -> impl IntoElement {
-    let mut list = div().flex().flex_col().gap_3();
-    if runs.is_empty() {
-        list = list.child(style::meta("No runs."));
-    }
-    for (index, run) in runs.iter().enumerate() {
-        let name: SharedString = run.name.clone().into();
-        let at: SharedString = if run.agent.is_empty() || run.agent == "mine" {
-            run.at.clone().into()
-        } else {
-            format!("{} · {}", run.agent, run.at).into()
-        };
-        let agent_spec = run.agent.clone();
-        let thread = run.thread.clone();
-        let prompt = run.message.clone();
-        let response = run.response.clone();
-        let done = run.done;
-        let title = run.name.clone();
-        list = list.child(
-            div()
-                .id(SharedString::from(format!("run-open-{index}")))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .cursor_pointer()
-                .p_2()
-                .rounded(px(8.))
-                .hover(|row| row.bg(style::row_hover()))
-                .active(|row| row.bg(style::row_pressed()))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |desk, _, _, cx| {
-                        desk.show_run(
-                            agent_spec.clone(),
-                            thread.clone(),
-                            title.clone(),
-                            prompt.clone(),
-                            response.clone(),
-                            done,
-                        );
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .child(style::line_ink(name))
-                        .child(style::line_ink(at).text_color(style::muted())),
-                )
-                .child(style::meta("Prompt"))
-                .child(run_message(index, "prompt", &run.message))
-                .child(run_reply(index, run)),
-        );
-    }
-    style::scrim("job-runs-modal")
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|desk, _, _, cx| {
-                desk.close_runs();
-                cx.notify();
-            }),
-        )
-        .child(
-            style::dialog("job-runs-card")
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                .child(style::title("Runs"))
-                .child(list),
-        )
+fn meta_label(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
 }
 
-pub(super) fn run_reply(index: usize, run: &JobRun) -> impl IntoElement {
+pub(super) fn open_runs_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let runs = desk.read(cx).schedule.runs.clone();
+        let desk_for_pick = desk.clone();
+        let mut list = div()
+            .id("job-runs-list")
+            .max_h(px(440.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3();
+
+        if runs.is_empty() {
+            list = list.child(meta_label("No runs.", cx));
+        }
+        for (index, run) in runs.iter().enumerate() {
+            let name: SharedString = run.name.clone().into();
+            let at: SharedString = if run.agent.is_empty() || run.agent == "mine" {
+                run.at.clone().into()
+            } else {
+                format!("{} · {}", run.agent, run.at).into()
+            };
+            let run_open = run.clone();
+            let desk_click = desk_for_pick.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("run-open-{index}")))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .cursor_pointer()
+                    .p_2()
+                    .rounded(cx.theme().radius)
+                    .hover(|row| row.bg(cx.theme().list_hover))
+                    .active(|row| row.bg(cx.theme().list_active))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        desk_click.update(cx, |desk, cx| {
+                            desk.show_run(run_open.clone(), cx);
+                            cx.notify();
+                        });
+                        window.close_dialog(cx);
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .child(div().text_color(cx.theme().foreground).child(name))
+                            .child(div().text_color(cx.theme().muted_foreground).child(at)),
+                    )
+                    .child(meta_label("Prompt", cx))
+                    .child(run_message(index, "prompt", &run.message, cx))
+                    .child(run_reply(index, run, cx)),
+            );
+        }
+
+        dialog
+            .title("Runs")
+            .w(px(560.))
+            .child(list)
+            .footer(
+                DialogFooter::new().child(
+                    DialogClose::new().trigger(|button| button.label("Close").ghost()),
+                ),
+            )
+    });
+}
+
+pub(super) fn open_job_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        let desk_for_body = desk.clone();
+        let desk_for_save = desk.clone();
+        let desk_for_close = desk.clone();
+        dialog
+            .w(px(560.))
+            .on_close(move |_, _, cx| {
+                desk_for_close.update(cx, |desk, cx| {
+                    desk.schedule.job_form = None;
+                    cx.notify();
+                });
+            })
+            .title("Schedule Job")
+            .content(move |content, _, cx| {
+                let (title, body) = desk_for_body.update(cx, |desk, cx| {
+                    let Some(form) = desk.schedule.job_form.as_ref() else {
+                        return (
+                            SharedString::from("Job"),
+                            div().child("No job selected.").into_any_element(),
+                        );
+                    };
+                    let heading: SharedString = if form.previous.is_empty() {
+                        "New job".into()
+                    } else {
+                        "Edit job".into()
+                    };
+                    let fields = &desk.schedule.job_fields;
+                    let kind = form.kind;
+                    let worktree = form.worktree;
+                    let desk_handle = cx.entity();
+
+                    let mut vform = v_form()
+                        .columns(2)
+                        .small()
+                        .child(
+                            Field::new()
+                                .col_span(2)
+                                .label("Name")
+                                .child(crate::clipboard::primary_input(
+                                    fields.name.clone(),
+                                    Input::new(&fields.name).small(),
+                                )),
+                        )
+                        .child(
+                            Field::new()
+                                .col_span(2)
+                                .label("Target")
+                                .child(Select::new(&fields.target).small()),
+                        )
+                        .child(
+                            Field::new()
+                                .label("When")
+                                .child(Select::new(&fields.kind).small()),
+                        );
+
+                    vform = match kind {
+                        JobKind::Daily | JobKind::Weekdays => vform.child(
+                            Field::new()
+                                .label("Time")
+                                .child(TimeField::new(&fields.time).small()),
+                        ),
+                        JobKind::Every => vform.child(
+                            Field::new()
+                                .label("Interval")
+                                .child(Select::new(&fields.every).small()),
+                        ),
+                        JobKind::Hourly => vform.child(
+                            Field::new()
+                                .label("Schedule")
+                                .child(meta_label("Runs each hour.", cx)),
+                        ),
+                    };
+
+                    let desk_for_check = desk_handle.clone();
+                    let body = vform
+                        .child(
+                            Field::new()
+                                .col_span(2)
+                                .label("Rate")
+                                .child(Select::new(&fields.rate).small()),
+                        )
+                        .child(
+                            Field::new()
+                                .label("Catch-up")
+                                .child(Select::new(&fields.catch_up).small()),
+                        )
+                        .child(
+                            Field::new()
+                                .label("Overlap")
+                                .child(Select::new(&fields.overlap).small()),
+                        )
+                        .child(
+                            Field::new()
+                                .col_span(2)
+                                .label("Project")
+                                .child(crate::clipboard::primary_input(
+                                    fields.project.clone(),
+                                    Input::new(&fields.project).small(),
+                                )),
+                        )
+                        .child(
+                            Field::new().col_span(2).child(
+                                Checkbox::new("job-worktree")
+                                    .checked(worktree)
+                                    .label("Run in isolated git worktree")
+                                    .on_click(move |_, _, cx| {
+                                        desk_for_check.update(cx, |desk, cx| {
+                                            desk.toggle_job_worktree();
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                        )
+                        .child(
+                            Field::new()
+                                .col_span(2)
+                                .label("Prompt")
+                                .child(crate::clipboard::primary_input(
+                                    fields.prompt.clone(),
+                                    Textarea::new(&fields.prompt).small(),
+                                )),
+                        );
+
+                    (
+                        heading,
+                        div()
+                            .id("job-form-scroll")
+                            .max_h(px(480.))
+                            .overflow_y_scroll()
+                            .pr_1()
+                            .child(body)
+                            .into_any_element(),
+                    )
+                });
+                content
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .pb_2()
+                            .text_color(cx.theme().foreground)
+                            .child(title),
+                    )
+                    .child(body)
+            })
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().trigger(|button| button.label("Close").ghost()))
+                    .child(
+                        Button::new("job-save")
+                            .label("Save")
+                            .primary()
+                            .on_click(move |_, _, cx| {
+                                desk_for_save.update(cx, |desk, cx| {
+                                    desk.save_job(cx);
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            )
+    });
+}
+
+pub(super) fn run_reply(index: usize, run: &JobRun, cx: &App) -> impl IntoElement {
     if !run.done {
-        return style::meta("Running.").into_any_element();
+        return meta_label("Running.", cx).into_any_element();
     }
     let text = if run.response.is_empty() {
         "No response."
@@ -96,18 +268,34 @@ pub(super) fn run_reply(index: usize, run: &JobRun) -> impl IntoElement {
         .flex()
         .flex_col()
         .gap_1()
-        .child(style::meta("Response"))
-        .child(run_message(index, "reply", text))
+        .child(meta_label("Response", cx))
+        .child(run_message(index, "reply", text, cx))
         .into_any_element()
 }
 
-pub(super) fn run_message(index: usize, kind: &'static str, text: &str) -> impl IntoElement {
+pub(super) fn run_message(
+    index: usize,
+    kind: &'static str,
+    text: &str,
+    cx: &App,
+) -> impl IntoElement {
     let lines: Vec<&str> = if text.is_empty() {
         vec!["ok"]
     } else {
         text.lines().collect()
     };
-    let mut body = style::code_well().text_xs();
+    let mut body = div()
+        .w_full()
+        .min_w(px(0.))
+        .p_2()
+        .rounded(cx.theme().radius)
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_xs()
+        .text_color(cx.theme().foreground)
+        .flex()
+        .flex_col();
     for (line_index, line) in lines.into_iter().enumerate() {
         let shown = if line.is_empty() {
             " ".to_string()
@@ -123,203 +311,6 @@ pub(super) fn run_message(index: usize, kind: &'static str, text: &str) -> impl 
         );
     }
     body
-}
-
-pub(super) fn job_modal(
-    cx: &mut Context<Desk>,
-    form: &JobForm,
-    fields: &JobFields,
-    roster: &[AgentConfig],
-    bots: &[BotSummary],
-) -> impl IntoElement {
-    let title: SharedString = if form.previous.is_empty() {
-        "New job".into()
-    } else {
-        "Edit job".into()
-    };
-    let targets = with_current(job_target_choices(roster, bots), &form.agent);
-    style::scrim("job-modal")
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|desk, _, _, cx| {
-                desk.close_job_form();
-                cx.notify();
-            }),
-        )
-        .child(
-            style::dialog("job-modal-card")
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(style::title(title))
-                .child(job_form(cx, form, fields, targets)),
-        )
-}
-
-pub(super) fn job_form(
-    cx: &mut Context<Desk>,
-    form: &JobForm,
-    fields: &JobFields,
-    targets: Vec<(String, String)>,
-) -> impl IntoElement {
-    let target_label = choice_label(&targets, &form.agent);
-    let mut body = div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(style::meta("Name"))
-        .child(fields.name.clone())
-        .child(style::meta("Target"))
-        .child(job_select(
-            cx,
-            "job-target",
-            JobMenu::Target,
-            form.menu == JobMenu::Target,
-            target_label,
-            targets,
-        ))
-        .child(style::meta("When"))
-        .child(job_select(
-            cx,
-            "job-kind",
-            JobMenu::Kind,
-            form.menu == JobMenu::Kind,
-            kind_label(form.kind).to_string(),
-            kind_choices(),
-        ));
-    body = match form.kind {
-        JobKind::Daily | JobKind::Weekdays => body
-            .child(style::meta("Time"))
-            .child(time_picker(cx, form, fields)),
-        JobKind::Every => body.child(style::meta("Interval")).child(job_select(
-            cx,
-            "job-every",
-            JobMenu::Every,
-            form.menu == JobMenu::Every,
-            choice_label(&every_choices(), &form.every),
-            with_current(every_choices(), &form.every),
-        )),
-        JobKind::Hourly => body.child(style::meta("Runs each hour.")),
-    };
-    body.child(style::meta("Rate"))
-        .child(job_select(
-            cx,
-            "job-rate",
-            JobMenu::Rate,
-            form.menu == JobMenu::Rate,
-            choice_label(&rate_choices(), &form.rate),
-            with_current(rate_choices(), &form.rate),
-        ))
-        .child(
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(style::meta("Catch-up"))
-                        .child(job_select(
-                            cx,
-                            "job-catch-up",
-                            JobMenu::CatchUp,
-                            form.menu == JobMenu::CatchUp,
-                            choice_label(&catch_choices(), &form.catch_up),
-                            catch_choices(),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(style::meta("Overlap"))
-                        .child(job_select(
-                            cx,
-                            "job-overlap",
-                            JobMenu::Overlap,
-                            form.menu == JobMenu::Overlap,
-                            choice_label(&overlap_choices(), &form.overlap),
-                            overlap_choices(),
-                        )),
-                ),
-        )
-        .child(style::meta("Project"))
-        .child(fields.project.clone())
-        .child(worktree_checkbox(cx, form.worktree))
-        .child(style::meta("Prompt"))
-        .child(fields.prompt.clone())
-        .child(
-            div()
-                .flex()
-                .gap_2()
-                .child(style::button(
-                    "job-save",
-                    "Save",
-                    style::Tone::Primary,
-                    cx.listener(|desk, _, _, cx| {
-                        desk.save_job(cx);
-                        cx.notify();
-                    }),
-                ))
-                .child(style::button(
-                    "job-close",
-                    "Close",
-                    style::Tone::Ghost,
-                    cx.listener(|desk, _, _, cx| {
-                        desk.close_job_form();
-                        cx.notify();
-                    }),
-                )),
-        )
-}
-
-fn worktree_checkbox(cx: &mut Context<Desk>, checked: bool) -> impl IntoElement {
-    let box_edge = if checked {
-        style::focus_border()
-    } else {
-        style::border()
-    };
-    let box_bg = if checked {
-        style::selected()
-    } else {
-        style::raised()
-    };
-    let mark: SharedString = if checked { "✓".into() } else { " ".into() };
-    style::hover_row("job-worktree")
-        .flex()
-        .items_center()
-        .gap_2()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|desk, _, _, cx| {
-                desk.toggle_job_worktree();
-                cx.notify();
-            }),
-        )
-        .child(
-            div()
-                .w(px(16.))
-                .h(px(16.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(box_edge)
-                .bg(box_bg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(style::text())
-                .child(mark),
-        )
-        .child(
-            style::line_ink("Run in isolated git worktree")
-                .text_xs()
-                .text_color(style::text()),
-        )
 }
 
 pub(super) fn job_target_choices(
@@ -347,152 +338,6 @@ pub(super) fn job_target_choices(
         }
     }
     choices
-}
-
-pub(super) fn job_select(
-    cx: &mut Context<Desk>,
-    id: &'static str,
-    menu: JobMenu,
-    open: bool,
-    shown: String,
-    choices: Vec<(String, String)>,
-) -> impl IntoElement {
-    let shown: SharedString = shown.into();
-    let mut field = div().relative().child(style::select_face(
-        id,
-        shown,
-        open,
-        cx.listener(move |desk, _, _, cx| {
-            desk.toggle_job_menu(menu);
-            cx.notify();
-        }),
-    ));
-    if open {
-        let mut list = div()
-            .id(SharedString::from(format!("{id}-list")))
-            .max_h(px(160.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .p_1()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
-        for (value, label) in choices {
-            let picked = value.clone();
-            list = list.child(div().flex_shrink_0().child(style::menu_row(
-                SharedString::from(format!("{id}-{value}")),
-                label.into(),
-                cx.listener(move |desk, _, _, cx| {
-                    desk.pick_menu(menu, picked.clone());
-                    cx.notify();
-                }),
-            )));
-        }
-        field = field.child(float_under(list));
-    }
-    field
-}
-
-pub(super) fn time_picker(
-    cx: &mut Context<Desk>,
-    form: &JobForm,
-    fields: &JobFields,
-) -> impl IntoElement {
-    let shown: SharedString = format!("{:02}:{:02}", form.hour, form.minute).into();
-    let open = form.menu == JobMenu::Time;
-    let mut field = div().relative().child(style::select_face(
-        "job-time",
-        shown,
-        open,
-        cx.listener(|desk, _, _, cx| {
-            desk.toggle_job_menu(JobMenu::Time);
-            cx.notify();
-        }),
-    ));
-    if open {
-        field = field.child(float_under(
-            div()
-                .flex()
-                .child(clock_column(
-                    cx,
-                    "job-hour",
-                    "Hour",
-                    form.hour,
-                    24,
-                    true,
-                    &fields.hour_scroll,
-                ))
-                .child(clock_column(
-                    cx,
-                    "job-minute",
-                    "Minute",
-                    form.minute,
-                    60,
-                    false,
-                    &fields.minute_scroll,
-                )),
-        ));
-    }
-    field
-}
-
-pub(super) fn float_under(child: impl IntoElement) -> impl IntoElement {
-    deferred(
-        style::popover()
-            .occlude()
-            .absolute()
-            .top(px(40.))
-            .left(px(0.))
-            .right(px(0.))
-            .child(child),
-    )
-}
-
-pub(super) fn clock_column(
-    cx: &mut Context<Desk>,
-    id: &'static str,
-    title: &'static str,
-    selected: u8,
-    count: u8,
-    hour: bool,
-    scroll: &ScrollHandle,
-) -> impl IntoElement {
-    let mut list = div()
-        .id(id)
-        .h(px(140.))
-        .min_h(px(140.))
-        .max_h(px(140.))
-        .flex_shrink_0()
-        .overflow_y_scroll()
-        .track_scroll(scroll)
-        .flex()
-        .flex_col()
-        .p_1()
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
-    for value in 0..count {
-        let label: SharedString = format!("{value:02}").into();
-        let row_id: SharedString = format!("{id}-{value}").into();
-        list = list.child(style::option_row(
-            row_id,
-            label,
-            value == selected,
-            cx.listener(move |desk, _, _, cx| {
-                desk.set_clock(hour, value);
-                cx.notify();
-            }),
-        ));
-    }
-    let mut column = div()
-        .flex_1()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .child(style::meta(title))
-        .child(list);
-    if !hour {
-        column = column.border_l_1().border_color(style::border());
-    }
-    column
 }
 
 pub(super) struct ClockPick {
@@ -546,12 +391,12 @@ pub(super) fn when_text(form: &JobForm) -> String {
     }
 }
 
-pub(super) fn kind_label(kind: JobKind) -> &'static str {
+pub(super) fn kind_value(kind: JobKind) -> &'static str {
     match kind {
-        JobKind::Daily => "Daily",
-        JobKind::Weekdays => "Weekdays",
-        JobKind::Hourly => "Hourly",
-        JobKind::Every => "Every",
+        JobKind::Daily => "daily",
+        JobKind::Weekdays => "weekdays",
+        JobKind::Hourly => "hourly",
+        JobKind::Every => "every",
     }
 }
 
@@ -624,14 +469,6 @@ pub(super) fn with_current(
     choices
 }
 
-pub(super) fn choice_label(choices: &[(String, String)], current: &str) -> String {
-    choices
-        .iter()
-        .find(|(value, _)| value == current)
-        .map(|(_, label)| label.clone())
-        .unwrap_or_else(|| current.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,7 +491,6 @@ mod tests {
             overlap: "skip".to_string(),
             agent: "chief".to_string(),
             worktree: true,
-            menu: JobMenu::Closed,
         };
         let text = when_text(&form);
         if text != "weekdays 08:15" {

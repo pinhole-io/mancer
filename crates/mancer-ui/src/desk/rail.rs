@@ -3,17 +3,21 @@
 use std::collections::{BTreeMap, HashMap};
 
 use gpui::{AnyElement, Context, Entity, MouseButton, SharedString, div, prelude::*, px};
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
 use mancer_protocol::{
     BotId, BotSummary, JobStatus, OpenTarget, PermissionRequest, ReviewRow, ServiceStatus,
     ThreadRow, TurnSource,
 };
 
-use crate::composer::Composer;
 use crate::mention::short_age;
-use crate::style;
 
 use super::bots::{bots_rail_pane, chief_needs_attention, chief_rail_row};
-use super::services::service_pane;
 use super::*;
 
 pub(super) struct ServiceView<'a> {
@@ -25,12 +29,6 @@ pub(super) struct ServiceView<'a> {
 
 pub(super) struct JobView<'a> {
     pub(super) rows: &'a [JobStatus],
-}
-
-pub(super) struct RailSide<'a> {
-    pub(super) services: ServiceView<'a>,
-    pub(super) reviews: ReviewView<'a>,
-    pub(super) jobs: JobView<'a>,
 }
 
 pub(super) struct RailList<'a> {
@@ -62,12 +60,10 @@ pub(super) fn target_element_key(target: &TurnSource) -> String {
     }
 }
 
-pub(super) fn rail(
+pub(super) fn threads_panel_body(
     cx: &mut Context<Desk>,
     list: RailList<'_>,
-    search: Entity<Composer>,
-    width: f32,
-    side: RailSide<'_>,
+    search: Entity<InputState>,
 ) -> impl IntoElement {
     let RailList {
         rows,
@@ -81,11 +77,6 @@ pub(super) fn rail(
         takeovers,
         phase,
     } = list;
-    let RailSide {
-        services,
-        reviews,
-        jobs,
-    } = side;
 
     let chief_attention = chief_needs_attention(approvals);
     let chief_row = chief_rail_row(cx, chief_selected, chief_working, chief_attention);
@@ -117,22 +108,79 @@ pub(super) fn rail(
             format!("{who}  {age_part}").into()
         };
         let element_id = target_element_key(&row.target);
-        let work = running.then_some(phase);
-        thread_list = thread_list.child(style::thread_row(
-            &element_id,
-            title,
-            age,
-            selected,
-            work,
-            cx.listener(move |desk, _, _, cx| {
-                desk.open_target(open_target.clone(), open_folder.clone());
-                cx.notify();
-            }),
-            cx.listener(move |desk, _, _, cx| {
-                desk.delete_thread(delete_target.clone());
-                cx.notify();
-            }),
-        ));
+        let row_id: SharedString = format!("row-{element_id}").into();
+        let open_id: SharedString = format!("open-{element_id}").into();
+        let delete_id: SharedString = format!("delete-{element_id}").into();
+        let edge = if selected {
+            cx.theme().ring
+        } else {
+            gpui::transparent_black()
+        };
+        let bg = if selected {
+            cx.theme().list_active
+        } else {
+            cx.theme().sidebar
+        };
+        thread_list = thread_list.child(
+            div()
+                .id(row_id)
+                .w_full()
+                .h(px(34.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .pl_2()
+                .pr_1()
+                .border_l_2()
+                .border_color(edge)
+                .bg(bg)
+                .hover(|row| row.bg(cx.theme().list_hover))
+                .child(
+                    div()
+                        .id(open_id)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |desk, _, _, cx| {
+                                desk.open_target(open_target.clone(), open_folder.clone());
+                                cx.notify();
+                            }),
+                        )
+                        .when(running, |row| row.child(Spinner::new().xsmall()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_sm()
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(age),
+                        ),
+                )
+                .child(
+                    Button::new(delete_id)
+                        .icon(IconName::Close)
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(move |desk, _, _, cx| {
+                            desk.delete_thread(delete_target.clone());
+                            cx.notify();
+                        })),
+                ),
+        );
     }
 
     let threads = div()
@@ -142,34 +190,29 @@ pub(super) fn rail(
         .flex_col()
         .child(
             div()
-                .h(style::bar())
-                .min_h(style::bar())
-                .max_h(style::bar())
                 .w_full()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .px_3()
-                .gap_2()
+                .px_2()
+                .py_1p5()
                 .border_b_1()
-                .border_color(style::border())
-                .child(style::search_mark())
-                .child(div().flex_1().min_w(px(0.)).h_full().child(search)),
+                .border_color(cx.theme().border)
+                .child(crate::clipboard::primary_input(
+                    search.clone(),
+                    Input::new(&search)
+                        .small()
+                        .prefix(Icon::new(IconName::Search).small())
+                        .cleanable(true),
+                )),
         )
         .child(thread_list);
 
-    style::pane()
-        .w(px(width))
-        .flex_shrink_0()
-        .h_full()
+    div()
+        .size_full()
+        .bg(cx.theme().sidebar)
         .flex()
         .flex_col()
         .child(chief_row)
         .child(bots_section)
         .child(threads)
-        .child(review_pane(cx, reviews))
-        .child(job_pane(cx, jobs))
-        .child(service_pane(cx, services))
 }
 
 pub(super) struct ReviewView<'a> {
@@ -179,67 +222,83 @@ pub(super) struct ReviewView<'a> {
     pub(super) error: &'a str,
 }
 
-pub(super) fn review_pane(cx: &mut Context<Desk>, reviews: ReviewView<'_>) -> impl IntoElement {
+pub(super) fn review_pane_body(cx: &mut Context<Desk>, reviews: ReviewView<'_>) -> impl IntoElement {
     let ReviewView {
         rows,
         open,
         diff,
         error,
     } = reviews;
-    let mut pane = style::side_block("reviews")
-        .max_h(px(200.))
-        .child(style::meta("Review"));
+    let mut pane = div()
+        .id("reviews")
+        .size_full()
+        .min_h(px(0.))
+        .bg(cx.theme().sidebar)
+        .text_color(cx.theme().foreground)
+        .overflow_y_scroll()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_2();
     if rows.is_empty() && error.is_empty() {
-        return pane.child(style::meta("No reviews."));
+        return pane.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("No reviews."),
+        );
     }
     if rows.is_empty() && !error.is_empty() {
-        return pane.child(style::alarm(error.to_string()));
+        return pane.child(Alert::error("reviews-error", error.to_string()));
     }
     for review in rows {
         let id = review.id.clone();
         let title: SharedString = review.branch.clone().into();
         let row_id: SharedString = format!("review-{id}").into();
+        let is_open = open == Some(review.id.as_str());
         let mut item = div().w_full().flex().flex_col().gap_1().child(
-            style::hover_row(row_id)
-                .w_full()
-                .min_w(px(0.))
-                .text_xs()
-                .child(style::line_ink(title).truncate())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |desk, _, _, cx| {
-                        desk.show_review(id.clone());
-                        cx.notify();
-                    }),
-                ),
+            ListItem::new(row_id)
+                .selected(is_open)
+                .on_click(cx.listener(move |desk, _, _, cx| {
+                    desk.show_review(id.clone(), cx);
+                    cx.notify();
+                }))
+                .child(div().w_full().min_w(px(0.)).text_xs().truncate().child(title)),
         );
-        if open == Some(review.id.as_str()) {
+        if is_open {
             let accept_id = review.id.clone();
             let toss_id = review.id.clone();
-            item = item.child(review_diff_body(&review.id, diff));
+            let _ = diff;
             if !error.is_empty() {
-                item = item.child(style::alarm(error.to_string()));
+                item = item.child(Alert::error(
+                    SharedString::from(format!("review-err-{}", review.id)),
+                    error.to_string(),
+                ));
             }
             item = item.child(
                 div()
                     .flex()
                     .gap_2()
-                    .child(style::text_line(
-                        SharedString::from(format!("accept-{}", review.id)),
-                        "Accept".into(),
-                        cx.listener(move |desk, _, _, cx| {
-                            desk.accept_review(accept_id.clone());
-                            cx.notify();
-                        }),
-                    ))
-                    .child(style::text_line(
-                        SharedString::from(format!("toss-{}", review.id)),
-                        "Toss".into(),
-                        cx.listener(move |desk, _, _, cx| {
-                            desk.toss_review(toss_id.clone());
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        Button::new(SharedString::from(format!("accept-{}", review.id)))
+                            .label("Accept")
+                            .xsmall()
+                            .success()
+                            .on_click(cx.listener(move |desk, _, _, cx| {
+                                desk.accept_review(accept_id.clone());
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("toss-{}", review.id)))
+                            .label("Toss")
+                            .xsmall()
+                            .danger()
+                            .on_click(cx.listener(move |desk, _, _, cx| {
+                                desk.toss_review(toss_id.clone());
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         pane = pane.child(item);
@@ -247,13 +306,20 @@ pub(super) fn review_pane(cx: &mut Context<Desk>, reviews: ReviewView<'_>) -> im
     pane
 }
 
-pub(super) fn review_diff_body(id: &str, text: &str) -> AnyElement {
-    let mut body = style::code_well()
+pub(super) fn review_diff_body(id: &str, text: &str, cx: &gpui::App) -> AnyElement {
+    let mut body = div()
         .id(SharedString::from(format!("review-diff-{id}")))
-        .max_h(px(160.))
+        .size_full()
+        .min_h(px(0.))
         .overflow_y_scroll()
+        .px_3()
+        .py_2()
+        .rounded(cx.theme().radius)
+        .bg(cx.theme().secondary)
         .text_xs()
-        .text_color(style::muted());
+        .text_color(cx.theme().muted_foreground)
+        .flex()
+        .flex_col();
     if text.is_empty() {
         body = body.child(div().child("(empty)".to_string()));
     } else {
@@ -273,41 +339,66 @@ pub(super) fn review_diff_body(id: &str, text: &str) -> AnyElement {
     body.into_any_element()
 }
 
-pub(super) fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoElement {
+pub(super) fn job_pane_body(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoElement {
     let JobView { rows } = jobs;
-    let mut pane = style::side_block("jobs").max_h(px(200.)).child(
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(style::meta("Jobs"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(style::text_line(
-                        "job-runs".into(),
-                        "Runs".into(),
-                        cx.listener(|desk, _, _, cx| {
-                            desk.open_runs();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(style::mark_button(
-                        "job-new",
-                        "+",
-                        false,
-                        cx.listener(|desk, _, window, cx| {
-                            desk.open_job_form(None, window, cx);
-                            cx.notify();
-                        }),
-                    )),
-            ),
-    );
+    let mut pane = div()
+        .id("jobs")
+        .size_full()
+        .min_h(px(0.))
+        .bg(cx.theme().sidebar)
+        .text_color(cx.theme().foreground)
+        .overflow_y_scroll()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Jobs"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new("job-runs")
+                                .label("Runs")
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(|desk, _, window, cx| {
+                                    desk.open_runs(window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("job-new")
+                                .icon(IconName::Plus)
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(|desk, _, window, cx| {
+                                    desk.open_job_form(None, window, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
     if rows.is_empty() {
-        return pane.child(style::meta("No jobs."));
+        return pane.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("No jobs."),
+        );
     }
     for job in rows {
         let id = job.id.clone();
@@ -317,10 +408,10 @@ pub(super) fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoEl
         let job_agent = job.agent.clone();
         let title: SharedString = job.name.clone().into();
         let when: SharedString = format!("{} · {}", job.when, job.next).into();
-        let pause_glyph: SharedString = if job.paused {
-            "▷".into()
+        let pause_icon = if job.paused {
+            IconName::Play
         } else {
-            "‖".into()
+            IconName::Pause
         };
         let paused = job.paused;
         let managed = job.managed && job.kind == "schedule";
@@ -331,48 +422,53 @@ pub(super) fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoEl
             .flex()
             .items_center()
             .gap_1()
-            .child(style::mark_button(
-                SharedString::from(format!("job-run-{id}")),
-                "▶",
-                false,
-                cx.listener(move |desk, _, _, cx| {
-                    desk.run_job(run_id.clone());
-                    cx.notify();
-                }),
-            ));
-        marks = marks.child(style::mark_button(
-            SharedString::from(format!("job-pause-{id}")),
-            pause_glyph,
-            false,
-            cx.listener(move |desk, _, _, cx| {
-                if paused {
-                    desk.resume_job(pause_id.clone());
-                } else {
-                    desk.pause_job(pause_id.clone());
-                }
-                cx.notify();
-            }),
-        ));
+            .child(
+                Button::new(SharedString::from(format!("job-run-{id}")))
+                    .icon(IconName::Play)
+                    .xsmall()
+                    .ghost()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.run_job(run_id.clone());
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("job-pause-{id}")))
+                    .icon(pause_icon)
+                    .xsmall()
+                    .ghost()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        if paused {
+                            desk.resume_job(pause_id.clone());
+                        } else {
+                            desk.pause_job(pause_id.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
         if managed {
             marks = marks
-                .child(style::mark_button(
-                    SharedString::from(format!("job-edit-{id}")),
-                    "✎",
-                    false,
-                    cx.listener(move |desk, _, window, cx| {
-                        desk.open_job_form(Some(&edit_job), window, cx);
-                        cx.notify();
-                    }),
-                ))
-                .child(style::mark_button(
-                    SharedString::from(format!("job-remove-{id}")),
-                    "×",
-                    true,
-                    cx.listener(move |desk, _, _, cx| {
-                        desk.remove_job(remove_id.clone());
-                        cx.notify();
-                    }),
-                ));
+                .child(
+                    Button::new(SharedString::from(format!("job-edit-{id}")))
+                        .icon(Icon::from(gpui_kit::assets::IconName::Pencil))
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(move |desk, _, window, cx| {
+                            desk.open_job_form(Some(&edit_job), window, cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("job-remove-{id}")))
+                        .icon(IconName::Close)
+                        .xsmall()
+                        .danger()
+                        .ghost()
+                        .on_click(cx.listener(move |desk, _, _, cx| {
+                            desk.remove_job(remove_id.clone());
+                            cx.notify();
+                        })),
+                );
         }
         let mut item = div().w_full().flex().flex_col().child(
             div()
@@ -382,13 +478,14 @@ pub(super) fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoEl
                 .min_w(px(0.))
                 .py(px(1.))
                 .text_xs()
-                .child(style::line_ink(title).flex_1().min_w(px(0.)).truncate())
+                .child(div().flex_1().min_w(px(0.)).truncate().child(title))
                 .child(
-                    style::line_ink(when)
+                    div()
                         .flex_none()
                         .max_w(px(88.))
                         .truncate()
-                        .text_color(style::muted()),
+                        .text_color(cx.theme().muted_foreground)
+                        .child(when),
                 )
                 .child(marks),
         );
@@ -400,7 +497,12 @@ pub(super) fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoEl
             if job.worktree {
                 tags.push("worktree".to_string());
             }
-            item = item.child(style::meta(tags.join(" · ")));
+            item = item.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tags.join(" · ")),
+            );
         }
         if job.owner == "agent" {
             let label: SharedString = if job.created_by.is_empty() {
@@ -408,26 +510,34 @@ pub(super) fn job_pane(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl IntoEl
             } else {
                 job.created_by.clone().into()
             };
-            item = item.child(style::badge(
-                SharedString::from(format!("job-badge-{id}")),
-                label,
-                cx.listener(move |desk, _, _, cx| {
-                    if !session.is_empty() {
-                        desk.open_job_session(&job_agent, &session);
-                    }
-                    cx.notify();
-                }),
-            ));
+            item = item.child(
+                div().pt(px(2.)).flex().child(
+                    div()
+                        .id(SharedString::from(format!("job-badge-{id}")))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |desk, _, _, cx| {
+                                if !session.is_empty() {
+                                    desk.open_job_session(&job_agent, &session);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(Tag::secondary().small().child(label)),
+                ),
+            );
         }
         if !job.last_result.is_empty() {
             let result: SharedString = job.last_result.clone().into();
-            item = item.child(style::meta(result));
+            item = item.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(result),
+            );
         }
         pane = pane.child(item);
     }
     pane
-}
-
-pub(super) fn resize_handle() -> impl IntoElement {
-    style::resize_bar().on_drag(RailDrag, |_: &RailDrag, _, _, cx| cx.new(|_| DragGhost))
 }

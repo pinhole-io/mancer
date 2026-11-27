@@ -2,36 +2,37 @@
 
 use std::collections::BTreeMap;
 
-use gpui::{Context, Entity, MouseButton, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::combobox::{Combobox, ComboboxState};
+use gpui_kit::component::form::{Field, v_form};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::{
+    ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _, h_flex,
+};
 use mancer_protocol::{
     BotConfig, BotId, BotSummary, BotVmMode, TurnSource, valid_bot_id, valid_host_folder,
 };
 
-use crate::composer::Composer;
-use crate::style::{self, Tone};
-
 use super::bots::{presence_short, vm_mode_badge};
 use super::pane::menu_hits;
-use super::schedule::float_under;
-use super::settings::{Pane, Section, fill_field};
-use super::{Desk, Menu};
+use super::settings::{Pane, Section};
+use super::{ChoiceItem, Desk, DeskEvent, choice_vec};
 
 const FALLBACK_THINKING: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BotMenu {
-    Closed,
-    Model,
-    Thinking,
-}
-
 pub(super) struct BotBuilderFields {
-    pub(super) id: Entity<Composer>,
-    pub(super) name: Entity<Composer>,
-    pub(super) role_prompt: Entity<Composer>,
-    pub(super) profile_id: Entity<Composer>,
-    pub(super) credential_aliases: Entity<Composer>,
-    pub(super) project: Entity<Composer>,
+    pub(super) id: Entity<InputState>,
+    pub(super) name: Entity<InputState>,
+    pub(super) role_prompt: Entity<TextareaState>,
+    pub(super) profile_id: Entity<InputState>,
+    pub(super) credential_aliases: Entity<InputState>,
+    pub(super) project: Entity<InputState>,
+    pub(super) model_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
+    pub(super) thinking_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
 }
 
 pub(super) struct BotBuilderPane {
@@ -40,11 +41,13 @@ pub(super) struct BotBuilderPane {
     pub(super) vm_mode: BotVmMode,
     pub(super) model: String,
     pub(super) thinking: String,
-    pub(super) menu: BotMenu,
     pub(super) models: Vec<String>,
     pub(super) catalog_levels: BTreeMap<String, Vec<String>>,
     pub(super) error: String,
     pub(super) saved_note: String,
+    pub(super) fields_dirty: bool,
+    pub(super) pickers_dirty: bool,
+    pub(super) pending_project: Option<String>,
 }
 
 impl BotBuilderPane {
@@ -55,11 +58,13 @@ impl BotBuilderPane {
             vm_mode: BotVmMode::Coding,
             model: String::new(),
             thinking: String::new(),
-            menu: BotMenu::Closed,
             models: Vec::new(),
             catalog_levels: BTreeMap::new(),
             error: String::new(),
             saved_note: String::new(),
+            fields_dirty: false,
+            pickers_dirty: true,
+            pending_project: None,
         }
     }
 }
@@ -138,34 +143,41 @@ pub(super) fn view(
     cx: &mut Context<Desk>,
     bots: &[BotSummary],
     builder: &BotBuilderPane,
-    role_focused: bool,
-    menu_search: Entity<Composer>,
-    menu_query: &str,
 ) -> impl IntoElement {
     let mut roster = div()
         .id("settings-bots-list")
-        .w(px(200.))
+        .w(px(210.))
         .flex_shrink_0()
         .h_full()
         .border_r_1()
-        .border_color(style::border())
+        .border_color(cx.theme().border)
         .p_2()
         .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap_1()
-        .child(style::button(
-            "bot-builder-new",
-            "+ New bot",
-            Tone::Ghost,
-            cx.listener(|desk, _, _, cx| {
-                desk.reset_bot_builder(cx);
-                cx.notify();
-            }),
-        ));
+        .child(
+            Button::new("bot-builder-new")
+                .label("New bot")
+                .icon(IconName::Plus)
+                .small()
+                .outline()
+                .w_full()
+                .on_click(cx.listener(|desk, _, window, cx| {
+                    desk.reset_bot_builder(window, cx);
+                    cx.notify();
+                })),
+        );
 
     if bots.is_empty() {
-        roster = roster.child(div().px_2().py_1().child(style::meta("No saved bots.")));
+        roster = roster.child(
+            div()
+                .px_2()
+                .py_1()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("No saved bots."),
+        );
     }
     for bot in bots {
         let bot_id = bot.config.id.clone();
@@ -181,46 +193,26 @@ pub(super) fn view(
             .into()
         };
         let state: SharedString = presence_short(&bot.presence).into();
-        let row_bg = if selected {
-            style::selected()
-        } else {
-            style::canvas()
-        };
-        let row_hover = if selected {
-            style::selected_hover()
-        } else {
-            style::row_hover()
-        };
         roster = roster.child(
-            div()
-                .id(SharedString::from(format!("settings-bot-row-{bot_id}")))
-                .w_full()
-                .px_2()
-                .py_1()
-                .rounded(px(6.))
-                .bg(row_bg)
-                .cursor_pointer()
-                .hover(move |mark| mark.bg(row_hover))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |desk, _, _, cx| {
-                        desk.select_bot_in_builder(&bot_id, cx);
-                        cx.notify();
-                    }),
-                )
+            ListItem::new(SharedString::from(format!("settings-bot-row-{bot_id}")))
+                .selected(selected)
+                .on_click(cx.listener(move |desk, _, window, cx| {
+                    desk.select_bot_in_builder(&bot_id, window, cx);
+                    cx.notify();
+                }))
                 .child(
-                    style::line_ink(label)
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_xs()
-                        .text_color(style::text())
-                        .truncate(),
-                )
-                .child(style::meta(state)),
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .gap_1()
+                        .child(div().flex_1().min_w(px(0.)).text_xs().truncate().child(label))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(state),
+                        ),
+                ),
         );
     }
 
@@ -230,7 +222,7 @@ pub(super) fn view(
         "Create bot".to_string()
     };
 
-    let mut form = div()
+    let mut page = div()
         .id("settings-bots-form")
         .flex_1()
         .min_w(px(0.))
@@ -240,132 +232,156 @@ pub(super) fn view(
         .flex()
         .flex_col()
         .gap_3()
-        .child(style::title(heading))
-        .child(style::meta(
-            "Bots run in isolated VMs with optional host project mounts and vault credential aliases.",
-        ));
-
-    if !builder.error.is_empty() {
-        form = form.child(style::alarm(builder.error.clone()));
-    }
-    if !builder.saved_note.is_empty() {
-        form = form.child(style::meta(builder.saved_note.clone()));
-    }
-
-    form = form
         .child(
             div()
-                .flex()
-                .gap_2()
-                .child(labeled_slot("Bot ID", builder.fields.id.clone()))
-                .child(labeled_slot("Name", builder.fields.name.clone())),
-        )
-        .child(style::meta("VM mode"))
-        .child(vm_mode_selector(cx, builder.vm_mode))
-        .child(style::meta("Role prompt"))
-        .child(style::composer_card(role_focused).child(builder.fields.role_prompt.clone()))
-        .child(
-            div()
-                .flex()
-                .gap_2()
-                .child(labeled_select(
-                    "Model",
-                    bot_select(
-                        cx,
-                        "bot-model",
-                        BotMenu::Model,
-                        builder.menu == BotMenu::Model,
-                        choice_label(&builder.model),
-                        filtered_model_choices(&builder.models, &builder.model, menu_query),
-                        Some(menu_search),
-                    ),
-                ))
-                .child(labeled_select(
-                    "Thinking",
-                    bot_select(
-                        cx,
-                        "bot-thinking",
-                        BotMenu::Thinking,
-                        builder.menu == BotMenu::Thinking,
-                        choice_label(&builder.thinking),
-                        thinking_choices(&thinking_levels(builder), &builder.thinking),
-                        None,
-                    ),
-                )),
+                .text_sm()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child(heading),
         )
         .child(
             div()
-                .flex()
-                .gap_2()
-                .child(labeled_slot(
-                    "Profile ID",
-                    builder.fields.profile_id.clone(),
-                ))
-                .child(labeled_slot(
-                    "Credential aliases (comma-separated)",
-                    builder.fields.credential_aliases.clone(),
-                )),
-        )
-        .child(style::meta("Host project path (optional)"))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(builder.fields.project.clone()),
-                )
-                .child(style::button(
-                    "bot-project-browse",
-                    "Browse",
-                    Tone::Ghost,
-                    cx.listener(|desk, _, _, cx| {
-                        desk.pick_bot_project(cx);
-                    }),
-                )),
+                    "Bots run in isolated VMs with optional host project mounts and vault credential aliases.",
+                ),
         );
 
-    let mut actions = div()
-        .pt_1()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(style::button(
-            "bot-save",
-            "Save Bot",
-            Tone::Primary,
-            cx.listener(|desk, _, _, cx| {
+    if !builder.error.is_empty() {
+        page = page.child(Alert::error("bot-builder-error", builder.error.clone()));
+    }
+    if !builder.saved_note.is_empty() {
+        page = page.child(Alert::info("bot-builder-note", builder.saved_note.clone()));
+    }
+
+    let form = v_form()
+        .columns(2)
+        .small()
+        .child(
+            Field::new()
+                .label("Bot ID")
+                .child(crate::clipboard::primary_input(
+                    builder.fields.id.clone(),
+                    Input::new(&builder.fields.id).small(),
+                )),
+        )
+        .child(
+            Field::new()
+                .label("Name")
+                .child(crate::clipboard::primary_input(
+                    builder.fields.name.clone(),
+                    Input::new(&builder.fields.name).small(),
+                )),
+        )
+        .child(
+            Field::new()
+                .col_span(2)
+                .label("VM mode")
+                .child(vm_mode_selector(cx, builder.vm_mode)),
+        )
+        .child(
+            Field::new()
+                .col_span(2)
+                .label("Role prompt")
+                .child(crate::clipboard::primary_input(
+                    builder.fields.role_prompt.clone(),
+                    Textarea::new(&builder.fields.role_prompt).small(),
+                )),
+        )
+        .child(
+            Field::new().label("Model").child(
+                Combobox::new(&builder.fields.model_combo)
+                    .small()
+                    .search_placeholder("Search models...")
+                    .w_full(),
+            ),
+        )
+        .child(
+            Field::new().label("Thinking").child(
+                Combobox::new(&builder.fields.thinking_combo)
+                    .small()
+                    .w_full(),
+            ),
+        )
+        .child(
+            Field::new()
+                .label("Profile ID")
+                .child(crate::clipboard::primary_input(
+                    builder.fields.profile_id.clone(),
+                    Input::new(&builder.fields.profile_id).small(),
+                )),
+        )
+        .child(
+            Field::new()
+                .label("Credential aliases (comma-separated)")
+                .child(crate::clipboard::primary_input(
+                    builder.fields.credential_aliases.clone(),
+                    Input::new(&builder.fields.credential_aliases).small(),
+                )),
+        )
+        .child(
+            Field::new()
+                .col_span(2)
+                .label("Host project path (optional)")
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            crate::clipboard::primary_input(
+                                builder.fields.project.clone(),
+                                Input::new(&builder.fields.project).small(),
+                            )
+                            .flex_1()
+                            .min_w(px(0.)),
+                        )
+                        .child(
+                            Button::new("bot-project-browse")
+                                .label("Browse")
+                                .small()
+                                .outline()
+                                .on_click(cx.listener(|desk, _, _, cx| {
+                                    desk.pick_bot_project(cx);
+                                })),
+                        ),
+                ),
+        );
+
+    let mut actions = h_flex().pt_1().gap_2().child(
+        Button::new("bot-save")
+            .label("Save Bot")
+            .primary()
+            .on_click(cx.listener(|desk, _, _, cx| {
                 desk.save_bot_from_builder(cx);
                 cx.notify();
-            }),
-        ));
+            })),
+    );
 
     if let Some(selected_id) = builder.selected_id.clone() {
         let open_id = selected_id.clone();
         actions = actions
-            .child(style::button(
-                "bot-open-chat",
-                "Open Chat",
-                Tone::Ghost,
-                cx.listener(move |desk, _, _, cx| {
-                    desk.open_bot(open_id.clone());
-                    cx.notify();
-                }),
-            ))
-            .child(style::button(
-                "bot-delete",
-                "Delete Bot",
-                Tone::Deny,
-                cx.listener(move |desk, _, _, cx| {
-                    desk.delete_bot_from_builder(selected_id.clone());
-                    cx.notify();
-                }),
-            ));
+            .child(
+                Button::new("bot-open-chat")
+                    .label("Open Chat")
+                    .outline()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.open_bot(open_id.clone());
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("bot-delete")
+                    .label("Delete Bot")
+                    .danger()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.delete_bot_from_builder(selected_id.clone());
+                        cx.notify();
+                    })),
+            );
     }
-    form = form.child(actions);
+
+    page = page.child(form).child(actions);
 
     div()
         .flex_1()
@@ -375,115 +391,38 @@ pub(super) fn view(
         .flex()
         .flex_row()
         .child(roster)
-        .child(form)
+        .child(page)
 }
 
-fn labeled_select(label: &'static str, field: impl IntoElement) -> gpui::Div {
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(style::meta(label))
-        .child(field)
-}
-
-fn labeled_slot(label: &'static str, field: Entity<Composer>) -> gpui::Div {
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(style::meta(label))
-        .child(field)
-}
-
-fn vm_mode_selector(cx: &mut Context<Desk>, active: BotVmMode) -> gpui::Div {
-    let modes = [
-        ("vm-coding", "Coding (code)", BotVmMode::Coding),
-        ("vm-browser", "Browser (browser)", BotVmMode::Browser),
-        ("vm-hybrid", "Hybrid (hybrid)", BotVmMode::Hybrid),
-    ];
-    let mut row = div().flex().flex_wrap().items_center().gap_2();
-    for (id, label, mode) in modes {
-        let on = active == mode;
-        let tone = if on { Tone::Primary } else { Tone::Ghost };
-        row = row.child(style::button(
-            id,
-            label,
-            tone,
-            cx.listener(move |desk, _, _, cx| {
-                desk.bot_builder.vm_mode = mode;
+fn vm_mode_selector(cx: &mut Context<Desk>, active: BotVmMode) -> impl IntoElement {
+    ButtonGroup::new("bot-vm-mode")
+        .small()
+        .outline()
+        .child(
+            Button::new("vm-coding")
+                .label("Coding (code)")
+                .selected(active == BotVmMode::Coding),
+        )
+        .child(
+            Button::new("vm-browser")
+                .label("Browser (browser)")
+                .selected(active == BotVmMode::Browser),
+        )
+        .child(
+            Button::new("vm-hybrid")
+                .label("Hybrid (hybrid)")
+                .selected(active == BotVmMode::Hybrid),
+        )
+        .on_click(cx.listener(|desk, clicks: &Vec<usize>, _, cx| {
+            if let Some(index) = clicks.first().copied() {
+                desk.bot_builder.vm_mode = match index {
+                    1 => BotVmMode::Browser,
+                    2 => BotVmMode::Hybrid,
+                    _ => BotVmMode::Coding,
+                };
                 cx.notify();
-            }),
-        ));
-    }
-    row
-}
-
-fn bot_select(
-    cx: &mut Context<Desk>,
-    id: &'static str,
-    menu: BotMenu,
-    open: bool,
-    shown: String,
-    choices: Vec<(String, String)>,
-    search: Option<Entity<Composer>>,
-) -> impl IntoElement {
-    let shown: SharedString = shown.into();
-    let mut field = div().relative().child(style::select_face(
-        id,
-        shown,
-        open,
-        cx.listener(move |desk, _, window, cx| {
-            desk.toggle_bot_menu(menu, window, cx);
-        }),
-    ));
-    if open {
-        let mut list = div()
-            .id(SharedString::from(format!("{id}-list")))
-            .max_h(px(240.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .p_1()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
-        if let Some(search) = search {
-            list = list.child(search);
-        }
-        if choices.is_empty() {
-            list = list.child(div().px_2().py_1().child(style::meta("No matches.")));
-        }
-        for (value, label) in choices {
-            let picked = value.clone();
-            let row_id = if value.is_empty() {
-                format!("{id}-default")
-            } else {
-                format!("{id}-{value}")
-            };
-            list = list.child(div().flex_shrink_0().child(style::menu_row(
-                SharedString::from(row_id),
-                label.into(),
-                cx.listener(move |desk, _, _, cx| {
-                    desk.pick_bot_choice(menu, picked.clone());
-                    cx.notify();
-                }),
-            )));
-        }
-        field = field.child(float_under(list));
-    }
-    field
-}
-
-pub(super) fn choice_label(value: &str) -> String {
-    if value.is_empty() {
-        "Default".to_string()
-    } else {
-        value.to_string()
-    }
+            }
+        }))
 }
 
 pub(super) fn filtered_model_choices(
@@ -540,22 +479,110 @@ fn thinking_levels(builder: &BotBuilderPane) -> Vec<String> {
 }
 
 impl Desk {
-    pub(super) fn open_bot_builder_new(&mut self, cx: &mut Context<Self>) {
-        self.pane = Pane::Settings;
-        self.section = Section::Bots;
-        self.menu = Menu::Closed;
-        self.reset_bot_builder(cx);
-        self.request_bot_catalog();
-        self.link.bots();
+    pub(super) fn sync_bot_builder_states(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.bot_builder.pending_project.take() {
+            self.bot_builder
+                .fields
+                .project
+                .update(cx, |s, cx| s.set_value(project, window, cx));
+        }
+        if self.bot_builder.fields_dirty {
+            self.bot_builder.fields_dirty = false;
+            self.bot_builder
+                .fields
+                .id
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.bot_builder
+                .fields
+                .name
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.bot_builder
+                .fields
+                .role_prompt
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.bot_builder
+                .fields
+                .profile_id
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.bot_builder
+                .fields
+                .credential_aliases
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.bot_builder
+                .fields
+                .project
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if self.bot_builder.pickers_dirty {
+            self.bot_builder.pickers_dirty = false;
+            let model_items = choice_vec(filtered_model_choices(
+                &self.bot_builder.models,
+                &self.bot_builder.model,
+                "",
+            ));
+            let selected_model = self.bot_builder.model.clone();
+            self.bot_builder
+                .fields
+                .model_combo
+                .update(cx, |combo, cx| {
+                    combo.set_items(model_items, window, cx);
+                    combo.set_selected_values(&[selected_model], window, cx);
+                });
+
+            let levels = thinking_levels(&self.bot_builder);
+            let thinking_items = choice_vec(thinking_choices(&levels, &self.bot_builder.thinking));
+            let selected_thinking = self.bot_builder.thinking.clone();
+            self.bot_builder
+                .fields
+                .thinking_combo
+                .update(cx, |combo, cx| {
+                    combo.set_items(thinking_items, window, cx);
+                    combo.set_selected_values(&[selected_thinking], window, cx);
+                });
+        }
     }
 
-    pub(super) fn open_bot_builder_for(&mut self, bot_id: &BotId, cx: &mut Context<Self>) {
+    pub(super) fn on_bot_model_picked(
+        &mut self,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_builder.model = value;
+        let levels = thinking_levels(&self.bot_builder);
+        if !self.bot_builder.thinking.is_empty()
+            && !levels
+                .iter()
+                .any(|level| level == &self.bot_builder.thinking)
+        {
+            self.bot_builder.thinking.clear();
+        }
+        self.bot_builder.pickers_dirty = true;
+        self.sync_bot_builder_states(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_bot_builder_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pane = Pane::Settings;
         self.section = Section::Bots;
-        self.menu = Menu::Closed;
-        self.select_bot_in_builder(bot_id, cx);
+        self.reset_bot_builder(window, cx);
         self.request_bot_catalog();
         self.link.bots();
+        cx.emit(DeskEvent::OpenSettings);
+    }
+
+    pub(super) fn open_bot_builder_for(
+        &mut self,
+        bot_id: &BotId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane = Pane::Settings;
+        self.section = Section::Bots;
+        self.select_bot_in_builder(bot_id, window, cx);
+        self.request_bot_catalog();
+        self.link.bots();
+        cx.emit(DeskEvent::OpenSettings);
     }
 
     pub(super) fn request_bot_catalog(&self) {
@@ -564,100 +591,24 @@ impl Desk {
         });
     }
 
-    pub(super) fn toggle_bot_menu(
-        &mut self,
-        menu: BotMenu,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.menu = Menu::Closed;
-        self.bot_builder.menu = if self.bot_builder.menu == menu {
-            BotMenu::Closed
-        } else {
-            menu
-        };
-        self.clear_menu_query(cx);
-        if self.bot_builder.menu == BotMenu::Model {
-            self.menu_search.read(cx).focus(window);
-        }
-        cx.notify();
-    }
-
-    pub(super) fn pick_bot_choice(&mut self, menu: BotMenu, value: String) {
-        match menu {
-            BotMenu::Model => {
-                self.bot_builder.model = value;
-                let levels = thinking_levels(&self.bot_builder);
-                if !self.bot_builder.thinking.is_empty()
-                    && !levels
-                        .iter()
-                        .any(|level| level == &self.bot_builder.thinking)
-                {
-                    self.bot_builder.thinking.clear();
-                }
-            }
-            BotMenu::Thinking => self.bot_builder.thinking = value,
-            BotMenu::Closed => {}
-        }
-        self.bot_builder.menu = BotMenu::Closed;
-    }
-
-    pub(super) fn pick_bot_menu_match(&mut self) -> bool {
-        match self.bot_builder.menu {
-            BotMenu::Model => {
-                if let Some((value, _)) = filtered_model_choices(
-                    &self.bot_builder.models,
-                    &self.bot_builder.model,
-                    &self.menu_query,
-                )
-                .into_iter()
-                .next()
-                {
-                    self.pick_bot_choice(BotMenu::Model, value);
-                    true
-                } else {
-                    false
-                }
-            }
-            BotMenu::Thinking => {
-                if let Some((value, _)) = thinking_choices(
-                    &thinking_levels(&self.bot_builder),
-                    &self.bot_builder.thinking,
-                )
-                .into_iter()
-                .next()
-                {
-                    self.pick_bot_choice(BotMenu::Thinking, value);
-                    true
-                } else {
-                    false
-                }
-            }
-            BotMenu::Closed => false,
-        }
-    }
-
-    pub(super) fn reset_bot_builder(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reset_bot_builder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.bot_builder.selected_id = None;
         self.bot_builder.vm_mode = BotVmMode::Coding;
         self.bot_builder.model.clear();
         self.bot_builder.thinking.clear();
-        self.bot_builder.menu = BotMenu::Closed;
         self.bot_builder.error.clear();
         self.bot_builder.saved_note.clear();
-        fill_field(&self.bot_builder.fields.id, String::new(), cx);
-        fill_field(&self.bot_builder.fields.name, String::new(), cx);
-        fill_field(&self.bot_builder.fields.role_prompt, String::new(), cx);
-        fill_field(&self.bot_builder.fields.profile_id, String::new(), cx);
-        fill_field(
-            &self.bot_builder.fields.credential_aliases,
-            String::new(),
-            cx,
-        );
-        fill_field(&self.bot_builder.fields.project, String::new(), cx);
+        self.bot_builder.fields_dirty = true;
+        self.bot_builder.pickers_dirty = true;
+        self.sync_bot_builder_states(window, cx);
     }
 
-    pub(super) fn select_bot_in_builder(&mut self, bot_id: &BotId, cx: &mut Context<Self>) {
+    pub(super) fn select_bot_in_builder(
+        &mut self,
+        bot_id: &BotId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(config) = self
             .bots
             .iter()
@@ -666,43 +617,52 @@ impl Desk {
         else {
             return;
         };
-        self.load_bot_into_builder(&config, cx);
+        self.load_bot_into_builder(&config, window, cx);
     }
 
-    pub(super) fn load_bot_into_builder(&mut self, config: &BotConfig, cx: &mut Context<Self>) {
+    pub(super) fn load_bot_into_builder(
+        &mut self,
+        config: &BotConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.bot_builder.selected_id = Some(config.id.clone());
         self.bot_builder.vm_mode = config.vm_mode;
         self.bot_builder.model = config.model.clone();
         self.bot_builder.thinking = config.thinking.clone();
-        self.bot_builder.menu = BotMenu::Closed;
         self.bot_builder.error.clear();
         self.bot_builder.saved_note.clear();
-        fill_field(
-            &self.bot_builder.fields.id,
-            config.id.as_str().to_string(),
-            cx,
-        );
-        fill_field(&self.bot_builder.fields.name, config.name.clone(), cx);
-        fill_field(
-            &self.bot_builder.fields.role_prompt,
-            config.role_prompt.clone(),
-            cx,
-        );
-        fill_field(
-            &self.bot_builder.fields.profile_id,
-            config.profile_id.clone().unwrap_or_default(),
-            cx,
-        );
-        fill_field(
-            &self.bot_builder.fields.credential_aliases,
-            format_credential_aliases(&config.credential_aliases),
-            cx,
-        );
-        fill_field(
-            &self.bot_builder.fields.project,
-            config.project.clone().unwrap_or_default(),
-            cx,
-        );
+        self.bot_builder.fields_dirty = false;
+        self.bot_builder.pickers_dirty = true;
+        self.bot_builder
+            .fields
+            .id
+            .update(cx, |s, cx| s.set_value(config.id.as_str().to_string(), window, cx));
+        self.bot_builder
+            .fields
+            .name
+            .update(cx, |s, cx| s.set_value(config.name.clone(), window, cx));
+        self.bot_builder
+            .fields
+            .role_prompt
+            .update(cx, |s, cx| s.set_value(config.role_prompt.clone(), window, cx));
+        self.bot_builder.fields.profile_id.update(cx, |s, cx| {
+            s.set_value(config.profile_id.clone().unwrap_or_default(), window, cx)
+        });
+        self.bot_builder
+            .fields
+            .credential_aliases
+            .update(cx, |s, cx| {
+                s.set_value(
+                    format_credential_aliases(&config.credential_aliases),
+                    window,
+                    cx,
+                )
+            });
+        self.bot_builder.fields.project.update(cx, |s, cx| {
+            s.set_value(config.project.clone().unwrap_or_default(), window, cx)
+        });
+        self.sync_bot_builder_states(window, cx);
     }
 
     pub(super) fn pick_bot_project(&mut self, cx: &mut Context<Self>) {
@@ -722,7 +682,7 @@ impl Desk {
             };
             let text = path.to_string_lossy().into_owned();
             let _ = desk.update(cx, |desk, cx| {
-                fill_field(&desk.bot_builder.fields.project, text, cx);
+                desk.bot_builder.pending_project = Some(text);
                 cx.notify();
             });
         })
@@ -730,14 +690,14 @@ impl Desk {
     }
 
     pub(super) fn save_bot_from_builder(&mut self, cx: &mut Context<Self>) {
-        let id = self.bot_builder.fields.id.read(cx).text().to_string();
-        let name = self.bot_builder.fields.name.read(cx).text().to_string();
+        let id = self.bot_builder.fields.id.read(cx).value().to_string();
+        let name = self.bot_builder.fields.name.read(cx).value().to_string();
         let role_prompt = self
             .bot_builder
             .fields
             .role_prompt
             .read(cx)
-            .text()
+            .value()
             .to_string();
         let model = self.bot_builder.model.clone();
         let thinking = self.bot_builder.thinking.clone();
@@ -746,16 +706,16 @@ impl Desk {
             .fields
             .profile_id
             .read(cx)
-            .text()
+            .value()
             .to_string();
         let credential_aliases = self
             .bot_builder
             .fields
             .credential_aliases
             .read(cx)
-            .text()
+            .value()
             .to_string();
-        let project = self.bot_builder.fields.project.read(cx).text().to_string();
+        let project = self.bot_builder.fields.project.read(cx).value().to_string();
 
         let draft = RawBotDraft {
             id: &id,
@@ -776,7 +736,8 @@ impl Desk {
             }
             Err(message) => {
                 self.bot_builder.saved_note.clear();
-                self.bot_builder.error = message;
+                self.bot_builder.error = message.clone();
+                cx.emit(DeskEvent::NotifyError(message.into()));
             }
         }
     }
@@ -785,14 +746,6 @@ impl Desk {
         self.bot_builder.error.clear();
         self.bot_builder.saved_note = "Deleting...".to_string();
         self.link.bot_delete(bot_id);
-    }
-
-    pub(super) fn role_prompt_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
-        self.bot_builder
-            .fields
-            .role_prompt
-            .read(cx)
-            .is_focused(window)
     }
 }
 

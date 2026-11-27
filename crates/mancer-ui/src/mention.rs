@@ -46,22 +46,6 @@ pub fn active_mention(text: &str, cursor: usize) -> Option<Mention> {
     })
 }
 
-pub fn insert_mention(text: &str, mention: &Mention, path: &str) -> (String, usize) {
-    let rest = &text[mention.end.min(text.len())..];
-    let spacer = if rest.starts_with(' ') || rest.starts_with('\n') {
-        ""
-    } else {
-        " "
-    };
-    let token = format!("@{path}{spacer}");
-    let cursor = mention.start + token.len();
-    let mut next = String::new();
-    next.push_str(&text[..mention.start.min(text.len())]);
-    next.push_str(&token);
-    next.push_str(rest);
-    (next, cursor)
-}
-
 pub fn short_age(stamp: &str) -> String {
     let Some(then) = unix_secs(stamp) else {
         return String::new();
@@ -124,17 +108,13 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{active_mention, insert_mention, short_age};
+    use super::{active_mention, short_age};
 
     #[test]
     fn an_at_sign_keeps_the_path() -> Result<(), String> {
         let mention = active_mention("see @ma please", "see @ma".len()).ok_or("missing @")?;
-        let (text, cursor) = insert_mention("see @ma please", &mention, "src/main.rs");
-        if text != "see @src/main.rs please" {
-            return Err(text);
-        }
-        if cursor != "see @src/main.rs".len() {
-            return Err(format!("cursor {cursor}"));
+        if mention.start != 4 || mention.end != 7 || mention.query != "ma" {
+            return Err(format!("mention {}..{} ({})", mention.start, mention.end, mention.query));
         }
         Ok(())
     }

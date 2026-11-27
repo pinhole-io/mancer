@@ -2,23 +2,19 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpui::{Context, Entity, MouseButton, SharedString, div, prelude::*, px, uniform_list};
+use gpui::{App, Context, Entity, SharedString, div, prelude::*, px};
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::tree::{TreeItem, TreeState, tree};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use mancer_protocol::{FsEntry, FsEntryKind};
 
 use crate::desk::Desk;
-use crate::style;
 
-/// One visible row after open directories are expanded.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TreeRow {
-    pub path: String,
-    pub name: String,
-    pub depth: usize,
-    pub kind: FsEntryKind,
-    pub open: bool,
-}
+const PLACEHOLDER_PREFIX: &str = "__mancer_placeholder__:";
 
-/// Directory cache for the code pane.
+/// Directory cache and `TreeState` adapter for the code pane.
 #[derive(Default)]
 pub(crate) struct FileTree {
     pub root: String,
@@ -27,9 +23,18 @@ pub(crate) struct FileTree {
     pub loading: HashSet<String>,
     pub selected: Option<String>,
     pub error: String,
+    pub state: Option<Entity<TreeState>>,
 }
 
 impl FileTree {
+    pub(crate) fn new(cx: &mut App) -> Self {
+        let state = cx.new(|cx| TreeState::new(cx));
+        Self {
+            state: Some(state),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn set_root(&mut self, root: String) {
         if self.root == root {
             return;
@@ -52,105 +57,243 @@ impl FileTree {
         self.error = message;
     }
 
-    pub(crate) fn rows(&self) -> Vec<TreeRow> {
+    pub(crate) fn sync_state(&self, cx: &mut App) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        let items = self.build_items();
+        let selected_item = self
+            .selected
+            .as_deref()
+            .and_then(|id| find_item_in(&items, id));
+        state.update(cx, |tree_state, cx| {
+            tree_state.set_items(items, cx);
+            if let Some(item) = selected_item.as_ref() {
+                tree_state.set_selected_item(Some(item), cx);
+            }
+        });
+    }
+
+    pub(crate) fn build_items(&self) -> Vec<TreeItem> {
         let Some(entries) = self.children.get("") else {
             return Vec::new();
         };
-        let mut rows = Vec::new();
-        walk(entries, &self.children, &self.expanded, 0, &mut rows);
-        rows
+        build_tree_items(entries, &self.children, &self.expanded, &self.loading)
     }
 }
 
-fn walk(
+fn find_item_in(items: &[TreeItem], id: &str) -> Option<TreeItem> {
+    for item in items {
+        if item.id.as_ref() == id {
+            return Some(item.clone());
+        }
+        if let Some(found) = find_item_in(&item.children, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn build_tree_items(
     entries: &[FsEntry],
     children: &HashMap<String, Vec<FsEntry>>,
     expanded: &HashSet<String>,
-    depth: usize,
-    rows: &mut Vec<TreeRow>,
-) {
+    loading: &HashSet<String>,
+) -> Vec<TreeItem> {
+    let mut items = Vec::with_capacity(entries.len());
     for entry in entries {
-        let open = entry.kind == FsEntryKind::Dir && expanded.contains(&entry.path);
-        rows.push(TreeRow {
-            path: entry.path.clone(),
-            name: entry.name.clone(),
-            depth,
-            kind: entry.kind,
-            open,
-        });
-        if open && let Some(nested) = children.get(&entry.path) {
-            walk(nested, children, expanded, depth + 1, rows);
+        if entry.kind == FsEntryKind::Dir {
+            let is_open = expanded.contains(&entry.path);
+            let child_items = match children.get(&entry.path) {
+                Some(nested) if !nested.is_empty() => {
+                    build_tree_items(nested, children, expanded, loading)
+                }
+                Some(_) => vec![
+                    TreeItem::new(format!("{PLACEHOLDER_PREFIX}empty:{}", entry.path), "(empty)")
+                        .disabled(true),
+                ],
+                None => {
+                    let label = if loading.contains(&entry.path) {
+                        "Loading..."
+                    } else {
+                        "..."
+                    };
+                    vec![
+                        TreeItem::new(format!("{PLACEHOLDER_PREFIX}load:{}", entry.path), label)
+                            .disabled(true),
+                    ]
+                }
+            };
+            items.push(
+                TreeItem::new(entry.path.clone(), entry.name.clone())
+                    .expanded(is_open)
+                    .children(child_items),
+            );
+        } else {
+            items.push(TreeItem::new(entry.path.clone(), entry.name.clone()));
         }
     }
+    items
 }
 
-pub(crate) fn view(cx: &mut Context<Desk>, tree: &FileTree, width: f32) -> impl gpui::IntoElement {
-    let rows = tree.rows();
-    let selected = tree.selected.clone();
-    let title: SharedString = folder_name(&tree.root).into();
+pub(crate) fn view(cx: &mut Context<Desk>, file_tree: &FileTree) -> impl gpui::IntoElement {
+    let title: SharedString = folder_name(&file_tree.root).into();
+    let count = file_tree.children.get("").map_or(0, Vec::len);
     let desk = cx.entity();
-    let count = rows.len();
-    let list = uniform_list("file-tree", count, move |range, _, _| {
-        let desk = desk.clone();
-        let rows = rows.clone();
-        let selected = selected.clone();
-        range
-            .filter_map(|index| rows.get(index).cloned())
-            .map(|row| tree_row(desk.clone(), row, selected.clone()))
-            .collect()
-    })
-    .size_full();
-    let mut body = style::pane()
-        .w(px(width))
-        .h_full()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .border_r_1()
-        .border_color(style::border())
+
+    let mut body = v_flex()
+        .overflow_hidden()
+        .bg(cx.theme().background)
+        .size_full()
         .child(
-            div()
-                .h(style::bar())
-                .min_h(style::bar())
-                .max_h(style::bar())
+            h_flex()
+                .h(px(36.))
+                .min_h(px(36.))
+                .max_h(px(36.))
                 .px_2()
-                .flex()
                 .items_center()
                 .justify_between()
                 .border_b_1()
-                .border_color(style::border())
-                .child(style::line_ink(title).text_xs().truncate())
+                .border_color(cx.theme().border)
                 .child(
                     div()
-                        .flex()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    h_flex()
                         .items_center()
                         .gap_1()
-                        .child(style::mark_button(
-                            "tree-refresh",
-                            "↻",
-                            false,
-                            cx.listener(|desk, _, _, cx| {
-                                desk.refresh_tree();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(style::mark_button(
-                            "code-pane-close",
-                            "×",
-                            false,
-                            cx.listener(|desk, _, _, cx| {
-                                desk.close_code(cx);
-                            }),
-                        )),
+                        .child(
+                            Button::new("tree-refresh")
+                                .icon(IconName::RotateCw)
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(|desk, _, _, cx| {
+                                    desk.refresh_tree(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("code-pane-close")
+                                .icon(IconName::Close)
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(|desk, _, _, cx| {
+                                    desk.close_code(cx);
+                                })),
+                        ),
                 ),
         );
-    if !tree.error.is_empty() {
-        body = body.child(div().px_2().py_1().child(style::alarm(tree.error.clone())));
+
+    if !file_tree.error.is_empty() {
+        body = body.child(
+            div()
+                .px_2()
+                .py_1()
+                .child(Alert::error("tree-error", file_tree.error.clone()).small()),
+        );
     }
-    if count == 0 && tree.error.is_empty() {
-        body = body.child(div().px_2().py_2().child(style::meta("No files.")));
+
+    if count == 0 && file_tree.error.is_empty() {
+        return body.child(
+            div()
+                .px_2()
+                .py_2()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("No files."),
+        );
     }
-    body.child(div().flex_1().min_h(px(0.)).child(list))
+
+    if let Some(tree_state) = &file_tree.state {
+        let tree_el = tree(tree_state, move |ix, entry, selected, _window, cx| {
+            let item = entry.item();
+            let path = item.id.clone();
+            let is_placeholder = path.as_ref().starts_with(PLACEHOLDER_PREFIX);
+            let is_folder = entry.is_folder();
+            let is_open = entry.is_expanded();
+            let desk = desk.clone();
+
+            let icon_name = if is_folder {
+                if is_open {
+                    IconName::FolderOpen
+                } else {
+                    IconName::Folder
+                }
+            } else {
+                IconName::File
+            };
+
+            let mut row = h_flex()
+                .w_full()
+                .min_w(px(0.))
+                .pl(px(entry.depth() as f32 * 12.))
+                .items_center()
+                .gap_1p5()
+                .text_xs();
+            if is_folder {
+                let chevron = if is_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
+                row = row.child(
+                    Icon::new(chevron)
+                        .xsmall()
+                        .text_color(cx.theme().muted_foreground),
+                );
+            } else {
+                row = row.child(div().w(px(12.)).flex_none());
+            }
+            if !is_placeholder {
+                row = row.child(
+                    Icon::new(icon_name).xsmall().text_color(if selected {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    }),
+                );
+            }
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_color(if is_placeholder {
+                        cx.theme().muted_foreground
+                    } else if selected {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .child(item.label.clone()),
+            );
+
+            let open_path = path.to_string();
+            let mut list_item = ListItem::new(("tree-row", ix))
+                .py_0p5()
+                .px_1p5()
+                .selected(selected)
+                .child(row);
+            if !is_folder && !is_placeholder {
+                list_item = list_item.on_click(move |_, _, cx| {
+                    let path = open_path.clone();
+                    desk.update(cx, |desk, cx| {
+                        desk.open_tree_file(&path);
+                        cx.notify();
+                    });
+                });
+            }
+            list_item
+        });
+
+        body = body.child(div().flex_1().min_h(px(0.)).child(tree_el));
+    }
+
+    body
 }
 
 fn folder_name(path: &str) -> String {
@@ -164,49 +307,6 @@ fn folder_name(path: &str) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or(path)
         .to_string()
-}
-
-fn tree_row(
-    desk: Entity<Desk>,
-    row: TreeRow,
-    selected: Option<String>,
-) -> gpui::Stateful<gpui::Div> {
-    let path = row.path.clone();
-    let on = selected.as_deref() == Some(row.path.as_str());
-    let mark = match row.kind {
-        FsEntryKind::Dir if row.open => "▾",
-        FsEntryKind::Dir => "▸",
-        FsEntryKind::File => " ",
-    };
-    let label: SharedString = row.name.into();
-    let mut face = div()
-        .id(SharedString::from(format!("tree-{path}")))
-        .h(px(24.))
-        .w_full()
-        .flex()
-        .items_center()
-        .pl(px(8. + row.depth as f32 * 12.))
-        .pr_2()
-        .gap_1()
-        .text_xs()
-        .cursor_pointer()
-        .child(style::meta(mark).flex_none())
-        .child(style::line_ink(label).truncate());
-    if on {
-        face = face.bg(style::selected()).text_color(style::text());
-    } else {
-        face = face
-            .text_color(style::muted())
-            .hover(|item| item.bg(style::row_hover()).text_color(style::text()));
-    }
-    let open_path = path.clone();
-    face.on_mouse_down(MouseButton::Left, move |_, _, cx| {
-        let path = open_path.clone();
-        desk.update(cx, |desk, cx| {
-            desk.pick_tree(&path);
-            cx.notify();
-        });
-    })
 }
 
 #[cfg(test)]
@@ -237,11 +337,11 @@ mod tests {
             vec![entry("main.rs", "src/main.rs", FsEntryKind::File)],
         );
         tree.expanded.insert("src".to_string());
-        let rows = tree.rows();
-        assert_eq!(rows[0].name, "src");
-        assert!(rows[0].open);
-        assert_eq!(rows[1].path, "src/main.rs");
-        assert_eq!(rows[1].depth, 1);
-        assert_eq!(rows[2].name, "readme.md");
+        let items = tree.build_items();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].is_folder());
+        assert!(items[0].is_expanded());
+        assert_eq!(items[0].children.len(), 1);
+        assert_eq!(items[0].children[0].id.as_ref(), "src/main.rs");
     }
 }

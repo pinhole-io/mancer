@@ -1,16 +1,32 @@
 //! Transcript lines, tool groups, and agent rows.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
-use gpui::{AnyElement, Context, MouseButton, SharedString, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, Context, Entity, InteractiveElement as _, MouseButton, Role, SharedString,
+    StatefulInteractiveElement as _, div, prelude::*, px,
+};
+use gpui_kit::base::text::Link as TextLink;
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::bubble::{Bubble, BubbleVariant};
+use gpui_kit::component::clipboard::Clipboard;
+use gpui_kit::component::collapsible::Collapsible;
+use gpui_kit::component::marker::{
+    Marker, MarkerAlignment, MarkerContent, MarkerIcon, MarkerLoadingStyle,
+};
+use gpui_kit::component::message::{Message, MessageAlignment, MessageContent};
+use gpui_kit::component::shimmer::ShimmerText;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use mancer_protocol::{MemoryMarker, PermissionRequest};
 
-use crate::composer::Composer;
-use crate::markdown;
-use crate::mention::{Mention, insert_mention};
-use crate::style;
+use crate::session::safe_browser_url;
 
 use super::Desk;
+use super::rail::target_short_label;
 
 #[derive(Clone, Debug)]
 pub(super) struct ToolCard {
@@ -36,7 +52,8 @@ pub(super) fn awaiting_model(lines: &[Entry]) -> bool {
     for entry in lines.iter().rev() {
         match entry {
             Entry::Memory(_) | Entry::Note(_) => continue,
-            Entry::Reply(_) | Entry::Thinking(_) | Entry::Tool(_) => return false,
+            Entry::Reply(_) | Entry::Thinking(_) => return false,
+            Entry::Tool(card) => return !card.output.is_empty(),
             Entry::User(_) => return true,
         }
     }
@@ -182,30 +199,7 @@ pub(super) fn transcript_blocks(lines: &[Entry]) -> Vec<Block> {
     blocks
 }
 
-pub(super) fn tool_menu(
-    cx: &mut Context<Desk>,
-    start: usize,
-    items: &[String],
-    _shown: usize,
-    open: bool,
-) -> AnyElement {
-    let mut column = div().w_full().flex().flex_col().gap_2();
-    for (index, text) in items.iter().enumerate() {
-        column = column.child(
-            style::quiet_line(SharedString::from(format!("tool-head-{start}-{index}")))
-                .child(style::disclosure_line(open, text.clone()))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |desk, _, _, cx| {
-                        desk.toggle_tools(start);
-                        cx.notify();
-                    }),
-                ),
-        );
-    }
-    column.into_any_element()
-}
-
+#[derive(Clone)]
 pub(super) struct AgentRow {
     pub(super) name: String,
     pub(super) summary: String,
@@ -277,95 +271,631 @@ pub(super) fn note_new_agent(rows: &mut Vec<AgentRow>, name: &str) {
     });
 }
 
-pub(super) fn agent_board(
-    cx: &mut Context<Desk>,
+#[derive(Clone)]
+pub(super) enum TranscriptRow {
+    User {
+        index: usize,
+        text: String,
+    },
+    Note {
+        index: usize,
+        text: SharedString,
+    },
+    Reply {
+        index: usize,
+        state: Entity<TextViewState>,
+    },
+    Thinking {
+        index: usize,
+        text: String,
+        open: bool,
+        active: bool,
+    },
+    Memory {
+        index: usize,
+        marker: MemoryMarker,
+    },
+    Tools {
+        start: usize,
+        items: Vec<String>,
+        shown: usize,
+        open: bool,
+    },
+    Agents {
+        start: usize,
+        agents: Vec<AgentRow>,
+        open_name: Option<String>,
+    },
+    Card {
+        card: ToolCard,
+        open: bool,
+        active: bool,
+    },
+    Error(String),
+    Waiting,
+}
+
+fn row_signature(value: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Desk {
+    /// Keep `MessageScrollerState` and per-reply `TextViewState` entities aligned with `self.lines`.
+    pub(super) fn sync_transcript_states(&mut self, cx: &mut Context<Self>) -> Vec<TranscriptRow> {
+        self.reply_views
+            .retain(|idx, _| matches!(self.lines.get(*idx), Some(Entry::Reply(_))));
+
+        let waiting = self.thinking();
+        let active_run_received_chunk = self
+            .thread
+            .target
+            .as_ref()
+            .and_then(|target| self.runs.get(target))
+            .is_some_and(|run| run.received_chunk);
+        let show_wait = waiting && (!active_run_received_chunk || awaiting_model(&self.lines));
+        let fallback_name = self
+            .thread
+            .target
+            .as_ref()
+            .map(target_short_label)
+            .unwrap_or_else(|| "harn".to_string());
+
+        let blocks = transcript_blocks(&self.lines);
+        let mut rows = Vec::with_capacity(blocks.len() + 2);
+        let mut sigs = Vec::with_capacity(blocks.len() + 2);
+
+        for block in blocks {
+            match block {
+                Block::Line(index) => match self.lines.get(index) {
+                    Some(Entry::User(text)) => {
+                        sigs.push(row_signature(&("user", index, text)));
+                        rows.push(TranscriptRow::User {
+                            index,
+                            text: text.clone(),
+                        });
+                    }
+                    Some(Entry::Note(text)) => {
+                        sigs.push(row_signature(&("note", index, text.as_ref())));
+                        rows.push(TranscriptRow::Note {
+                            index,
+                            text: text.clone(),
+                        });
+                    }
+                    Some(Entry::Memory(marker)) => {
+                        let code = match marker {
+                            MemoryMarker::Saved => 0u8,
+                            MemoryMarker::Injected => 1u8,
+                        };
+                        sigs.push(row_signature(&("memory", index, code)));
+                        rows.push(TranscriptRow::Memory {
+                            index,
+                            marker: *marker,
+                        });
+                    }
+                    Some(Entry::Thinking(text)) => {
+                        let active = waiting && index + 1 == self.lines.len();
+                        let open = active || self.thinking_open.contains(&index);
+                        sigs.push(row_signature(&("thinking", index, text, open, active)));
+                        rows.push(TranscriptRow::Thinking {
+                            index,
+                            text: text.clone(),
+                            open,
+                            active,
+                        });
+                    }
+                    Some(Entry::Reply(source)) => {
+                        let state = match self.reply_views.entry(index) {
+                            std::collections::hash_map::Entry::Occupied(entry) => {
+                                let entity = entry.get().clone();
+                                entity.update(cx, |tv, cx| tv.set_text(source, cx));
+                                entity
+                            }
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                let entity = cx.new(|cx| TextViewState::markdown(source, cx));
+                                entry.insert(entity.clone());
+                                entity
+                            }
+                        };
+                        sigs.push(row_signature(&("reply", index, source)));
+                        rows.push(TranscriptRow::Reply { index, state });
+                    }
+                    Some(Entry::Tool(_)) | None => {}
+                },
+                Block::Tools { start, items } => {
+                    let agents = agent_rows(&items, &fallback_name);
+                    if agents.len() > 1 {
+                        let open_name = self
+                            .agent_open
+                            .as_ref()
+                            .and_then(|(at, name)| (*at == start).then(|| name.clone()));
+                        sigs.push(row_signature(&("agents", start, &items, &open_name)));
+                        rows.push(TranscriptRow::Agents {
+                            start,
+                            agents,
+                            open_name,
+                        });
+                    } else {
+                        let shown = self.tools.label_at(start, items.len());
+                        let open = self.tool_open == Some(start);
+                        sigs.push(row_signature(&("tools", start, &items, shown, open)));
+                        rows.push(TranscriptRow::Tools {
+                            start,
+                            items,
+                            shown,
+                            open,
+                        });
+                    }
+                }
+                Block::Card(index) => {
+                    if let Some(Entry::Tool(card)) = self.lines.get(index) {
+                        let open = self.open_tool.as_deref() == Some(card.id.as_str());
+                        let active = waiting && card.output.is_empty();
+                        sigs.push(row_signature(&(
+                            "card",
+                            index,
+                            &card.id,
+                            &card.title,
+                            card.input.len(),
+                            card.output.len(),
+                            open,
+                            active,
+                        )));
+                        rows.push(TranscriptRow::Card {
+                            card: card.clone(),
+                            open,
+                            active,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !self.start_error.is_empty() {
+            sigs.push(row_signature(&("error", &self.start_error)));
+            rows.push(TranscriptRow::Error(self.start_error.clone()));
+        }
+        if show_wait {
+            sigs.push(row_signature(&"waiting"));
+            rows.push(TranscriptRow::Waiting);
+        }
+
+        let target_changed = self.thread.target != self.scroller_target;
+        let old_len = self.scroller_sigs.len();
+        let new_len = sigs.len();
+
+        if target_changed || new_len < old_len || new_len == 0 {
+            self.scroller.update(cx, |s, cx| s.reset(new_len, cx));
+        } else {
+            if new_len > old_len {
+                let added = new_len - old_len;
+                self.scroller.update(cx, |s, cx| {
+                    s.append(added, cx);
+                });
+            }
+            for (idx, (old, new)) in self.scroller_sigs.iter().zip(sigs.iter()).enumerate() {
+                if old != new {
+                    self.scroller.update(cx, |s, cx| {
+                        s.remeasure_items(idx..idx + 1, cx);
+                    });
+                }
+            }
+        }
+
+        self.scroller_target = self.thread.target.clone();
+        self.scroller_sigs = sigs;
+        rows
+    }
+}
+
+/// Filter a Markdown link destination through `safe_browser_url`.
+pub(crate) fn safe_text_view_link(link: &TextLink) -> Option<TextLink> {
+    safe_browser_url(link.url.as_ref()).map(|clean| {
+        let mut next = link.clone();
+        next.url = clean.into();
+        next
+    })
+}
+
+pub(super) fn render_transcript_row(
+    row: &TranscriptRow,
+    list_index: usize,
+    desk: &Entity<Desk>,
+    cx: &App,
+) -> AnyElement {
+    match row {
+        TranscriptRow::User { index, text } => Message::new()
+            .id(("msg-user", *index))
+            .role(Role::ListItem)
+            .alignment(MessageAlignment::End)
+            .content(
+                MessageContent::new().child(
+                    Bubble::new()
+                        .alignment(MessageAlignment::End)
+                        .with_variant(BubbleVariant::Secondary)
+                        .children(tool_text_lines(text).into_iter().map(|line| div().child(line))),
+                ),
+            )
+            .into_any_element(),
+        TranscriptRow::Reply { index, state } => Message::new()
+            .id(("msg-reply", *index))
+            .role(Role::ListItem)
+            .alignment(MessageAlignment::Start)
+            .content(
+                MessageContent::new().child(
+                    TextView::new(state)
+                        .selectable(true)
+                        .stream_fade(true)
+                        .link(|link, _| safe_text_view_link(link))
+                        .on_link_click(|url, _, _, cx| {
+                            if let Some(clean) = safe_browser_url(url.as_ref()) {
+                                cx.open_url(&clean);
+                            }
+                        }),
+                ),
+            )
+            .into_any_element(),
+        TranscriptRow::Note { index, text } => Marker::new()
+            .id(("msg-note", *index))
+            .alignment(MarkerAlignment::Start)
+            .content(MarkerContent::new().text(text.clone()))
+            .into_any_element(),
+        TranscriptRow::Memory { index, marker } => {
+            let icon = match marker {
+                MemoryMarker::Saved => IconName::Check,
+                MemoryMarker::Injected => IconName::ArrowDown,
+            };
+            Marker::new()
+                .id(("msg-memory", *index))
+                .alignment(MarkerAlignment::Start)
+                .icon(MarkerIcon::new().child(Icon::new(icon).xsmall()))
+                .content(MarkerContent::new().text(memory_mark(*marker)))
+                .into_any_element()
+        }
+        TranscriptRow::Thinking {
+            index,
+            text,
+            open,
+            active,
+        } => render_thinking_row(*index, text, *open, *active, desk, cx),
+        TranscriptRow::Tools {
+            start,
+            items,
+            shown,
+            open,
+        } => render_tool_menu(*start, items, *shown, *open, desk, cx),
+        TranscriptRow::Agents {
+            start,
+            agents,
+            open_name,
+        } => render_agent_board(*start, agents, open_name.as_deref(), desk, cx),
+        TranscriptRow::Card { card, open, active } => {
+            render_tool_card(card, *open, *active, desk, cx)
+        }
+        TranscriptRow::Error(error) => {
+            Alert::error(("transcript-error", list_index), error.clone())
+                .small()
+                .into_any_element()
+        }
+        TranscriptRow::Waiting => Marker::new()
+            .id("awaiting-model")
+            .role(Role::Status)
+            .alignment(MarkerAlignment::Start)
+            .loading(true)
+            .with_loading_style(MarkerLoadingStyle::Shimmer)
+            .content(MarkerContent::new().text("Thinking..."))
+            .into_any_element(),
+    }
+}
+
+fn render_thinking_row(
+    index: usize,
+    text: &str,
+    open: bool,
+    active: bool,
+    desk: &Entity<Desk>,
+    cx: &App,
+) -> AnyElement {
+    let desk_handle = desk.clone();
+    let chevron = if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    let header_label: AnyElement = if active {
+        ShimmerText::new("Thinking...")
+            .id(("think-shimmer", index))
+            .text_sm()
+            .into_any_element()
+    } else {
+        div()
+            .text_sm()
+            .italic()
+            .text_color(cx.theme().muted_foreground)
+            .child("Thought")
+            .into_any_element()
+    };
+
+    let trigger = h_flex()
+        .id(("think-toggle", index))
+        .gap_1p5()
+        .items_center()
+        .cursor_pointer()
+        .text_color(cx.theme().muted_foreground)
+        .hover(|row| row.text_color(cx.theme().foreground))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            desk_handle.update(cx, |desk, cx| {
+                desk.toggle_thinking(index);
+                cx.notify();
+            });
+        })
+        .child(Icon::new(chevron).xsmall())
+        .child(header_label);
+
+    let body = v_flex()
+        .gap_1()
+        .pl_3()
+        .border_l_2()
+        .border_color(cx.theme().border)
+        .text_sm()
+        .italic()
+        .text_color(cx.theme().muted_foreground)
+        .children(text.lines().map(|line| div().child(line.to_string())));
+
+    Collapsible::new()
+        .open(open)
+        .motion_id(("think-col", index))
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .child(trigger)
+        .content(body)
+        .into_any_element()
+}
+
+fn render_tool_menu(
+    start: usize,
+    items: &[String],
+    shown: usize,
+    open: bool,
+    desk: &Entity<Desk>,
+    cx: &App,
+) -> AnyElement {
+    let chevron = if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    let summary: SharedString = items
+        .get(shown)
+        .or_else(|| items.last())
+        .cloned()
+        .unwrap_or_default()
+        .into();
+    let desk_handle = desk.clone();
+
+    let mut trigger = h_flex()
+        .id(SharedString::from(format!("tool-head-{start}")))
+        .w_full()
+        .min_w_0()
+        .py_0p5()
+        .gap_1p5()
+        .items_center()
+        .cursor_pointer()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .hover(|row| row.text_color(cx.theme().foreground))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            desk_handle.update(cx, |desk, cx| {
+                desk.toggle_tools(start);
+                cx.notify();
+            });
+        })
+        .child(Icon::new(chevron).xsmall())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .child(summary),
+        );
+    if items.len() > 1 {
+        trigger = trigger.child(
+            Tag::secondary()
+                .xsmall()
+                .child(format!("{}", items.len())),
+        );
+    }
+
+    let body = v_flex()
+        .gap_1()
+        .pl_4()
+        .border_l_1()
+        .border_color(cx.theme().border)
+        .children(items.iter().map(|item| {
+            div()
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .whitespace_normal()
+                .child(item.clone())
+        }));
+
+    Collapsible::new()
+        .open(open)
+        .motion_id(("tools-col", start))
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .child(trigger)
+        .content(body)
+        .into_any_element()
+}
+
+fn render_agent_board(
     start: usize,
     agents: &[AgentRow],
-    open: Option<&(usize, String)>,
+    open_name: Option<&str>,
+    desk: &Entity<Desk>,
+    cx: &App,
 ) -> AnyElement {
-    let mut column = div().flex().flex_col().gap_1();
-    for agent in agents {
-        let shown = open.is_some_and(|(at, name)| *at == start && name == &agent.name);
+    let mut column = v_flex().w_full().min_w_0().gap_1();
+    for (idx, agent) in agents.iter().enumerate() {
+        let shown = open_name == Some(agent.name.as_str());
         let name = agent.name.clone();
         let toggle_name = name.clone();
         let summary: SharedString = agent.summary.clone().into();
-        column = column.child(
-            style::hover_row(SharedString::from(format!("agent-{start}-{name}")))
-                .flex()
-                .items_center()
-                .gap_2()
-                .w_full()
-                .child(style::disclosure(shown))
-                .child(
-                    style::line_ink(name.clone())
-                        .flex_shrink_0()
-                        .text_sm()
-                        .text_color(style::text()),
-                )
-                .child(
-                    style::line_ink(summary)
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_sm()
-                        .text_color(style::muted())
-                        .truncate(),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |desk, _, _, cx| {
-                        desk.toggle_agent(start, toggle_name.clone());
-                        cx.notify();
-                    }),
-                ),
-        );
-        if shown && !agent.tools.is_empty() {
-            let mut list = div()
-                .id(SharedString::from(format!("agent-tools-{start}-{name}")))
-                .max_h(px(220.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .pl_3();
-            for text in &agent.tools {
-                list = list.child(
-                    div()
-                        .text_sm()
-                        .py_1()
-                        .text_color(style::muted())
-                        .child(style::disclosure_line(false, text.clone())),
-                );
-            }
-            column = column.child(list);
+        let desk_handle = desk.clone();
+        let chevron = if shown {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+
+        let trigger = h_flex()
+            .id(SharedString::from(format!("agent-{start}-{name}")))
+            .w_full()
+            .min_w_0()
+            .px_2()
+            .py_1()
+            .rounded(cx.theme().radius)
+            .gap_2()
+            .items_center()
+            .cursor_pointer()
+            .hover(|row| row.bg(cx.theme().list_hover))
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                desk_handle.update(cx, |desk, cx| {
+                    desk.toggle_agent(start, toggle_name.clone());
+                    cx.notify();
+                });
+            })
+            .child(Icon::new(chevron).xsmall().text_color(cx.theme().muted_foreground))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child(name.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .truncate()
+                    .child(summary),
+            )
+            .when(!agent.tools.is_empty(), |row| {
+                row.child(Tag::secondary().xsmall().child(format!("{}", agent.tools.len())))
+            });
+
+        let mut list = v_flex()
+            .id(SharedString::from(format!("agent-tools-{start}-{name}")))
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .gap_1()
+            .pl_4()
+            .border_l_1()
+            .border_color(cx.theme().border);
+        for text in &agent.tools {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .py_0p5()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text.clone()),
+            );
         }
+
+        column = column.child(
+            Collapsible::new()
+                .open(shown && !agent.tools.is_empty())
+                .motion_id(("agent-col", start * 1024 + idx))
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .child(trigger)
+                .content(list),
+        );
     }
     column.into_any_element()
 }
 
-pub(super) fn tool_card(cx: &mut Context<Desk>, card: &ToolCard, open: bool) -> AnyElement {
+fn render_tool_card(
+    card: &ToolCard,
+    open: bool,
+    active: bool,
+    desk: &Entity<Desk>,
+    cx: &App,
+) -> AnyElement {
     let id = card.id.clone();
+    let toggle_id = id.clone();
     let label = tool_card_label(card, open);
-    let mut column = if open {
-        style::panel()
+    let desk_handle = desk.clone();
+    let chevron = if open {
+        IconName::ChevronDown
     } else {
-        div().w_full().min_w(px(0.)).flex().flex_col().gap_1()
+        IconName::ChevronRight
     };
-    column = column.child(
-        style::quiet_line(SharedString::from(format!("tool-card-{id}")))
-            .child(style::disclosure_line(open, label))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |desk, _, _, cx| {
-                    desk.toggle_card(id.clone());
-                    cx.notify();
-                }),
-            ),
-    );
+
+    let trigger = h_flex()
+        .id(SharedString::from(format!("tool-card-{id}")))
+        .w_full()
+        .min_w_0()
+        .py_0p5()
+        .gap_1p5()
+        .items_center()
+        .cursor_pointer()
+        .text_sm()
+        .text_color(if open || active {
+            cx.theme().foreground
+        } else {
+            cx.theme().muted_foreground
+        })
+        .hover(|row| row.text_color(cx.theme().foreground))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            desk_handle.update(cx, |desk, cx| {
+                desk.toggle_card(toggle_id.clone());
+                cx.notify();
+            });
+        })
+        .child(Icon::new(chevron).xsmall())
+        .when(active, |row| {
+            row.child(Spinner::new().xsmall().color(cx.theme().ring))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .child(label),
+        );
+
+    let body = v_flex()
+        .gap_2()
+        .child(tool_section(&card.id, "input", "Raw Input", &card.input, cx))
+        .child(tool_section(&card.id, "output", "Output", &card.output, cx));
+
+    let mut shell = Collapsible::new()
+        .open(open)
+        .motion_id(SharedString::from(format!("tool-card-col-{id}")))
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .child(trigger)
+        .content(body);
     if open {
-        column = column.child(tool_section(&card.id, "input", "Raw Input", &card.input));
-        column = column.child(tool_section(&card.id, "output", "Output", &card.output));
+        shell = shell
+            .p_2()
+            .rounded(cx.theme().radius_lg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background);
     }
-    column.into_any_element()
+    shell.into_any_element()
 }
 
 fn tool_card_label(card: &ToolCard, open: bool) -> String {
@@ -401,12 +931,25 @@ fn compact_tool_preview(raw: &str, max_chars: usize) -> String {
     collapsed
 }
 
-pub(super) fn tool_section(card_id: &str, kind: &str, label: &str, text: &str) -> AnyElement {
+pub(super) fn tool_section(
+    card_id: &str,
+    kind: &str,
+    label: &str,
+    text: &str,
+    cx: &App,
+) -> AnyElement {
     let lines = tool_text_lines(text);
-    let mut body = style::code_well()
+    let mut body = v_flex()
         .id(SharedString::from(format!("tool-{kind}-{card_id}")))
+        .w_full()
+        .min_w_0()
         .max_h(px(180.))
         .overflow_y_scroll()
+        .px_3()
+        .py_2()
+        .rounded(cx.theme().radius)
+        .bg(cx.theme().secondary)
+        .text_color(cx.theme().foreground)
         .text_xs();
     for (index, line) in lines.iter().enumerate() {
         body = body.child(
@@ -415,19 +958,35 @@ pub(super) fn tool_section(card_id: &str, kind: &str, label: &str, text: &str) -
                     "tool-{kind}-line-{card_id}-{index}"
                 )))
                 .w_full()
-                .min_w(px(0.))
+                .min_w_0()
                 .whitespace_normal()
                 .child(line.clone()),
         );
     }
-    div()
+    let copy_value: SharedString = text.to_string().into();
+    v_flex()
         .w_full()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
+        .min_w_0()
         .gap_1()
         .px_1()
-        .child(style::meta(label.to_string()))
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label.to_string()),
+                )
+                .when(!text.is_empty(), |head| {
+                    head.child(
+                        Clipboard::new(SharedString::from(format!("copy-{kind}-{card_id}")))
+                            .xsmall()
+                            .value(copy_value),
+                    )
+                }),
+        )
         .child(body)
         .into_any_element()
 }
@@ -450,63 +1009,11 @@ pub(super) fn tool_text_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn draw_entry(entry: &Entry) -> AnyElement {
-    match entry {
-        Entry::User(text) => div()
-            .w_full()
-            .flex()
-            .justify_end()
-            .child(
-                style::bubble().children(
-                    tool_text_lines(text)
-                        .into_iter()
-                        .map(|line| div().child(line)),
-                ),
-            )
-            .into_any_element(),
-        Entry::Note(text) => div()
-            .text_sm()
-            .text_color(style::muted())
-            .child(text.clone())
-            .into_any_element(),
-        Entry::Reply(source) => markdown::view(source).into_any_element(),
-        Entry::Thinking(text) => div()
-            .text_sm()
-            .italic()
-            .text_color(style::muted())
-            .flex()
-            .flex_col()
-            .gap_1()
-            .children(text.lines().map(|line| div().child(line.to_string())))
-            .into_any_element(),
-        Entry::Tool(card) => div()
-            .w_full()
-            .text_sm()
-            .text_color(style::muted())
-            .child(style::disclosure_line(false, card.title.clone()))
-            .into_any_element(),
-        Entry::Memory(marker) => div()
-            .text_sm()
-            .text_color(style::muted())
-            .child(memory_mark(*marker))
-            .into_any_element(),
-    }
-}
-
 pub(super) fn memory_mark(marker: MemoryMarker) -> &'static str {
     match marker {
         MemoryMarker::Saved => "✓ saved",
         MemoryMarker::Injected => "↓ injected",
     }
-}
-
-pub(super) fn thinking_label(phase: u8) -> SharedString {
-    match phase {
-        0 => "Thinking.",
-        1 => "Thinking..",
-        _ => "Thinking...",
-    }
-    .into()
 }
 
 pub(super) fn clip_preview(text: &str) -> String {
@@ -521,14 +1028,6 @@ pub(super) fn clip_preview(text: &str) -> String {
         preview.push(ch);
     }
     preview
-}
-
-pub(super) fn composer_insert(
-    composer: &Composer,
-    mention: &Mention,
-    path: &str,
-) -> (String, usize) {
-    insert_mention(composer.text(), mention, path)
 }
 
 pub(super) fn describe(request: &PermissionRequest) -> String {
@@ -559,13 +1058,12 @@ fn clip_visible(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use mancer_protocol::{PermissionRequest, RequestId, ToolKind};
-
-    use mancer_protocol::MemoryMarker;
+    use mancer_protocol::{MemoryMarker, PermissionRequest, RequestId, ToolKind};
 
     use super::{
-        Block, Entry, ToolFace, agent_rows, append_reply, append_thinking, awaiting_model,
-        describe, has_conversation, memory_mark, plain_tool, tool_text_lines, transcript_blocks,
+        Block, Entry, ToolCard, ToolFace, agent_rows, append_reply, append_thinking,
+        awaiting_model, describe, has_conversation, memory_mark, plain_tool, safe_text_view_link,
+        tool_text_lines, transcript_blocks,
     };
 
     #[test]
@@ -592,9 +1090,46 @@ mod tests {
     }
 
     #[test]
+    fn awaiting_model_waits_after_finished_tool_but_not_during_running_tool() {
+        let running_tool = Entry::Tool(ToolCard {
+            id: "call-1".to_string(),
+            title: "web_search".to_string(),
+            input: r#"{"query":"fresno weather"}"#.to_string(),
+            output: String::new(),
+        });
+        assert!(!awaiting_model(&[
+            Entry::User("weather".to_string()),
+            running_tool,
+        ]));
+
+        let finished_tool = Entry::Tool(ToolCard {
+            id: "call-1".to_string(),
+            title: "web_search".to_string(),
+            input: r#"{"query":"fresno weather"}"#.to_string(),
+            output: r#"{"results":[]}"#.to_string(),
+        });
+        assert!(awaiting_model(&[
+            Entry::User("weather".to_string()),
+            finished_tool,
+        ]));
+    }
+
+    #[test]
     fn a_memory_mark_stays_short() {
         assert_eq!(memory_mark(MemoryMarker::Saved), "✓ saved");
         assert_eq!(memory_mark(MemoryMarker::Injected), "↓ injected");
+    }
+
+    #[test]
+    fn safe_text_view_link_rejects_non_http_schemes() {
+        let ok = gpui_kit::base::text::Link::new("https://example.com/docs");
+        assert!(safe_text_view_link(&ok).is_some());
+
+        let js = gpui_kit::base::text::Link::new("javascript:alert(1)");
+        assert!(safe_text_view_link(&js).is_none());
+
+        let file = gpui_kit::base::text::Link::new("file:///etc/passwd");
+        assert!(safe_text_view_link(&file).is_none());
     }
 
     #[test]
@@ -715,6 +1250,108 @@ mod tests {
             return Err(format!("tester was {} / {}", rows[2].name, rows[2].summary));
         }
         Ok(())
+    }
+
+    #[gpui_kit::test]
+    fn composer_submit_mention_insert_and_safe_text_view_links(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::base::Root;
+        use gpui_kit::{AppContext as _, Entity, px, size};
+        use mancer_protocol::TurnSource;
+
+        use crate::desk::dock::{DeskGlobal, MancerWorkspace, register_all_panels};
+        use crate::mention::Mention;
+        use crate::session::{Command, Link};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_mancer_theme(cx);
+            register_all_panels(cx);
+        });
+
+        let (link, rx) = Link::pair();
+        let desk_holder: std::rc::Rc<std::cell::RefCell<Option<Entity<crate::desk::Desk>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let desk_slot = desk_holder.clone();
+        let link_cell = std::rc::Rc::new(std::cell::RefCell::new(Some(link)));
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let link = match link_cell.borrow_mut().take() {
+                Some(link) => link,
+                None => Link::pair().0,
+            };
+            let desk = cx.new(|cx| crate::desk::Desk::build_for_window(link, window, cx));
+            cx.set_global(DeskGlobal(desk.clone()));
+            let workspace =
+                cx.new(|cx| MancerWorkspace::new_with_layout(desk.clone(), false, window, cx));
+            *desk_slot.borrow_mut() = Some(desk);
+            Root::new(workspace, window, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        cx.run_until_parked();
+
+        let Some(desk) = desk_holder.borrow_mut().take() else {
+            panic!("desk was not initialized");
+        };
+
+        // Test @ mention insertion into TextareaState.
+        cx.update(|window, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.composer.update(cx, |composer, cx| {
+                    composer.set_value("Read @ma", window, cx);
+                });
+                desk.mention = Some(Mention {
+                    start: 5,
+                    end: 8,
+                    query: "ma".to_string(),
+                });
+                desk.pick_path("src/main.rs".to_string(), window, cx);
+                let value = desk.composer.read(cx).value().to_string();
+                assert!(
+                    value.contains("src/main.rs"),
+                    "composer value did not insert mention: {value}"
+                );
+            });
+        });
+
+        // Test submitting composer text dispatches Command::Prompt.
+        cx.update(|window, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.thread.target = Some(TurnSource::Chief {
+                    thread_id: "thread-1".to_string(),
+                });
+                desk.composer.update(cx, |composer, cx| {
+                    composer.set_value("Check src/main.rs", window, cx);
+                });
+                desk.send_draft(window, cx);
+            });
+        });
+        let mut saw_prompt = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let Command::Prompt { text, .. } = cmd {
+                assert_eq!(text, "Check src/main.rs");
+                saw_prompt = true;
+            }
+        }
+        assert!(saw_prompt, "send_draft() did not emit Command::Prompt");
+
+        // Test TextView sync + link filtering on assistant reply.
+        let ok_link = gpui_kit::base::text::Link::new("https://example.com/docs");
+        assert!(safe_text_view_link(&ok_link).is_some());
+        let file_link = gpui_kit::base::text::Link::new("file:///etc/passwd");
+        assert!(safe_text_view_link(&file_link).is_none());
+        let js_link = gpui_kit::base::text::Link::new("javascript:alert(1)");
+        assert!(safe_text_view_link(&js_link).is_none());
+
+        cx.update(|window, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.lines.push(Entry::Reply(
+                    "See [good](https://example.com) and [bad](file:///etc/passwd)".to_string(),
+                ));
+                desk.sync_transcript_states(cx);
+                assert!(!desk.reply_views.is_empty());
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
     }
 
     #[test]

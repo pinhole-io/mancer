@@ -77,6 +77,9 @@ impl BotHost {
         let store = BotStore::open(&db_path)
             .await
             .map_err(|err| format!("failed to open bot store: {err}"))?;
+        if let Err(err) = store.reset_stale_presences().await {
+            eprintln!("mancerd: failed to reset stale bot presences: {err}");
+        }
 
         let http = HttpClient::new(ClientConfig::default()).map_err(|err| err.to_string())?;
         let threads_path = base_dir.join("threads.json");
@@ -279,6 +282,9 @@ impl BotHost {
                 .await;
             return Err(err.to_string());
         }
+        self.hub.send_event(ServerNotice::TurnStarted {
+            source: source.clone(),
+        });
         let host = Arc::clone(self);
         let bid = bot_id.clone();
         let cid = coven_id.clone();

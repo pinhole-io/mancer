@@ -99,12 +99,20 @@ impl Desk {
                     if matches!(target, TurnSource::Chief { .. } | TurnSource::Bot { .. }) {
                         self.bot_builder.models = list.models.clone();
                         self.bot_builder.catalog_levels = list.catalog_levels.clone();
+                        self.bot_builder.pickers_dirty = true;
                     }
                     if self.thread.target.as_ref() == Some(&target) {
+                        let changed = self.model != list.current
+                            || self.thinking != list.thinking
+                            || self.models != list.models
+                            || self.levels != list.levels;
                         self.model = list.current;
                         self.thinking = list.thinking;
                         self.models = list.models;
                         self.levels = list.levels;
+                        if changed {
+                            self.pickers_dirty = true;
+                        }
                     } else if let Some(seen) = self.thread.seen.get_mut(&target) {
                         seen.model = list.current;
                         seen.thinking = list.thinking;
@@ -113,6 +121,7 @@ impl Desk {
                 Note::Thinking { target, level } => {
                     if self.thread.target.as_ref() == Some(&target) {
                         self.thinking = level;
+                        self.pickers_dirty = true;
                     } else if let Some(seen) = self.thread.seen.get_mut(&target) {
                         seen.thinking = level;
                     }
@@ -142,12 +151,15 @@ impl Desk {
                     self.bot_builder.selected_id = Some(summary.config.id.clone());
                     self.bot_builder.error.clear();
                     self.bot_builder.saved_note = "Saved.".to_string();
+                    self.bot_builder.pickers_dirty = true;
+                    cx.emit(DeskEvent::NotifySuccess("Bot saved.".into()));
                 }
                 Note::BotDeleted(bot_id) => self.on_bot_deleted(bot_id, cx),
                 Note::BotFailed(message) => {
                     if self.pane == Pane::Settings && self.section == Section::Bots {
                         self.bot_builder.saved_note.clear();
-                        self.bot_builder.error = message;
+                        self.bot_builder.error = message.clone();
+                        cx.emit(DeskEvent::NotifyError(message.into()));
                     } else {
                         self.push_note(message);
                     }
@@ -165,6 +177,8 @@ impl Desk {
                 Note::JobSaved(list) => {
                     self.show_jobs(list);
                     self.schedule.job_form = None;
+                    cx.emit(DeskEvent::CloseDialog);
+                    cx.emit(DeskEvent::NotifySuccess("Job saved.".into()));
                 }
                 Note::Reviews(rows) => {
                     if self
@@ -201,7 +215,7 @@ impl Desk {
                     root,
                     path,
                     entries,
-                } => self.on_listed(root, path, entries),
+                } => self.on_listed(root, path, entries, cx),
                 Note::FsRead(file) => {
                     self.editor.update(cx, |editor, cx| {
                         editor.open_file(&file.path, &file.text, &file.version, cx);
@@ -217,7 +231,9 @@ impl Desk {
                         || self.tree.expanded.contains(&path)
                         || self.tree.loading.contains(&path)
                     {
+                        self.tree.loading.remove(&path);
                         self.tree.fail(message.clone());
+                        self.tree.sync_state(cx);
                     }
                     self.editor
                         .update(cx, |editor, cx| editor.note_failed(&path, &message, cx));
@@ -236,6 +252,7 @@ impl Desk {
 
     pub(super) fn notice(&mut self, notice: ServerNotice, cx: &mut Context<Self>) {
         match notice {
+            ServerNotice::TurnStarted { source } => self.on_turn_started(source),
             ServerNotice::Assistant { source, text } => self.on_assistant_chunk(source, &text),
             ServerNotice::Thinking { source, text } => self.on_thinking_chunk(source, &text),
             ServerNotice::Tool {
@@ -340,6 +357,10 @@ impl Desk {
         }
     }
 
+    fn on_turn_started(&mut self, source: TurnSource) {
+        self.turn_router().on_turn_started(source);
+    }
+
     fn on_assistant_chunk(&mut self, source: TurnSource, text: &str) {
         self.turn_router().on_assistant_chunk(source, text);
     }
@@ -391,9 +412,16 @@ impl Desk {
             |row| !matches!(&row.target, TurnSource::Bot { bot_id: id, .. } if id == &bot_id),
         );
         if self.bot_builder.selected_id.as_ref() == Some(&bot_id) {
-            self.reset_bot_builder(cx);
+            self.bot_builder.selected_id = None;
+            self.bot_builder.vm_mode = mancer_protocol::BotVmMode::Coding;
+            self.bot_builder.model.clear();
+            self.bot_builder.thinking.clear();
+            self.bot_builder.error.clear();
             self.bot_builder.saved_note = "Deleted.".to_string();
+            self.bot_builder.fields_dirty = true;
+            self.bot_builder.pickers_dirty = true;
         }
+        cx.emit(DeskEvent::NotifySuccess("Bot deleted.".into()));
         if self.active_bot_id().as_ref() == Some(&bot_id) {
             self.thread.target = None;
             self.thread.pending_target = None;
@@ -470,6 +498,7 @@ impl Desk {
                     self.thinking = list.thinking;
                     self.models = list.models;
                     self.levels = list.levels;
+                    self.pickers_dirty = true;
                 }
                 Err(message) if has_conversation(&self.lines) && self.model.is_empty() => {
                     self.push_note(message);
@@ -499,6 +528,7 @@ impl Desk {
         self.thread.folder = self.thread.default_project.clone();
         self.preview = "New thread".to_string();
         self.lines.clear();
+        self.pickers_dirty = true;
         self.sync_workspace_after_target_change();
     }
 
@@ -519,6 +549,7 @@ impl Desk {
         }
         self.levels = opened.levels;
         self.models = opened.models;
+        self.pickers_dirty = true;
         self.thread.folder = resolve_opened_folder(
             &target,
             opened.folder.as_deref(),
@@ -590,6 +621,7 @@ impl Desk {
         }
         self.levels = opened.levels.clone();
         self.models = opened.models.clone();
+        self.pickers_dirty = true;
         self.thread.folder = resolve_opened_folder(
             &target,
             opened.folder.as_deref(),
@@ -635,6 +667,7 @@ impl Desk {
             self.tool_open = None;
             self.open_tool = None;
             self.agent_open = None;
+            self.thinking_open.clear();
         }
 
         let updated_at = opened.updated_at;
@@ -740,6 +773,12 @@ impl Desk {
         };
     }
 
+    pub(super) fn toggle_thinking(&mut self, index: usize) {
+        if !self.thinking_open.remove(&index) {
+            self.thinking_open.insert(index);
+        }
+    }
+
     pub(super) fn tick_tools(&mut self) -> bool {
         let mut changed = self.tools.tick();
         for run in self.runs.values_mut() {
@@ -813,6 +852,7 @@ impl TurnRouter<'_> {
                     agent_open: None,
                     parked: false,
                     seeded_from_history: true,
+                    received_chunk: false,
                 },
             );
             return true;
@@ -841,9 +881,18 @@ impl TurnRouter<'_> {
                 agent_open: None,
                 parked: true,
                 seeded_from_history: seeded.is_some(),
+                received_chunk: false,
             },
         );
         true
+    }
+
+    fn on_turn_started(&mut self, source: TurnSource) {
+        let active_view = self.thread.target.as_ref() == Some(&source);
+        if active_view {
+            self.thread.chosen = true;
+        }
+        let _ = self.ensure_active_run_entry(&source, active_view);
     }
 
     fn on_assistant_chunk(&mut self, source: TurnSource, text: &str) {
@@ -853,6 +902,9 @@ impl TurnRouter<'_> {
         let active_view = self.thread.target.as_ref() == Some(&source);
         if !self.ensure_active_run_entry(&source, active_view) {
             return;
+        }
+        if let Some(run) = self.runs.get_mut(&source) {
+            run.received_chunk = true;
         }
         let waiting_approval = self.has_approval_for(&source);
         if active_view {
@@ -882,6 +934,9 @@ impl TurnRouter<'_> {
         if !self.ensure_active_run_entry(&source, active_view) {
             return;
         }
+        if let Some(run) = self.runs.get_mut(&source) {
+            run.received_chunk = true;
+        }
         if active_view {
             append_thinking(self.lines, true, text);
             self.trim_active();
@@ -905,6 +960,9 @@ impl TurnRouter<'_> {
         let active_view = self.thread.target.as_ref() == Some(&source);
         if !self.ensure_active_run_entry(&source, active_view) {
             return;
+        }
+        if let Some(run) = self.runs.get_mut(&source) {
+            run.received_chunk = true;
         }
         if active_view {
             push_tool_entry(self.lines, self.tools, id, title, input, output);

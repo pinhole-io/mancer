@@ -1,67 +1,93 @@
 //! Thread header and the composer chrome.
 
-use gpui::{Context, Div, Entity, MouseButton, SharedString, deferred, div, prelude::*, px};
+use gpui::{Anchor, Context, Div, Entity, Focusable as _, SharedString, div, prelude::*, px};
+use gpui_kit::assets::IconName as AssetIcon;
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::combobox::{Combobox, ComboboxState};
+use gpui_kit::component::input::{InputToken, Textarea, TextareaState};
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable, Sizable as _, StyledExt as _,
+    h_flex,
+};
 use mancer_protocol::{OpenTarget, TurnSource};
-
-use crate::composer::Composer;
-use crate::style::{self, Tone};
 
 use super::settings::Pane;
 use super::*;
 
+const THREAD_COLUMN_WIDTH: f32 = 560.;
+const BAR_HEIGHT: f32 = 36.;
+
 /// Thread title and the new-thread control. The settings gear sits at the right edge.
-///
-/// `choices` is the open menu under the new-thread control (`+ Chief`, bots, ACP agents).
 pub(super) fn thread_head(
     cx: &mut Context<Desk>,
     title: SharedString,
     pane: Pane,
-    choices: Option<Vec<NewChatChoice>>,
+    choices: Vec<NewChatChoice>,
     has_folder: bool,
     code_on: bool,
     term_on: bool,
 ) -> Div {
     let settings_on = pane == Pane::Settings;
-    let code_button = if has_folder {
-        div().child(style::icon_toggle(
-            "code-pane",
-            "code",
-            code_on,
-            cx.listener(|desk, _, window, cx| {
-                desk.toggle_code(&super::ToggleCode, window, cx);
-            }),
-        ))
-    } else {
-        div()
-            .opacity(0.35)
-            .child(style::icon_toggle("code-pane", "code", false, |_, _, _| {}))
-    };
-    let term_button = if has_folder {
-        div().child(style::icon_toggle(
-            "term-pane",
-            "term",
-            term_on,
-            cx.listener(|desk, _, window, cx| {
-                desk.toggle_terminal(&super::ToggleTerminal, window, cx);
-            }),
-        ))
-    } else {
-        div()
-            .opacity(0.35)
-            .child(style::icon_toggle("term-pane", "term", false, |_, _, _| {}))
-    };
+    let code_button = Button::new("code-pane")
+        .icon(Icon::from(AssetIcon::Code))
+        .xsmall()
+        .ghost()
+        .selected(code_on)
+        .disabled(!has_folder)
+        .on_click(cx.listener(|desk, _, window, cx| {
+            desk.toggle_code(&super::ToggleCode, window, cx);
+        }));
+
+    let term_button = Button::new("term-pane")
+        .icon(IconName::SquareTerminal)
+        .xsmall()
+        .ghost()
+        .selected(term_on)
+        .disabled(!has_folder)
+        .on_click(cx.listener(|desk, _, window, cx| {
+            desk.toggle_terminal(&super::ToggleTerminal, window, cx);
+        }));
+
+    let desk_handle = cx.entity();
+    let new_chat_btn = Button::new("new-chat")
+        .icon(IconName::Plus)
+        .xsmall()
+        .ghost()
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+            if choices.is_empty() {
+                menu = menu.item(PopupMenuItem::new("No targets saved").disabled(true));
+            } else {
+                for choice in choices.clone() {
+                    let desk = desk_handle.clone();
+                    let label: SharedString = choice.menu_label().into();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        desk.update(cx, |desk, cx| {
+                            desk.choose_new_chat(choice.clone());
+                            desk.composer.focus_handle(cx).focus(window, cx);
+                            cx.notify();
+                        });
+                    }));
+                }
+            }
+            menu
+        });
 
     div()
         .relative()
-        .h(style::bar())
-        .min_h(style::bar())
-        .max_h(style::bar())
+        .h(px(BAR_HEIGHT))
+        .min_h(px(BAR_HEIGHT))
+        .max_h(px(BAR_HEIGHT))
         .w_full()
         .flex_shrink_0()
         .flex()
         .items_center()
         .border_b_1()
-        .border_color(style::border())
+        .border_color(cx.theme().border)
         .child(
             div().w_full().px(px(40.)).flex().justify_center().child(
                 thread_column()
@@ -70,14 +96,15 @@ pub(super) fn thread_head(
                     .justify_between()
                     .gap_2()
                     .child(
-                        style::line_ink(title)
+                        div()
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
                             .text_sm()
-                            .text_color(style::text()),
+                            .text_color(cx.theme().foreground)
+                            .child(title),
                     )
-                    .child(new_thread_control(cx, choices)),
+                    .child(new_chat_btn),
             ),
         )
         .child(
@@ -91,19 +118,22 @@ pub(super) fn thread_head(
                 .gap_1()
                 .child(code_button)
                 .child(term_button)
-                .child(style::icon_toggle(
-                    "settings",
-                    "⚙\u{FE0E}",
-                    settings_on,
-                    cx.listener(|desk, _, _, cx| {
-                        if desk.pane == Pane::Settings {
-                            desk.pane = Pane::Chat;
-                        } else {
-                            desk.open_settings(cx);
-                        }
-                        cx.notify();
-                    }),
-                )),
+                .child(
+                    Button::new("settings")
+                        .icon(IconName::Settings)
+                        .xsmall()
+                        .ghost()
+                        .selected(settings_on)
+                        .on_click(cx.listener(|desk, _, window, cx| {
+                            if desk.pane == Pane::Settings {
+                                desk.pane = Pane::Chat;
+                                cx.emit(DeskEvent::CloseSettings);
+                            } else {
+                                desk.open_settings(window, cx);
+                            }
+                            cx.notify();
+                        })),
+                ),
         )
 }
 
@@ -112,84 +142,9 @@ pub(super) fn center_row(child: impl IntoElement) -> Div {
     div().w_full().flex().justify_center().child(child)
 }
 
-/// Thread column. It is at most [`style::column`] wide and it shrinks with the pane.
+/// Thread column. It is at most [`THREAD_COLUMN_WIDTH`] wide and it shrinks with the pane.
 pub(super) fn thread_column() -> Div {
-    div().w(style::column()).max_w_full().min_w(px(0.))
-}
-
-/// New-thread control. The target menu hangs under the button while `choices` is set.
-fn new_thread_control(cx: &mut Context<Desk>, choices: Option<Vec<NewChatChoice>>) -> Div {
-    let open = choices.is_some();
-    let mut control = div().relative().child(style::icon_toggle(
-        "new-chat",
-        "+",
-        open,
-        cx.listener(|desk, _, window, cx| {
-            desk.start_thread(window, cx);
-            cx.notify();
-        }),
-    ));
-    if let Some(items) = choices {
-        control = control.child(agent_menu(cx, items));
-    }
-    control
-}
-
-/// Target menu (`+ Chief`, configured bots, and saved ACP agents) under `+`.
-fn agent_menu(cx: &mut Context<Desk>, choices: Vec<NewChatChoice>) -> impl IntoElement {
-    let mut list = div()
-        .id("agent-menu-list")
-        .w_full()
-        .max_h(px(240.))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col();
-    if choices.is_empty() {
-        list = list.child(
-            div()
-                .px_2()
-                .py_1()
-                .child(style::meta("No targets are saved.")),
-        );
-    }
-    for choice in choices {
-        let picked = choice.clone();
-        let key = choice.row_key();
-        let label: SharedString = choice.menu_label().into();
-        let row_id: SharedString = format!("agent-menu-{key}").into();
-        list = list.child(style::menu_row(
-            row_id,
-            label,
-            cx.listener(move |desk, _, window, cx| {
-                desk.choose_new_chat(picked.clone());
-                desk.clear_menu_query(cx);
-                desk.composer.read(cx).focus(window);
-                cx.notify();
-            }),
-        ));
-    }
-    deferred(
-        style::popover()
-            .id("agent-menu")
-            .occlude()
-            .absolute()
-            .top_full()
-            .right(px(0.))
-            .mt_1()
-            .w(px(220.))
-            .flex()
-            .flex_col()
-            .p_1()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(cx.listener(|desk, _, window, cx| {
-                desk.menu = Menu::Closed;
-                desk.clear_menu_query(cx);
-                desk.composer.read(cx).focus(window);
-                cx.stop_propagation();
-                cx.notify();
-            }))
-            .child(list),
-    )
+    div().w(px(THREAD_COLUMN_WIDTH)).max_w_full().min_w(px(0.))
 }
 
 /// Target choices for a session that has no messages yet.
@@ -213,29 +168,39 @@ pub(super) fn agent_start(
             .flex()
             .justify_center()
             .pb_2()
-            .child(style::title("Choose a target")),
+            .text_sm()
+            .font_semibold()
+            .text_color(cx.theme().foreground)
+            .child("Choose a target"),
     );
     if !error.is_empty() {
-        column = column.child(style::alarm(error.to_string()));
+        column = column.child(Alert::error("start-error", error.to_string()));
     }
     if choices.is_empty() {
-        column = column.child(style::meta("No agents are saved."));
+        column = column.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("No agents are saved."),
+        );
     }
     for choice in choices {
         let picked = choice.clone();
         let marked = choice.matches_current(target, pending);
         let key = choice.row_key();
         let row_id: SharedString = format!("start-{key}").into();
-        column = column.child(style::start_choice(
-            row_id,
-            choice.start_label().into(),
-            marked,
-            cx.listener(move |desk, _, _, cx| {
-                desk.choose_new_chat(picked.clone());
-                cx.stop_propagation();
-                cx.notify();
-            }),
-        ));
+        column = column.child(
+            Button::new(row_id)
+                .label(choice.start_label())
+                .w_full()
+                .when(marked, |btn| btn.primary())
+                .when(!marked, |btn| btn.outline())
+                .on_click(cx.listener(move |desk, _, _, cx| {
+                    desk.choose_new_chat(picked.clone());
+                    cx.stop_propagation();
+                    cx.notify();
+                })),
+        );
     }
     column
 }
@@ -246,17 +211,18 @@ pub(super) struct PanelState {
     pub(super) folder: Option<SharedString>,
     pub(super) can_pick_folder: bool,
     pub(super) has_folder: bool,
-    pub(super) menu: Menu,
-    pub(super) names: Vec<String>,
     pub(super) ready: bool,
     pub(super) running: bool,
     pub(super) focused: bool,
+    pub(super) show_mentions: bool,
+    pub(super) paths: Vec<String>,
 }
 
 pub(super) fn input_panel(
     cx: &mut Context<Desk>,
-    composer: Entity<Composer>,
-    query: Entity<Composer>,
+    composer: Entity<TextareaState>,
+    model_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
+    thinking_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
     state: PanelState,
 ) -> impl IntoElement {
     let PanelState {
@@ -265,99 +231,125 @@ pub(super) fn input_panel(
         folder,
         can_pick_folder,
         has_folder,
-        menu,
-        names,
         ready,
         running,
         focused,
+        show_mentions,
+        paths,
     } = state;
 
-    let mut left_tools = div().flex().items_center().gap_1();
-    if has_folder {
-        left_tools = left_tools.child(style::icon_button(
-            "add-context",
-            "+",
-            false,
-            cx.listener(|desk, _, window, cx| {
-                desk.add_context(window, cx);
-            }),
-        ));
-    } else {
-        left_tools = left_tools.child(div().opacity(0.35).child(style::icon_button(
-            "add-context",
-            "+",
-            false,
-            |_, _, _| {},
-        )));
-    }
-    left_tools = left_tools.child(style::icon_button(
-        "insert-slash",
-        "○",
-        false,
-        cx.listener(|desk, _, window, cx| {
-            desk.insert_slash(window, cx);
-        }),
-    ));
+    let left_tools = h_flex()
+        .gap_1()
+        .child(
+            Button::new("add-context")
+                .icon(IconName::Plus)
+                .xsmall()
+                .ghost()
+                .disabled(!has_folder)
+                .on_click(cx.listener(|desk, _, window, cx| {
+                    desk.add_context(window, cx);
+                })),
+        )
+        .child(
+            Button::new("insert-slash")
+                .icon(Icon::from(AssetIcon::Slash))
+                .xsmall()
+                .ghost()
+                .on_click(cx.listener(|desk, _, window, cx| {
+                    desk.insert_slash(window, cx);
+                })),
+        );
 
-    let mut right_tools = div().flex().items_center().gap_1();
+    let mut right_tools = h_flex().gap_1();
     if let Some(folder_chip) = folder {
-        if can_pick_folder {
-            right_tools = right_tools.child(style::tool_chip(
-                "folder-chip",
-                folder_chip,
-                false,
-                cx.listener(|desk, _, _, cx| {
+        right_tools = right_tools.child(
+            Button::new("folder-chip")
+                .label(folder_chip)
+                .icon(IconName::Folder)
+                .xsmall()
+                .ghost()
+                .disabled(!can_pick_folder)
+                .on_click(cx.listener(|desk, _, _, cx| {
                     desk.pick_folder(cx);
                     cx.notify();
-                }),
-            ));
-        } else {
-            right_tools = right_tools.child(div().opacity(0.75).child(style::tool_chip(
-                "folder-chip",
-                folder_chip,
-                false,
-                |_, _, _| {},
-            )));
-        }
+                })),
+        );
     }
+
+    let model_fallback = model.clone();
+    let thinking_fallback = thinking.clone();
     right_tools = right_tools
-        .child(style::tool_chip(
-            "model-chip",
-            model,
-            menu == Menu::Models,
-            cx.listener(|desk, _, window, cx| {
-                desk.toggle_menu(Menu::Models, window, cx);
-                cx.notify();
-            }),
-        ))
-        .child(style::tool_chip(
-            "thinking-chip",
-            thinking,
-            menu == Menu::Thinking,
-            cx.listener(|desk, _, window, cx| {
-                desk.toggle_menu(Menu::Thinking, window, cx);
-                cx.notify();
-            }),
-        ));
+        .child(
+            div()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|desk, _, _, _| {
+                        desk.refresh_models_if_needed();
+                    }),
+                )
+                .child(
+                    Combobox::new(&model_combo)
+                        .xsmall()
+                        .appearance(false)
+                        .p_0()
+                        .border_0()
+                        .h_auto()
+                        .menu_width(px(280.))
+                        .search_placeholder("Search models...")
+                        .render_trigger(move |trigger, _, cx| {
+                            let label = trigger
+                                .selection()
+                                .first()
+                                .map(|(_, item)| item.label.clone())
+                                .unwrap_or_else(|| model_fallback.clone());
+                            chip_trigger("model-chip", label, trigger.is_open(), cx)
+                        }),
+                ),
+        )
+        .child(
+            Combobox::new(&thinking_combo)
+                .xsmall()
+                .appearance(false)
+                .p_0()
+                .border_0()
+                .h_auto()
+                .menu_width(px(160.))
+                .search_placeholder("Search thinking...")
+                .render_trigger(move |trigger, _, cx| {
+                    let label = trigger
+                        .selection()
+                        .first()
+                        .map(|(_, item)| item.label.clone())
+                        .unwrap_or_else(|| thinking_fallback.clone());
+                    chip_trigger("thinking-chip", label, trigger.is_open(), cx)
+                }),
+        );
+
     if running {
-        right_tools = right_tools.child(style::button(
-            "cancel-turn",
-            "Cancel",
-            Tone::Deny,
-            cx.listener(|desk, _, _, cx| {
-                desk.cancel_current_turn();
-                cx.notify();
-            }),
-        ));
+        right_tools = right_tools.child(
+            Button::new("cancel-turn")
+                .label("Cancel")
+                .xsmall()
+                .h(px(24.))
+                .px_2()
+                .danger()
+                .on_click(cx.listener(|desk, _, _, cx| {
+                    desk.cancel_current_turn();
+                    cx.notify();
+                })),
+        );
     } else {
-        right_tools = right_tools.child(style::icon_button(
-            "send-prompt",
-            "▶",
-            ready,
-            cx.listener(|desk, _, _, cx| {
-                desk.send_draft(cx);
-            }),
-        ));
+        right_tools = right_tools.child(
+            Button::new("send-prompt")
+                .icon(IconName::ArrowUp)
+                .xsmall()
+                .size(px(24.))
+                .when(ready, |btn| btn.primary())
+                .when(!ready, |btn| btn.ghost().disabled(true))
+                .on_click(cx.listener(|desk, _, window, cx| {
+                    desk.send_draft(window, cx);
+                })),
+        );
     }
 
     let toolbar = div()
@@ -368,90 +360,128 @@ pub(super) fn input_panel(
         .justify_between()
         .child(left_tools)
         .child(right_tools);
-    let mut card = style::composer_card(focused).child(composer).child(toolbar);
-    if menu != Menu::Closed && menu != Menu::Agents {
-        card = card.child(flyout(cx, menu, names, query));
+
+    let desk_for_mentions = cx.entity();
+    let mention_anchor = Popover::new("mention-suggestions")
+        .anchor(Anchor::BottomLeft)
+        .open(show_mentions)
+        .overlay_closable(false)
+        .trigger(MentionAnchor)
+        .content(move |_, _, _| {
+            let desk = desk_for_mentions.clone();
+            let paths = paths.clone();
+            div()
+                .id("mention-suggestions-list")
+                .w(px(360.))
+                .max_h(px(200.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(paths.into_iter().enumerate().map(move |(index, path)| {
+                    let desk = desk.clone();
+                    let label: SharedString = path.clone().into();
+                    let item_id: SharedString = format!("mention-path-{index}").into();
+                    ListItem::new(item_id)
+                        .child(div().text_xs().truncate().child(label))
+                        .on_click(move |_, window, cx| {
+                            let picked = path.clone();
+                            desk.update(cx, |desk, cx| {
+                                desk.pick_path(picked, window, cx);
+                                cx.notify();
+                            });
+                        })
+                }))
+        });
+
+    let border_color = if focused {
+        cx.theme().ring
     } else {
-        let _ = (names, query);
-    }
+        cx.theme().border
+    };
+    let card = div()
+        .w_full()
+        .rounded(cx.theme().radius_lg)
+        .bg(cx.theme().input)
+        .border_1()
+        .border_color(border_color)
+        .flex()
+        .flex_col()
+        .child(
+            div().px_1().pt_1().child(crate::clipboard::primary_input(
+                composer.clone(),
+                Textarea::new(&composer)
+                    .appearance(false)
+                    .bordered(false)
+                    .token(|ctx, _, _| InputToken::new(ctx).icon(IconName::File)),
+            )),
+        )
+        .child(toolbar);
+
     div()
         .w_full()
         .pt_2()
         .pb_3()
         .flex()
         .justify_center()
-        .child(thread_column().child(card))
+        .child(
+            thread_column()
+                .flex()
+                .flex_col()
+                .child(mention_anchor)
+                .child(card),
+        )
 }
 
-pub(super) fn flyout(
-    cx: &mut Context<Desk>,
-    menu: Menu,
-    names: Vec<String>,
-    query: Entity<Composer>,
-) -> impl IntoElement {
-    let mut list = div()
-        .id("flyout-list")
-        .w_full()
-        .max_h(px(240.))
-        .overflow_y_scroll()
+#[derive(IntoElement)]
+struct MentionAnchor;
+
+impl Selectable for MentionAnchor {
+    fn selected(self, _: bool) -> Self {
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        false
+    }
+}
+
+impl RenderOnce for MentionAnchor {
+    fn render(self, _: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
+        div().w_full().h(px(0.))
+    }
+}
+
+fn chip_trigger(
+    id: &'static str,
+    label: SharedString,
+    open: bool,
+    cx: &gpui::App,
+) -> gpui::Stateful<Div> {
+    let bg = if open {
+        cx.theme().secondary_active
+    } else {
+        cx.theme().secondary
+    };
+    div()
+        .id(id)
+        .h(px(24.))
+        .px_2()
+        .rounded(cx.theme().radius)
+        .bg(bg)
+        .hover(|s| s.bg(cx.theme().secondary_hover))
         .flex()
-        .flex_col()
-        .p_1();
-    if names.is_empty() {
-        list = list.child(div().px_2().py_1().child(style::meta("No matches.")));
-    }
-    for name in names {
-        let picked = name.clone();
-        let label: SharedString = name.clone().into();
-        let prefix = match menu {
-            Menu::Thinking => "level",
-            Menu::Agents => "agent",
-            Menu::Models | Menu::Closed => "model",
-        };
-        let row_id: SharedString = format!("{prefix}-{name}").into();
-        list = list.child(style::menu_row(
-            row_id,
-            label,
-            cx.listener(move |desk, _, window, cx| {
-                match menu {
-                    Menu::Thinking => desk.choose_thinking(picked.clone()),
-                    Menu::Models | Menu::Agents | Menu::Closed => desk.choose_model(picked.clone()),
-                }
-                desk.clear_menu_query(cx);
-                desk.composer.read(cx).focus(window);
-                cx.notify();
-            }),
-        ));
-    }
-    deferred(
-        style::popover()
-            .id("flyout")
-            .occlude()
-            .absolute()
-            .bottom_full()
-            .left(px(0.))
-            .right(px(0.))
-            .mb_1()
-            .flex()
-            .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .h(style::bar())
-                    .min_h(style::bar())
-                    .max_h(style::bar())
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .px_2()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(style::border())
-                    .child(style::search_mark())
-                    .child(div().flex_1().min_w(px(0.)).h_full().child(query)),
-            )
-            .child(list),
-    )
+        .items_center()
+        .gap_1()
+        .text_xs()
+        .text_color(cx.theme().foreground)
+        .cursor_pointer()
+        .child(div().max_w(px(160.)).truncate().child(label))
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .xsmall()
+                .text_color(cx.theme().muted_foreground),
+        )
 }
 
 pub(super) fn menu_hits(names: &[String], query: &str) -> Vec<String> {
@@ -486,15 +516,9 @@ pub(super) fn folder_label(path: &str) -> String {
         .to_string()
 }
 
-pub(super) fn rail_width_at(x: f32) -> f32 {
-    let handle_half = f32::from(style::gutter()) / 2.;
-    (x - handle_half).clamp(RAIL_MIN, RAIL_MAX)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{folder_label, menu_hits, rail_width_at, shown_levels};
-    use crate::style;
+    use super::{folder_label, menu_hits, shown_levels};
 
     #[test]
     fn a_menu_search_keeps_matching_names() {
@@ -508,19 +532,10 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_stays_inside_the_rail_limits() -> Result<(), String> {
-        let tracked = 240. + f32::from(style::gutter()) / 2.;
-        if rail_width_at(10.) != 180.
-            || rail_width_at(900.) != 480.
-            || rail_width_at(tracked) != 240.
-        {
-            return Err("the rail width left its limits".to_string());
-        }
+    fn fallback_levels_include_none() {
         let fallback = shown_levels(&[]);
-        if fallback.first().map(String::as_str) != Some("none") || fallback.len() != 7 {
-            return Err("the reasoning list was empty".to_string());
-        }
-        Ok(())
+        assert_eq!(fallback.first().map(String::as_str), Some("none"));
+        assert_eq!(fallback.len(), 7);
     }
 
     #[test]

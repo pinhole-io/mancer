@@ -1,16 +1,18 @@
 //! Code pane and terminal pane actions, guarded by active host folder.
 
 use gpui::{Context, Window};
-use mancer_protocol::{FsEntry, FsEntryKind};
+use gpui_kit::component::tree::TreeEvent;
+use mancer_protocol::FsEntry;
 
 use crate::workspace::{EditorEvent, TerminalEvent, TerminalView};
 
-use super::{Desk, ToggleCode, ToggleTerminal};
+use super::{Desk, DeskEvent, ToggleCode, ToggleTerminal};
 
 impl Desk {
     pub(super) fn toggle_code(&mut self, _: &ToggleCode, _: &mut Window, cx: &mut Context<Self>) {
         if self.active_folder().is_none() {
             self.code_open = false;
+            cx.emit(DeskEvent::SyncDocks);
             cx.notify();
             return;
         }
@@ -18,6 +20,7 @@ impl Desk {
         if self.code_open {
             self.sync_code_folder();
         }
+        cx.emit(DeskEvent::SyncDocks);
         cx.notify();
     }
 
@@ -29,6 +32,7 @@ impl Desk {
     ) {
         if self.active_folder().is_none() {
             self.terminal_open = false;
+            cx.emit(DeskEvent::SyncDocks);
             cx.notify();
             return;
         }
@@ -37,6 +41,7 @@ impl Desk {
             self.terminal
                 .update(cx, |terminal, cx| terminal.open_if_needed(cx));
         }
+        cx.emit(DeskEvent::SyncDocks);
         cx.notify();
     }
 
@@ -71,49 +76,63 @@ impl Desk {
         self.link.fs_list(folder, String::new());
     }
 
-    pub(crate) fn refresh_tree(&mut self) {
+    pub(crate) fn refresh_tree(&mut self, cx: &mut Context<Self>) {
         let Some(folder) = self.active_folder().map(str::to_owned) else {
             return;
         };
         self.tree.children.remove("");
         self.tree.loading.remove("");
+        self.tree.sync_state(cx);
         self.link.fs_list(folder, String::new());
     }
 
-    pub(crate) fn pick_tree(&mut self, path: &str) {
+    pub(crate) fn open_tree_file(&mut self, path: &str) {
         let Some(folder) = self.active_folder().map(str::to_owned) else {
             return;
         };
-        let Some(row) = self.tree.rows().into_iter().find(|row| row.path == path) else {
-            return;
-        };
         self.tree.selected = Some(path.to_string());
-        if row.kind == FsEntryKind::Dir {
-            if !self.tree.expanded.insert(path.to_string()) {
-                self.tree.expanded.remove(path);
-                return;
-            }
-            if !self.tree.children.contains_key(path) {
-                self.tree.loading.insert(path.to_string());
-                self.link.fs_list(folder, path.to_string());
-            }
-            return;
-        }
         self.link.fs_read(folder, path.to_string());
     }
 
-    pub(super) fn on_listed(&mut self, root: String, path: String, entries: Vec<FsEntry>) {
+    pub(super) fn on_tree_event(&mut self, event: &TreeEvent, cx: &mut Context<Self>) {
+        match event {
+            TreeEvent::Expanded(id) => {
+                let path = id.to_string();
+                self.tree.expanded.insert(path.clone());
+                if !self.tree.children.contains_key(&path)
+                    && let Some(folder) = self.active_folder().map(str::to_owned)
+                {
+                    self.tree.loading.insert(path.clone());
+                    self.tree.sync_state(cx);
+                    self.link.fs_list(folder, path);
+                }
+            }
+            TreeEvent::Collapsed(id) => {
+                self.tree.expanded.remove(id.as_ref());
+            }
+        }
+    }
+
+    pub(super) fn on_listed(
+        &mut self,
+        root: String,
+        path: String,
+        entries: Vec<FsEntry>,
+        cx: &mut Context<Self>,
+    ) {
         if path.is_empty() && !root.is_empty() {
             if self.active_folder() != Some(root.as_str()) {
                 return;
             }
-            self.tree.root = root;
+            self.tree.set_root(root);
         }
         self.tree.apply_list(&path, entries);
+        self.tree.sync_state(cx);
     }
 
     pub(crate) fn close_code(&mut self, cx: &mut Context<Self>) {
         self.code_open = false;
+        cx.emit(DeskEvent::SyncDocks);
         cx.notify();
     }
 
@@ -177,6 +196,7 @@ impl Desk {
                     self.link.terminal_close(id.to_string());
                 }
                 self.terminal_open = false;
+                cx.emit(DeskEvent::SyncDocks);
             }
         }
     }

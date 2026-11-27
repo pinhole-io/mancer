@@ -1,28 +1,162 @@
 //! Desk actions for prompts, menus, targets, and side lists.
 
-use gpui::{Context, Entity, ScrollHandle, Window};
+use gpui::{AppContext as _, Context, Entity, Focusable as _, Window};
+use gpui_kit::component::combobox::ComboboxState;
+use gpui_kit::component::diff::DiffState;
+use gpui_kit::component::input::{InlineToken, InputState, TextareaState};
+use gpui_kit::component::message_scroller::MessageScrollerState;
+use gpui_kit::component::searchable_list::SearchableVec;
 use mancer_protocol::{
     AgentConfig, BotId, BotSummary, Decision, JobList, JobSave, JobStatus, OpenTarget, RequestId,
     ThreadRow, TurnSource, valid_host_folder, valid_job_target,
 };
 
-use crate::composer::Composer;
 use crate::mention::active_mention;
 use crate::session::Link;
 use crate::workspace::{CodeEditor, FileTree, TerminalView};
 
 use super::bot_builder::{BotBuilderFields, BotBuilderPane};
-use super::pane::{menu_hits, shown_levels};
-use super::schedule::{clock_from, kind_from, when_text};
-use super::settings::{Pane, Section, fill_field};
-use super::transcript::{ToolFace, clip_preview, composer_insert, has_conversation};
+use super::pane::shown_levels;
+use super::schedule::{
+    clock_from, every_choices, job_target_choices, kind_value, open_job_dialog, open_runs_dialog,
+    rate_choices, when_text, with_current,
+};
+use super::settings::Pane;
+use super::settings::Section;
+use super::transcript::{ToolFace, clip_preview, has_conversation};
 use super::*;
 
 impl Desk {
+    pub(super) fn build_for_window(link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 8)
+                .submit_on_enter(true)
+                .placeholder("Message...")
+        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
+        let model_combo = cx.new(|cx| {
+            ComboboxState::new(SearchableVec::new(Vec::new()), vec![], window, cx).searchable(true)
+        });
+        let thinking_combo = cx.new(|cx| {
+            ComboboxState::new(
+                string_choice_vec(&pane::shown_levels(&[])),
+                vec![],
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let job_fields = JobFields {
+            name: cx.new(|cx| InputState::new(window, cx).placeholder("name")),
+            project: cx.new(|cx| InputState::new(window, cx).placeholder("project")),
+            prompt: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(3, 8)
+                    .placeholder("prompt")
+            }),
+            time: cx.new(|cx| TimeFieldState::new(window, cx)),
+            target: cx.new(|cx| {
+                SelectState::new(
+                    choice_vec(schedule::job_target_choices(&[], &[])),
+                    Some(IndexPath::default()),
+                    window,
+                    cx,
+                )
+            }),
+            kind: cx.new(|cx| {
+                SelectState::new(
+                    choice_vec(schedule::kind_choices()),
+                    Some(IndexPath::default()),
+                    window,
+                    cx,
+                )
+            }),
+            every: cx.new(|cx| {
+                SelectState::new(
+                    choice_vec(schedule::every_choices()),
+                    Some(IndexPath::default()),
+                    window,
+                    cx,
+                )
+            }),
+            rate: cx.new(|cx| {
+                SelectState::new(
+                    choice_vec(schedule::rate_choices()),
+                    Some(IndexPath::default()),
+                    window,
+                    cx,
+                )
+            }),
+            catch_up: cx.new(|cx| {
+                SelectState::new(
+                    choice_vec(schedule::catch_choices()),
+                    Some(IndexPath::default()),
+                    window,
+                    cx,
+                )
+            }),
+            overlap: cx.new(|cx| {
+                SelectState::new(
+                    choice_vec(schedule::overlap_choices()),
+                    Some(IndexPath::default()),
+                    window,
+                    cx,
+                )
+            }),
+        };
+        let bot_fields = BotBuilderFields {
+            id: cx.new(|cx| InputState::new(window, cx).placeholder("bot-id (a-z, 0-9, -)")),
+            name: cx.new(|cx| InputState::new(window, cx).placeholder("Display name")),
+            role_prompt: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(4, 10)
+                    .placeholder("Role instructions (Enter for newline)")
+            }),
+            profile_id: cx.new(|cx| InputState::new(window, cx).placeholder("profile id (optional)")),
+            credential_aliases: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("credential aliases, comma-separated (optional)")
+            }),
+            project: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("/abs/host/project (optional)")
+            }),
+            model_combo: cx.new(|cx| {
+                ComboboxState::new(
+                    choice_vec(bot_builder::filtered_model_choices(&[], "", "")),
+                    vec![IndexPath::default()],
+                    window,
+                    cx,
+                )
+                .searchable(true)
+            }),
+            thinking_combo: cx.new(|cx| {
+                ComboboxState::new(
+                    choice_vec(bot_builder::thinking_choices(&[], "")),
+                    vec![IndexPath::default()],
+                    window,
+                    cx,
+                )
+            }),
+        };
+        Self::new(
+            composer,
+            search,
+            model_combo,
+            thinking_combo,
+            job_fields,
+            bot_fields,
+            link,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        composer: Entity<Composer>,
-        search: Entity<Composer>,
-        menu_search: Entity<Composer>,
+        composer: Entity<TextareaState>,
+        search: Entity<InputState>,
+        model_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
+        thinking_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
         job_fields: JobFields,
         bot_fields: BotBuilderFields,
         link: Link,
@@ -30,20 +164,25 @@ impl Desk {
     ) -> Self {
         let editor = cx.new(CodeEditor::new);
         let terminal = cx.new(TerminalView::new);
+        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx));
+        let tree = FileTree::new(cx);
         Self {
             composer,
             search,
-            menu_search,
-            menu_query: String::new(),
+            model_combo,
+            thinking_combo,
             schedule: SchedulePane {
                 job_fields,
                 job_form: None,
                 jobs: Vec::new(),
                 runs: Vec::new(),
-                runs_open: false,
             },
             link,
-            scroll: ScrollHandle::new(),
+            scroller,
+            reply_views: HashMap::new(),
+            scroller_target: None,
+            scroller_sigs: Vec::new(),
             preview: "New thread".to_string(),
             thread: ThreadPane {
                 default_project: None,
@@ -63,6 +202,8 @@ impl Desk {
             start_error: String::new(),
             roster: Vec::new(),
             drafts: Vec::new(),
+            drafts_dirty: false,
+            saving_agents: false,
             draft_seq: 0,
             open_ticket: 0,
             settings_error: String::new(),
@@ -77,8 +218,7 @@ impl Desk {
             thinking: String::new(),
             models: Vec::new(),
             levels: Vec::new(),
-            menu: Menu::Closed,
-            rail_width: 240.,
+            pickers_dirty: true,
             paths: Vec::new(),
             service: ServicePane {
                 services: Vec::new(),
@@ -90,6 +230,9 @@ impl Desk {
                 review_id: None,
                 review_diff: String::new(),
                 review_error: String::new(),
+                diff_state,
+                diff_synced_sig: 0,
+                diff_parse_error: None,
             },
             trace_open: false,
             path_query: None,
@@ -99,6 +242,7 @@ impl Desk {
             tool_open: None,
             open_tool: None,
             agent_open: None,
+            thinking_open: HashSet::new(),
             approvals: BTreeMap::new(),
             deciding: HashSet::new(),
             runs: HashMap::new(),
@@ -116,13 +260,50 @@ impl Desk {
             },
             code_open: false,
             terminal_open: false,
-            workspace_width: 640.,
-            tree_width: 220.,
-            terminal_height: 220.,
-            tree: FileTree::default(),
+            tree,
             editor,
             terminal,
+            guide: None,
         }
+    }
+
+    pub(super) fn sync_ui_states(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pickers_dirty {
+            self.pickers_dirty = false;
+            let mut models = self.models.clone();
+            if !self.model.is_empty() && !models.iter().any(|m| m == &self.model) {
+                models.insert(0, self.model.clone());
+            }
+            let current_model = self.model.clone();
+            self.model_combo.update(cx, |combo, cx| {
+                combo.set_items(string_choice_vec(&models), window, cx);
+                if current_model.is_empty() {
+                    combo.set_selected_values(&[], window, cx);
+                } else {
+                    combo.set_selected_values(&[current_model], window, cx);
+                }
+            });
+
+            let mut levels = shown_levels(&self.levels);
+            if !self.thinking.is_empty() && !levels.iter().any(|l| l == &self.thinking) {
+                levels.insert(0, self.thinking.clone());
+            }
+            let current_thinking = self.thinking.clone();
+            self.thinking_combo.update(cx, |combo, cx| {
+                combo.set_items(string_choice_vec(&levels), window, cx);
+                if current_thinking.is_empty() {
+                    combo.set_selected_values(&[], window, cx);
+                } else {
+                    combo.set_selected_values(&[current_thinking], window, cx);
+                }
+            });
+        }
+        if self.drafts_dirty {
+            self.drafts_dirty = false;
+            let roster = self.roster.clone();
+            self.fill_drafts(&roster, window, cx);
+        }
+        self.sync_bot_builder_states(window, cx);
     }
 
     pub(super) fn has_approval_for(&self, target: &TurnSource) -> bool {
@@ -131,19 +312,37 @@ impl Desk {
             .any(|req| req.source.as_turn_source().as_ref() == Some(target))
     }
 
+    fn bot_has_untracked_active_presence(&self, target: &TurnSource) -> bool {
+        let TurnSource::Bot { bot_id, .. } = target else {
+            return false;
+        };
+        let any_tracked_bot_run = self.runs.keys().any(|source| {
+            matches!(source, TurnSource::Bot { bot_id: id, .. } if id == bot_id)
+        });
+        if any_tracked_bot_run {
+            return false;
+        }
+        self.bots.iter().any(|bot| {
+            &bot.config.id == bot_id && super::bots::bot_is_running_presence(&bot.presence)
+        })
+    }
+
     pub(super) fn is_target_running(&self, target: &TurnSource) -> bool {
-        self.runs.contains_key(target) && !self.has_approval_for(target)
+        (self.runs.contains_key(target) || self.bot_has_untracked_active_presence(target))
+            && !self.has_approval_for(target)
     }
 
     pub(super) fn is_target_busy(&self, target: &TurnSource) -> bool {
-        self.runs.contains_key(target) || self.has_approval_for(target)
+        self.runs.contains_key(target)
+            || self.bot_has_untracked_active_presence(target)
+            || self.has_approval_for(target)
     }
 
     pub(super) fn is_current_running(&self) -> bool {
         self.thread
             .target
             .as_ref()
-            .is_some_and(|target| self.runs.contains_key(target))
+            .is_some_and(|target| self.is_target_running(target))
     }
 
     pub(super) fn is_current_busy(&self) -> bool {
@@ -225,7 +424,12 @@ impl Desk {
         }
     }
 
-    pub(super) fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+    pub(super) fn send_prompt(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_current_busy() {
             return;
         }
@@ -234,8 +438,10 @@ impl Desk {
             return;
         }
         let text = text.to_string();
-        self.composer.update(cx, |composer, cx| composer.clear(cx));
+        self.composer
+            .update(cx, |composer, cx| composer.set_value("", window, cx));
         self.mention = None;
+        self.path_query = None;
         self.paths.clear();
         self.lines.push(Entry::User(text.clone()));
         self.thread.chosen = true;
@@ -252,7 +458,6 @@ impl Desk {
             }
         }
         self.trim_lines();
-        self.menu = Menu::Closed;
         if let Some(target) = self.thread.target.clone()
             && !self.retargeting
         {
@@ -300,6 +505,7 @@ impl Desk {
                     agent_open: None,
                     parked: false,
                     seeded_from_history: true,
+                    received_chunk: true,
                 },
             );
         }
@@ -311,7 +517,7 @@ impl Desk {
         let Some(target) = self.thread.target.clone() else {
             return;
         };
-        if self.runs.contains_key(&target) {
+        if self.runs.contains_key(&target) || self.bot_has_untracked_active_presence(&target) {
             self.link.cancel(target);
         }
     }
@@ -376,25 +582,29 @@ impl Desk {
     }
 
     pub(super) fn insert_mark(&mut self, mark: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = Menu::Closed;
         let mark = mark.to_string();
-        self.composer
-            .update(cx, |composer, cx| composer.insert_mark(&mark, cx));
-        self.composer.read(cx).focus(window);
+        self.composer.update(cx, |composer, cx| {
+            composer.insert(&mark, window, cx);
+            composer.focus(window, cx);
+        });
     }
 
-    pub(super) fn send_draft(&mut self, cx: &mut Context<Self>) {
-        self.composer
-            .update(cx, |composer, cx| composer.submit_current(cx));
+    pub(super) fn send_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().to_string();
+        self.send_prompt(text, window, cx);
     }
 
-    pub(super) fn pick_path(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(mention) = self.mention.clone() else {
+    pub(super) fn pick_path(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mention) = self.mention.take() else {
             return;
         };
+        self.path_query = None;
+        self.paths.clear();
         self.composer.update(cx, |composer, cx| {
-            let (text, cursor) = composer_insert(composer, &mention, &path);
-            composer.apply_text(text, cursor, cx);
+            let token = InlineToken::new(path.clone(), format!("@{path}"));
+            let _ = composer.replace_range_with_token(mention.start..mention.end, token, window, cx);
+            composer.insert(" ", window, cx);
+            composer.focus(window, cx);
         });
     }
 
@@ -406,18 +616,10 @@ impl Desk {
         self.open_target(target, None);
     }
 
-    pub(super) fn show_run(
-        &mut self,
-        agent_spec: String,
-        thread: String,
-        name: String,
-        prompt: String,
-        response: String,
-        done: bool,
-    ) {
-        self.schedule.runs_open = false;
-        if !thread.is_empty() {
-            self.open_job_session(&agent_spec, &thread);
+    pub(super) fn show_run(&mut self, run: mancer_protocol::JobRun, cx: &mut Context<Self>) {
+        cx.emit(DeskEvent::CloseDialog);
+        if !run.thread.is_empty() {
+            self.open_job_session(&run.agent, &run.thread);
             return;
         }
         self.park_active_run();
@@ -427,18 +629,18 @@ impl Desk {
         self.tool_open = None;
         self.open_tool = None;
         self.agent_open = None;
-        self.preview = name;
+        self.preview = run.name;
         self.thread.target = None;
         self.thread.pending_target = None;
-        if !prompt.is_empty() {
-            self.lines.push(Entry::User(prompt));
+        if !run.message.is_empty() {
+            self.lines.push(Entry::User(run.message));
         }
-        if !done {
+        if !run.done {
             self.lines.push(Entry::Note("Running.".into()));
-        } else if response.is_empty() {
+        } else if run.response.is_empty() {
             self.lines.push(Entry::Note("No response.".into()));
         } else {
-            self.lines.push(Entry::Reply(response));
+            self.lines.push(Entry::Reply(run.response));
         }
     }
 
@@ -457,14 +659,12 @@ impl Desk {
             && self.thread.target.as_ref() == Some(turn_source)
             && !self.opening
         {
-            self.menu = Menu::Closed;
             self.pane = Pane::Chat;
             return;
         }
 
         self.park_active_run();
         self.remember_view();
-        self.menu = Menu::Closed;
         self.pane = Pane::Chat;
         self.thread.folder = resolved_folder.clone();
         self.thread.pending_target = Some(target.clone());
@@ -473,6 +673,7 @@ impl Desk {
             && self.runs.contains_key(&turn_source)
         {
             let seeded = self.restore_active_run(&turn_source);
+            self.pickers_dirty = true;
             self.sync_workspace_after_target_change();
             if seeded {
                 self.open_ticket = self.open_ticket.wrapping_add(1).max(1);
@@ -481,6 +682,7 @@ impl Desk {
             }
         } else {
             self.show_known_target(&target);
+            self.pickers_dirty = true;
             self.sync_workspace_after_target_change();
         }
 
@@ -592,6 +794,7 @@ impl Desk {
             self.thinking = seen.thinking.clone();
             self.thread.folder = seen.folder.clone();
             self.lines = seen.lines.clone();
+            self.pickers_dirty = true;
             return;
         }
         if let Some(row) = self
@@ -658,24 +861,10 @@ impl Desk {
         if self.is_target_busy(&target) {
             return;
         }
-        self.menu = Menu::Closed;
         self.link.delete(target);
     }
 
-    pub(super) fn start_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pane = Pane::Chat;
-        let choices = self.new_chat_choices();
-        if choices.len() <= 1 {
-            if let Some(only) = choices.into_iter().next() {
-                self.choose_new_chat(only);
-            }
-            return;
-        }
-        self.toggle_menu(Menu::Agents, window, cx);
-    }
-
     pub(super) fn choose_new_chat(&mut self, choice: NewChatChoice) {
-        self.menu = Menu::Closed;
         self.pane = Pane::Chat;
         if self.picking {
             return;
@@ -712,65 +901,9 @@ impl Desk {
         build_new_chat_choices(&self.roster, &self.bots)
     }
 
-    pub(super) fn filtered_new_chat_choices(&self) -> Vec<NewChatChoice> {
-        self.new_chat_choices()
-            .into_iter()
-            .filter(|choice| choice.matches_query(&self.menu_query))
-            .collect()
-    }
-
-    pub(super) fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
-        self.bot_builder.menu = super::bot_builder::BotMenu::Closed;
-        self.menu = if self.menu == menu {
-            Menu::Closed
-        } else {
-            menu
-        };
-        self.clear_menu_query(cx);
-        if self.menu == Menu::Closed || self.menu == Menu::Agents {
-            self.composer.read(cx).focus(window);
-            return;
-        }
-        if self.menu == Menu::Models
-            && let Some(target) = self.thread.target.clone()
-        {
+    pub(super) fn refresh_models_if_needed(&self) {
+        if let Some(target) = self.thread.target.clone() {
             self.link.models(target);
-        }
-        self.menu_search.read(cx).focus(window);
-    }
-
-    pub(super) fn clear_menu_query(&mut self, cx: &mut Context<Self>) {
-        self.menu_query.clear();
-        self.menu_search.update(cx, |field, cx| field.clear(cx));
-    }
-
-    pub(super) fn pick_menu_match(&mut self, cx: &mut Context<Self>) {
-        if self.pick_bot_menu_match() {
-            self.clear_menu_query(cx);
-            cx.notify();
-            return;
-        }
-        match self.menu {
-            Menu::Agents => {
-                if let Some(first) = self.filtered_new_chat_choices().into_iter().next() {
-                    self.choose_new_chat(first);
-                    self.clear_menu_query(cx);
-                }
-            }
-            Menu::Models => {
-                if let Some(first) = menu_hits(&self.models, &self.menu_query).into_iter().next() {
-                    self.choose_model(first);
-                    self.clear_menu_query(cx);
-                }
-            }
-            Menu::Thinking => {
-                let levels = shown_levels(&self.levels);
-                if let Some(first) = menu_hits(&levels, &self.menu_query).into_iter().next() {
-                    self.choose_thinking(first);
-                    self.clear_menu_query(cx);
-                }
-            }
-            Menu::Closed => {}
         }
     }
 
@@ -779,10 +912,11 @@ impl Desk {
             return;
         };
         if self.is_target_busy(&target) {
+            self.pickers_dirty = true;
             return;
         }
         self.model = model.clone();
-        self.menu = Menu::Closed;
+        self.pickers_dirty = true;
         self.link.set_model(target, model);
     }
 
@@ -791,9 +925,11 @@ impl Desk {
             return;
         };
         if self.is_target_busy(&target) {
+            self.pickers_dirty = true;
             return;
         }
-        self.menu = Menu::Closed;
+        self.thinking = level.clone();
+        self.pickers_dirty = true;
         self.link.set_thinking(target, level);
     }
 
@@ -831,7 +967,7 @@ impl Desk {
         self.link.service_restart(id);
     }
 
-    pub(super) fn show_review(&mut self, id: String) {
+    pub(super) fn show_review(&mut self, id: String, cx: &mut Context<Self>) {
         if self.review.review_id.as_deref() == Some(id.as_str()) {
             self.review.review_id = None;
             self.review.review_diff.clear();
@@ -845,6 +981,7 @@ impl Desk {
         self.review.review_diff.clear();
         self.review.review_error.clear();
         self.link.review_diff(folder, id);
+        cx.emit(DeskEvent::OpenDiff);
     }
 
     pub(super) fn accept_review(&mut self, id: String) {
@@ -866,13 +1003,9 @@ impl Desk {
         self.schedule.runs = list.runs;
     }
 
-    pub(super) fn open_runs(&mut self) {
+    pub(super) fn open_runs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.schedule.job_form = None;
-        self.schedule.runs_open = true;
-    }
-
-    pub(super) fn close_runs(&mut self) {
-        self.schedule.runs_open = false;
+        open_runs_dialog(cx.entity(), window, cx);
     }
 
     pub(super) fn run_job(&mut self, id: String) {
@@ -893,7 +1026,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.schedule.runs_open = false;
         let previous = job.map(|job| job.id.clone()).unwrap_or_default();
         let clock = clock_from(job.map(|job| job.when.as_str()).unwrap_or("daily 08:00"));
         let catch_up = job
@@ -918,19 +1050,59 @@ impl Desk {
             .map(str::to_owned)
             .or_else(|| self.thread.default_project.clone())
             .unwrap_or_default();
+        let project_text = job
+            .map(|job| job.project.clone())
+            .unwrap_or(default_project);
+        let prompt_text = job.map(|job| job.prompt.clone()).unwrap_or_default();
 
-        fill_field(&self.schedule.job_fields.name, previous.clone(), cx);
-        fill_field(
-            &self.schedule.job_fields.project,
-            job.map(|job| job.project.clone())
-                .unwrap_or(default_project),
-            cx,
-        );
-        fill_field(
-            &self.schedule.job_fields.prompt,
-            job.map(|job| job.prompt.clone()).unwrap_or_default(),
-            cx,
-        );
+        self.schedule
+            .job_fields
+            .name
+            .update(cx, |s, cx| s.set_value(previous.clone(), window, cx));
+        self.schedule
+            .job_fields
+            .project
+            .update(cx, |s, cx| s.set_value(project_text, window, cx));
+        self.schedule
+            .job_fields
+            .prompt
+            .update(cx, |s, cx| s.set_value(prompt_text, window, cx));
+        if let Ok(time) =
+            jiff::civil::Time::new(clock.hour as i8, clock.minute as i8, 0, 0)
+        {
+            self.schedule
+                .job_fields
+                .time
+                .update(cx, |s, cx| s.set_time(time, window, cx));
+        }
+
+        let target_items = with_current(job_target_choices(&self.roster, &self.bots), &agent);
+        let every_items = with_current(every_choices(), &clock.every);
+        let rate_items = with_current(rate_choices(), &rate);
+        let kind_str = kind_value(clock.kind).to_string();
+
+        self.schedule.job_fields.target.update(cx, |s, cx| {
+            s.set_items(choice_vec(target_items), window, cx);
+            s.set_selected_value(&agent, window, cx);
+        });
+        self.schedule.job_fields.kind.update(cx, |s, cx| {
+            s.set_selected_value(&kind_str, window, cx);
+        });
+        self.schedule.job_fields.every.update(cx, |s, cx| {
+            s.set_items(choice_vec(every_items), window, cx);
+            s.set_selected_value(&clock.every, window, cx);
+        });
+        self.schedule.job_fields.rate.update(cx, |s, cx| {
+            s.set_items(choice_vec(rate_items), window, cx);
+            s.set_selected_value(&rate, window, cx);
+        });
+        self.schedule.job_fields.catch_up.update(cx, |s, cx| {
+            s.set_selected_value(&catch_up, window, cx);
+        });
+        self.schedule.job_fields.overlap.update(cx, |s, cx| {
+            s.set_selected_value(&overlap, window, cx);
+        });
+
         self.schedule.job_form = Some(JobForm {
             previous,
             kind: clock.kind,
@@ -942,70 +1114,18 @@ impl Desk {
             overlap,
             agent,
             worktree,
-            menu: JobMenu::Closed,
         });
-        self.schedule.job_fields.name.read(cx).focus(window);
-    }
-
-    pub(super) fn close_job_form(&mut self) {
-        self.schedule.job_form = None;
-    }
-
-    pub(super) fn toggle_job_menu(&mut self, menu: JobMenu) {
-        let opened = {
-            let Some(form) = self.schedule.job_form.as_mut() else {
-                return;
-            };
-            form.menu = if form.menu == menu {
-                JobMenu::Closed
-            } else {
-                menu
-            };
-            if form.menu == JobMenu::Time {
-                Some((usize::from(form.hour), usize::from(form.minute)))
-            } else {
-                None
-            }
-        };
-        if let Some((hour, minute)) = opened {
-            self.schedule.job_fields.hour_scroll.scroll_to_item(hour);
-            self.schedule
-                .job_fields
-                .minute_scroll
-                .scroll_to_item(minute);
-        }
-    }
-
-    pub(super) fn pick_menu(&mut self, menu: JobMenu, value: String) {
-        let Some(form) = self.schedule.job_form.as_mut() else {
-            return;
-        };
-        match menu {
-            JobMenu::Kind => form.kind = kind_from(&value),
-            JobMenu::Every => form.every = value,
-            JobMenu::Rate => form.rate = value,
-            JobMenu::CatchUp => form.catch_up = value,
-            JobMenu::Overlap => form.overlap = value,
-            JobMenu::Target => form.agent = value,
-            JobMenu::Closed | JobMenu::Time => {}
-        }
-        form.menu = JobMenu::Closed;
+        open_job_dialog(cx.entity(), window, cx);
+        self.schedule
+            .job_fields
+            .name
+            .focus_handle(cx)
+            .focus(window, cx);
     }
 
     pub(super) fn toggle_job_worktree(&mut self) {
         if let Some(form) = self.schedule.job_form.as_mut() {
             form.worktree = !form.worktree;
-        }
-    }
-
-    pub(super) fn set_clock(&mut self, hour: bool, value: u8) {
-        let Some(form) = self.schedule.job_form.as_mut() else {
-            return;
-        };
-        if hour {
-            form.hour = value.min(23);
-        } else {
-            form.minute = value.min(59);
         }
     }
 
@@ -1019,7 +1139,7 @@ impl Desk {
                 .job_fields
                 .name
                 .read(cx)
-                .text()
+                .value()
                 .trim()
                 .to_string(),
             when: when_text(&form),
@@ -1031,7 +1151,7 @@ impl Desk {
                 .job_fields
                 .prompt
                 .read(cx)
-                .text()
+                .value()
                 .trim()
                 .to_string(),
             project: self
@@ -1039,7 +1159,7 @@ impl Desk {
                 .job_fields
                 .project
                 .read(cx)
-                .text()
+                .value()
                 .trim()
                 .to_string(),
             agent: form.agent,
@@ -1291,14 +1411,6 @@ mod tests {
             },
             presence: BotPresence::Idle,
         })
-    }
-
-    #[test]
-    fn the_work_mark_steps_through_three_frames() {
-        assert_eq!(crate::style::work_size(0), 3.);
-        assert_eq!(crate::style::work_size(1), 5.);
-        assert_eq!(crate::style::work_size(2), 7.);
-        assert_eq!(crate::style::work_size(3), 3.);
     }
 
     #[test]

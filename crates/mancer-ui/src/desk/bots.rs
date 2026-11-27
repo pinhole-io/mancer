@@ -3,13 +3,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::{AnyElement, Context, Div, MouseButton, SharedString, div, prelude::*, px};
+use gpui_kit::assets::IconName as AssetIcon;
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::badge::Badge;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use mancer_protocol::{
     BotId, BotPresence, BotSummary, BotVmMode, Decision, LiveViewOpened, OpenTarget,
     PermissionRequest, RequestId, RequestSource, TurnSource,
 };
 
 use crate::session::safe_browser_url;
-use crate::style::{self, Tone};
 
 use super::settings::Pane;
 use super::transcript::describe;
@@ -106,35 +112,51 @@ pub(super) fn active_bot_view_url(
         .map(|opened| opened.view_url.clone())
 }
 
-pub(super) fn presence_icon(presence: &BotPresence, running_turn: bool, phase: u8) -> AnyElement {
-    if running_turn || matches!(presence, BotPresence::Working | BotPresence::BootingVm) {
-        let diameter = style::work_size(phase);
-        return div()
-            .flex_none()
-            .w(px(12.))
-            .h(px(12.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w(px(diameter))
-                    .h(px(diameter))
-                    .rounded_full()
-                    .bg(style::focus_border()),
-            )
-            .into_any_element();
-    }
-    let mapped = match presence {
-        BotPresence::Idle => "stopped",
-        BotPresence::BootingVm => "starting",
-        BotPresence::Working => "running",
-        BotPresence::WaitingApproval => "unhealthy",
-        BotPresence::HumanTakeover { .. } => "backing_off",
-        BotPresence::Sleeping { .. } => "starting",
-        BotPresence::Failed { .. } => "failed",
-    };
-    style::status_icon(mapped)
+pub(super) fn presence_icon(
+    presence: &BotPresence,
+    running_turn: bool,
+    cx: &gpui::App,
+) -> AnyElement {
+    let inner: AnyElement =
+        if running_turn || matches!(presence, BotPresence::Working | BotPresence::BootingVm) {
+            Spinner::new().xsmall().color(cx.theme().ring).into_any_element()
+        } else {
+            match presence {
+                BotPresence::Idle => Icon::new(IconName::Square)
+                    .xsmall()
+                    .text_color(cx.theme().muted_foreground)
+                    .into_any_element(),
+                BotPresence::WaitingApproval => Icon::new(IconName::TriangleAlert)
+                    .xsmall()
+                    .text_color(cx.theme().warning)
+                    .into_any_element(),
+                BotPresence::HumanTakeover { .. } => Icon::new(IconName::User)
+                    .xsmall()
+                    .text_color(cx.theme().danger_foreground)
+                    .into_any_element(),
+                BotPresence::Sleeping { .. } => Icon::new(IconName::Moon)
+                    .xsmall()
+                    .text_color(cx.theme().muted_foreground)
+                    .into_any_element(),
+                BotPresence::Failed { .. } => Icon::new(IconName::CircleX)
+                    .xsmall()
+                    .text_color(cx.theme().danger_foreground)
+                    .into_any_element(),
+                BotPresence::BootingVm | BotPresence::Working => {
+                    Spinner::new().xsmall().color(cx.theme().ring).into_any_element()
+                }
+            }
+        };
+
+    div()
+        .flex_none()
+        .w(px(14.))
+        .h(px(14.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(inner)
+        .into_any_element()
 }
 
 pub(super) fn bot_needs_attention(
@@ -224,42 +246,33 @@ pub(super) fn chief_rail_row(
     attention: bool,
 ) -> impl IntoElement + use<> {
     let rest = if selected {
-        style::selected()
+        cx.theme().list_active
     } else {
-        style::rail()
+        cx.theme().background
     };
     let hover = if selected {
-        style::selected_hover()
+        cx.theme().list_active
     } else {
-        style::row_hover()
-    };
-    let pressed = if selected {
-        style::selected_pressed()
-    } else {
-        style::row_pressed()
+        cx.theme().list_hover
     };
     let edge = if selected {
-        style::focus_border()
+        cx.theme().ring
     } else {
-        style::rail()
+        cx.theme().background
     };
-    let mut row = div()
+
+    let mut row = h_flex()
         .id("rail-chief")
         .w_full()
-        .h(style::bar())
-        .min_h(style::bar())
-        .max_h(style::bar())
-        .flex()
+        .h_full()
         .items_center()
         .gap_2()
-        .pl_3()
-        .pr_3()
-        .border_l(px(2.))
+        .px_3()
+        .border_l_2()
         .border_color(edge)
         .bg(rest)
         .cursor_pointer()
         .hover(move |item| item.bg(hover))
-        .active(move |item| item.bg(pressed))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|desk, _, _, cx| {
@@ -267,43 +280,40 @@ pub(super) fn chief_rail_row(
                 cx.notify();
             }),
         );
-    if let Some(phase) = working {
-        let diameter = style::work_size(phase);
-        row = row.child(
-            div()
-                .flex_none()
-                .w(px(12.))
-                .h(px(12.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(diameter))
-                        .h(px(diameter))
-                        .rounded_full()
-                        .bg(style::focus_border()),
-                ),
-        );
+
+    if working.is_some() {
+        row = row.child(Spinner::new().xsmall().color(cx.theme().ring));
     }
+
     row = row.child(
-        style::line_ink("Chief")
+        div()
             .flex_1()
             .min_w(px(0.))
             .text_sm()
-            .text_color(style::text())
-            .truncate(),
+            .text_color(cx.theme().foreground)
+            .truncate()
+            .child("Chief"),
     );
+
     if attention {
-        row = row.child(attention_pill("approval"));
+        row = row.child(Tag::danger().xsmall().child("approval"));
     } else {
-        row = row.child(style::meta("coordinator"));
+        row = row.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("coordinator"),
+        );
     }
+
     div()
         .w_full()
         .flex_shrink_0()
+        .h(px(36.))
+        .min_h(px(36.))
+        .max_h(px(36.))
         .border_b_1()
-        .border_color(style::border())
+        .border_color(cx.theme().border)
         .child(row)
 }
 
@@ -315,41 +325,52 @@ pub(super) fn bots_rail_pane(
     approvals: &BTreeMap<ApprovalKey, PermissionRequest>,
     takeovers: &BTreeMap<BotId, TakeoverState>,
     runs: &HashMap<TurnSource, ActiveRun>,
-    phase: u8,
+    _phase: u8,
 ) -> impl IntoElement + use<> {
-    let mut block = div()
+    let mut block = v_flex()
         .id("rail-bots")
         .flex_shrink_0()
         .max_h(px(220.))
         .overflow_y_scroll()
-        .flex()
-        .flex_col()
         .gap_1()
         .px_2()
         .py_2()
         .border_b_1()
-        .border_color(style::border())
+        .border_color(cx.theme().border)
         .child(
-            div()
+            h_flex()
                 .w_full()
-                .flex()
                 .items_center()
                 .justify_between()
                 .px_1()
-                .child(style::meta("Bots"))
-                .child(style::mark_button(
-                    "bot-new",
-                    "+",
-                    false,
-                    cx.listener(|desk, _, _, cx| {
-                        desk.open_bot_builder_new(cx);
-                        cx.notify();
-                    }),
-                )),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Bots"),
+                )
+                .child(
+                    Button::new("bot-new")
+                        .icon(IconName::Plus)
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(|desk, _, window, cx| {
+                            desk.open_bot_builder_new(window, cx);
+                            cx.notify();
+                        })),
+                ),
         );
+
     if bots.is_empty() {
-        return block.child(div().px_1().child(style::meta("No bots configured.")));
+        return block.child(
+            div()
+                .px_1()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("No bots configured."),
+        );
     }
+
     for bot in bots {
         let bot_id = bot.config.id.clone();
         let selected = active_bot == Some(&bot_id);
@@ -375,27 +396,26 @@ pub(super) fn bots_rail_pane(
         let release_id = bot_id.clone();
 
         let top_bg = if selected {
-            style::selected()
+            cx.theme().list_active
         } else {
-            style::rail()
+            cx.theme().background
         };
         let top_hover = if selected {
-            style::selected_hover()
+            cx.theme().list_active
         } else {
-            style::row_hover()
+            cx.theme().list_hover
         };
 
-        let mut head = div()
+        let mut head = h_flex()
             .id(SharedString::from(format!("bot-open-{bot_id}")))
             .w_full()
             .min_w(px(0.))
             .px_2()
             .py_1()
-            .rounded(px(6.))
+            .rounded(cx.theme().radius)
             .bg(top_bg)
             .cursor_pointer()
             .hover(move |row| row.bg(top_hover))
-            .flex()
             .items_center()
             .gap_1()
             .on_mouse_down(
@@ -405,95 +425,109 @@ pub(super) fn bots_rail_pane(
                     cx.notify();
                 }),
             )
-            .child(presence_icon(&bot.presence, running_turn, phase))
+            .child(presence_icon(&bot.presence, running_turn, cx))
             .child(
-                style::line_ink(display_name)
+                div()
                     .flex_1()
                     .min_w(px(0.))
                     .text_xs()
-                    .text_color(style::text())
-                    .truncate(),
+                    .text_color(cx.theme().foreground)
+                    .truncate()
+                    .child(display_name),
             )
-            .child(mode_pill(mode_label));
+            .child(Tag::secondary().xsmall().child(mode_label));
+
         if attention {
-            head = head.child(attention_pill(state_label));
+            head = head.child(
+                Badge::new()
+                    .dot()
+                    .color(cx.theme().danger)
+                    .child(Tag::danger().xsmall().child(state_label)),
+            );
         } else {
-            head = head.child(style::meta(state_label));
+            head = head.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(state_label),
+            );
         }
 
-        let mut actions = div()
+        let mut actions = h_flex()
             .w_full()
             .pl_4()
             .pr_1()
-            .flex()
             .flex_wrap()
             .items_center()
             .gap_1();
         if is_active {
-            actions = actions.child(style::text_line(
-                SharedString::from(format!("bot-pause-{bot_id}")),
-                "Pause".into(),
-                cx.listener(move |desk, _, _, cx| {
-                    desk.pause_bot(wake_id.clone());
-                    cx.notify();
-                }),
-            ));
+            actions = actions.child(
+                Button::new(SharedString::from(format!("bot-pause-{bot_id}")))
+                    .label("Pause")
+                    .xsmall()
+                    .ghost()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.pause_bot(wake_id.clone());
+                        cx.notify();
+                    })),
+            );
         } else {
-            actions = actions.child(style::text_line(
-                SharedString::from(format!("bot-wake-{bot_id}")),
-                "Wake".into(),
-                cx.listener(move |desk, _, _, cx| {
-                    desk.wake_bot(wake_id.clone(), None);
-                    cx.notify();
-                }),
-            ));
+            actions = actions.child(
+                Button::new(SharedString::from(format!("bot-wake-{bot_id}")))
+                    .label("Wake")
+                    .xsmall()
+                    .ghost()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.wake_bot(wake_id.clone(), None);
+                        cx.notify();
+                    })),
+            );
         }
-        actions = actions.child(style::text_line(
-            SharedString::from(format!("bot-watch-{bot_id}")),
-            "Watch".into(),
-            cx.listener(move |desk, _, _, cx| {
-                desk.watch_bot(watch_id.clone());
-                cx.notify();
-            }),
-        ));
-        if in_takeover {
-            actions = actions.child(style::text_line(
-                SharedString::from(format!("bot-handback-{bot_id}")),
-                "Hand Back".into(),
-                cx.listener(move |desk, _, _, cx| {
-                    desk.release_bot_takeover(release_id.clone());
+        actions = actions.child(
+            Button::new(SharedString::from(format!("bot-watch-{bot_id}")))
+                .label("Watch")
+                .xsmall()
+                .ghost()
+                .on_click(cx.listener(move |desk, _, _, cx| {
+                    desk.watch_bot(watch_id.clone());
                     cx.notify();
-                }),
-            ));
-        } else {
-            actions = actions.child(style::text_line(
-                SharedString::from(format!("bot-takeover-{bot_id}")),
-                "Take Over".into(),
-                cx.listener(move |desk, _, _, cx| {
-                    desk.take_over_bot(take_id.clone());
-                    cx.notify();
-                }),
-            ));
-        }
-        actions = actions.child(style::mark_button(
-            SharedString::from(format!("bot-edit-{bot_id}")),
-            "✎",
-            false,
-            cx.listener(move |desk, _, _, cx| {
-                desk.open_bot_builder_for(&edit_id, cx);
-                cx.notify();
-            }),
-        ));
-
-        block = block.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(head)
-                .child(actions),
+                })),
         );
+        if in_takeover {
+            actions = actions.child(
+                Button::new(SharedString::from(format!("bot-handback-{bot_id}")))
+                    .label("Hand Back")
+                    .xsmall()
+                    .success()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.release_bot_takeover(release_id.clone());
+                        cx.notify();
+                    })),
+            );
+        } else {
+            actions = actions.child(
+                Button::new(SharedString::from(format!("bot-takeover-{bot_id}")))
+                    .label("Take Over")
+                    .xsmall()
+                    .ghost()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.take_over_bot(take_id.clone());
+                        cx.notify();
+                    })),
+            );
+        }
+        actions = actions.child(
+            Button::new(SharedString::from(format!("bot-edit-{bot_id}")))
+                .icon(Icon::from(AssetIcon::Pencil))
+                .xsmall()
+                .ghost()
+                .on_click(cx.listener(move |desk, _, window, cx| {
+                    desk.open_bot_builder_for(&edit_id, window, cx);
+                    cx.notify();
+                })),
+        );
+
+        block = block.child(v_flex().w_full().gap_0p5().child(head).child(actions));
     }
     block
 }
@@ -506,7 +540,6 @@ pub(super) fn bot_header_bar(
     takeovers: &BTreeMap<BotId, TakeoverState>,
     live_views: &BTreeMap<BotId, LiveViewOpened>,
     running_turn: bool,
-    phase: u8,
 ) -> Div {
     let name = bot
         .map(|summary| {
@@ -535,34 +568,35 @@ pub(super) fn bot_header_bar(
     let view_url = active_bot_view_url(bot_id, bot, takeovers, live_views);
 
     let icon = match presence {
-        Some(state) => presence_icon(state, running_turn, phase),
-        None => presence_icon(&BotPresence::Idle, running_turn, phase),
+        Some(state) => presence_icon(state, running_turn, cx),
+        None => presence_icon(&BotPresence::Idle, running_turn, cx),
     };
 
-    let mut left = div()
+    let mut left = h_flex()
         .flex_1()
         .min_w(px(0.))
-        .flex()
         .items_center()
         .gap_2()
         .child(icon)
         .child(
-            style::line_ink(SharedString::from(name))
+            div()
                 .text_xs()
-                .text_color(style::text())
-                .flex_shrink_0(),
+                .text_color(cx.theme().foreground)
+                .flex_shrink_0()
+                .child(SharedString::from(name)),
         )
-        .child(mode_pill(mode_text))
+        .child(Tag::secondary().xsmall().child(mode_text))
         .child(
-            style::line_ink(status_text)
+            div()
                 .text_xs()
                 .text_color(if in_takeover {
-                    style::danger()
+                    cx.theme().danger_foreground
                 } else {
-                    style::muted()
+                    cx.theme().muted_foreground
                 })
                 .min_w(px(0.))
-                .truncate(),
+                .truncate()
+                .child(status_text),
         );
 
     if let Some(url) = view_url {
@@ -573,18 +607,24 @@ pub(super) fn bot_header_bar(
                     .id("bot-live-url")
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(style::focus_border())
+                    .text_color(cx.theme().link)
                     .underline()
                     .min_w(px(0.))
                     .truncate()
-                    .hover(|mark| mark.text_color(style::text()))
+                    .hover(|mark| mark.text_color(cx.theme().foreground))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         cx.open_url(&clean_url);
                     })
-                    .child(style::line_ink(label).truncate()),
+                    .child(label),
             );
         } else {
-            left = left.child(style::meta(label).truncate());
+            left = left.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .truncate()
+                    .child(label),
+            );
         }
     }
 
@@ -593,68 +633,72 @@ pub(super) fn bot_header_bar(
     let take_id = bot_id.clone();
     let release_id = bot_id.clone();
 
-    let mut right = div().flex_none().flex().items_center().gap_1();
+    let mut right = h_flex().flex_none().items_center().gap_1();
     if is_active {
-        right = right.child(style::button(
-            "bot-bar-pause",
-            "Pause",
-            Tone::Ghost,
-            cx.listener(move |desk, _, _, cx| {
-                desk.pause_bot(wake_id.clone());
-                cx.notify();
-            }),
-        ));
+        right = right.child(
+            Button::new("bot-bar-pause")
+                .label("Pause")
+                .xsmall()
+                .ghost()
+                .on_click(cx.listener(move |desk, _, _, cx| {
+                    desk.pause_bot(wake_id.clone());
+                    cx.notify();
+                })),
+        );
     } else {
-        right = right.child(style::button(
-            "bot-bar-wake",
-            "Wake",
-            Tone::Ghost,
-            cx.listener(move |desk, _, _, cx| {
-                desk.wake_bot(wake_id.clone(), None);
-                cx.notify();
-            }),
-        ));
+        right = right.child(
+            Button::new("bot-bar-wake")
+                .label("Wake")
+                .xsmall()
+                .ghost()
+                .on_click(cx.listener(move |desk, _, _, cx| {
+                    desk.wake_bot(wake_id.clone(), None);
+                    cx.notify();
+                })),
+        );
     }
     right = right
-        .child(style::button(
-            "bot-bar-watch",
-            "Watch VM",
-            Tone::Ghost,
-            cx.listener(move |desk, _, _, cx| {
-                desk.watch_bot(watch_id.clone());
-                cx.notify();
-            }),
-        ))
-        .child(style::button(
-            "bot-bar-takeover",
-            "Take Over",
-            Tone::Ghost,
-            cx.listener(move |desk, _, _, cx| {
-                desk.take_over_bot(take_id.clone());
-                cx.notify();
-            }),
-        ));
+        .child(
+            Button::new("bot-bar-watch")
+                .label("Watch VM")
+                .xsmall()
+                .ghost()
+                .on_click(cx.listener(move |desk, _, _, cx| {
+                    desk.watch_bot(watch_id.clone());
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new("bot-bar-takeover")
+                .label("Take Over")
+                .xsmall()
+                .ghost()
+                .on_click(cx.listener(move |desk, _, _, cx| {
+                    desk.take_over_bot(take_id.clone());
+                    cx.notify();
+                })),
+        );
     if in_takeover {
-        right = right.child(style::button(
-            "bot-bar-handback",
-            "Hand Back to Bot",
-            Tone::Allow,
-            cx.listener(move |desk, _, _, cx| {
-                desk.release_bot_takeover(release_id.clone());
-                cx.notify();
-            }),
-        ));
+        right = right.child(
+            Button::new("bot-bar-handback")
+                .label("Hand Back to Bot")
+                .xsmall()
+                .success()
+                .on_click(cx.listener(move |desk, _, _, cx| {
+                    desk.release_bot_takeover(release_id.clone());
+                    cx.notify();
+                })),
+        );
     }
 
-    div()
+    h_flex()
         .w_full()
         .flex_shrink_0()
         .px_3()
         .py_1()
         .border_b_1()
-        .border_color(style::border())
-        .bg(style::raised())
-        .flex()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().secondary)
         .items_center()
         .justify_between()
         .gap_2()
@@ -669,7 +713,7 @@ pub(super) fn focused_approval_cards(
     deciding: &HashSet<RequestId>,
     bots: &[BotSummary],
 ) -> Div {
-    let mut stack = div().w_full().flex().flex_col().gap_2();
+    let mut stack = v_flex().w_full().gap_2();
     for request in requests {
         let req_id = request.id.clone();
         let busy = deciding.contains(&req_id);
@@ -683,45 +727,67 @@ pub(super) fn focused_approval_cards(
         let deny_id = req_id.clone();
         let key = req_id.as_str();
 
-        let mut card = style::notice().child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .child(style::line_ink(label).whitespace_normal()),
-        );
+        let mut actions = h_flex().items_center().justify_end().gap_2();
         if busy {
-            card = card.child(style::meta("Sending..."));
+            actions = actions.child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(Spinner::new().xsmall())
+                    .child("Sending..."),
+            );
         } else {
-            card = card.child(style::button(
-                SharedString::from(format!("allow-{key}")),
-                "Allow",
-                Tone::Allow,
-                cx.listener(move |desk, _, _, cx| {
-                    desk.choose_approval(allow_id.clone(), Decision::Allow);
-                    cx.notify();
-                }),
-            ));
-            if approval_allows_always(request) {
-                card = card.child(style::button(
-                    SharedString::from(format!("allow-always-{key}")),
-                    "Allow Always",
-                    Tone::Primary,
-                    cx.listener(move |desk, _, _, cx| {
-                        desk.choose_approval(always_id.clone(), Decision::AllowAlways);
+            actions = actions.child(
+                Button::new(SharedString::from(format!("allow-{key}")))
+                    .label("Allow")
+                    .xsmall()
+                    .success()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.choose_approval(allow_id.clone(), Decision::Allow);
                         cx.notify();
-                    }),
-                ));
+                    })),
+            );
+            if approval_allows_always(request) {
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("allow-always-{key}")))
+                        .label("Allow Always")
+                        .xsmall()
+                        .primary()
+                        .on_click(cx.listener(move |desk, _, _, cx| {
+                            desk.choose_approval(always_id.clone(), Decision::AllowAlways);
+                            cx.notify();
+                        })),
+                );
             }
-            card = card.child(style::button(
-                SharedString::from(format!("deny-{key}")),
-                "Deny",
-                Tone::Deny,
-                cx.listener(move |desk, _, _, cx| {
-                    desk.choose_approval(deny_id.clone(), Decision::Deny);
-                    cx.notify();
-                }),
-            ));
+            actions = actions.child(
+                Button::new(SharedString::from(format!("deny-{key}")))
+                    .label("Deny")
+                    .xsmall()
+                    .danger()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.choose_approval(deny_id.clone(), Decision::Deny);
+                        cx.notify();
+                    })),
+            );
         }
+
+        let card = v_flex()
+            .w_full()
+            .gap_2()
+            .p_2()
+            .rounded(cx.theme().radius_lg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .child(
+                Alert::warning(SharedString::from(format!("approval-alert-{key}")), label)
+                    .banner()
+                    .small(),
+            )
+            .child(actions);
+
         stack = stack.child(card);
     }
     stack
@@ -734,7 +800,7 @@ pub(super) fn background_attention_banners(
     takeovers: &[TakeoverState],
     bots: &[BotSummary],
 ) -> Div {
-    let mut stack = div().w_full().flex().flex_col().gap_2();
+    let mut stack = v_flex().w_full().gap_2();
     for takeover in takeovers {
         let bot_id = takeover.bot_id.clone();
         let open_bot_id = bot_id.clone();
@@ -755,49 +821,70 @@ pub(super) fn background_attention_banners(
         } else {
             format!("{bot_name} takeover: {}", takeover.reason.trim()).into()
         };
-        let mut row = style::notice().child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(style::alarm(summary))
-                .children((!takeover.view_url.is_empty()).then(|| {
-                    let url_text: SharedString = takeover.view_url.clone().into();
-                    style::meta(url_text)
-                })),
-        );
+
+        let mut actions = h_flex().items_center().justify_end().gap_1p5();
         if let Some(clean_url) = safe_browser_url(&takeover.view_url) {
-            row = row.child(style::button(
-                SharedString::from(format!("banner-view-{bot_id}")),
-                "Open View",
-                Tone::Ghost,
-                move |_, _, cx| {
-                    cx.open_url(&clean_url);
-                },
-            ));
+            actions = actions.child(
+                Button::new(SharedString::from(format!("banner-view-{bot_id}")))
+                    .label("Open View")
+                    .xsmall()
+                    .ghost()
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&clean_url);
+                    }),
+            );
         }
-        row = row
-            .child(style::button(
-                SharedString::from(format!("banner-open-bot-{bot_id}")),
-                "Open Bot",
-                Tone::Ghost,
-                cx.listener(move |desk, _, _, cx| {
-                    desk.open_bot(open_bot_id.clone());
-                    cx.notify();
-                }),
-            ))
-            .child(style::button(
-                SharedString::from(format!("banner-handback-{bot_id}")),
-                "Hand Back",
-                Tone::Allow,
-                cx.listener(move |desk, _, _, cx| {
-                    desk.release_bot_takeover(handback_bot_id.clone());
-                    cx.notify();
-                }),
-            ));
-        stack = stack.child(row);
+        actions = actions
+            .child(
+                Button::new(SharedString::from(format!("banner-open-bot-{bot_id}")))
+                    .label("Open Bot")
+                    .xsmall()
+                    .ghost()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.open_bot(open_bot_id.clone());
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("banner-handback-{bot_id}")))
+                    .label("Hand Back")
+                    .xsmall()
+                    .success()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.release_bot_takeover(handback_bot_id.clone());
+                        cx.notify();
+                    })),
+            );
+
+        let card = v_flex()
+            .w_full()
+            .gap_1p5()
+            .p_2()
+            .rounded(cx.theme().radius_lg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .child(
+                Alert::error(
+                    SharedString::from(format!("takeover-alert-{bot_id}")),
+                    summary,
+                )
+                .banner()
+                .small(),
+            )
+            .when(!takeover.view_url.is_empty(), |card| {
+                let url_text: SharedString = takeover.view_url.clone().into();
+                card.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate()
+                        .child(url_text),
+                )
+            })
+            .child(actions);
+
+        stack = stack.child(card);
     }
 
     if let Some(first) = approvals.first()
@@ -815,9 +902,18 @@ pub(super) fn background_attention_banners(
             .into()
         };
         let open_target = OpenTarget::from(turn_source);
+        let review_target = open_target.clone();
         stack = stack.child(
-            style::notice()
+            h_flex()
                 .id("background-approval-banner")
+                .w_full()
+                .items_center()
+                .gap_2()
+                .p_2()
+                .rounded(cx.theme().radius_lg)
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -828,40 +924,24 @@ pub(super) fn background_attention_banners(
                 )
                 .child(
                     div().flex_1().min_w(px(0.)).child(
-                        style::line_ink(text)
-                            .text_xs()
-                            .text_color(style::danger())
-                            .truncate(),
+                        Alert::warning("background-approval-alert", text)
+                            .banner()
+                            .small(),
                     ),
                 )
-                .child(style::meta("Review →")),
+                .child(
+                    Button::new("background-approval-review")
+                        .label("Review")
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(move |desk, _, _, cx| {
+                            desk.open_target(review_target.clone(), None);
+                            cx.notify();
+                        })),
+                ),
         );
     }
     stack
-}
-
-fn mode_pill(label: SharedString) -> Div {
-    div()
-        .flex_none()
-        .px(px(5.))
-        .py(px(1.))
-        .rounded(px(4.))
-        .bg(style::chip())
-        .text_xs()
-        .text_color(style::muted())
-        .child(style::line_ink(label))
-}
-
-fn attention_pill(label: impl Into<SharedString>) -> Div {
-    div()
-        .flex_none()
-        .px(px(5.))
-        .py(px(1.))
-        .rounded(px(4.))
-        .bg(style::danger_hover())
-        .text_xs()
-        .text_color(style::danger())
-        .child(style::line_ink(label.into()))
 }
 
 impl Desk {
@@ -908,6 +988,21 @@ impl Desk {
     }
 
     pub(super) fn wake_bot(&mut self, bot_id: BotId, prompt: Option<String>) {
+        if self.active_bot_id().as_ref() == Some(&bot_id)
+            && !matches!(
+                self.thread.target,
+                Some(TurnSource::Bot { ref thread_id, .. }) if thread_id == "main"
+            )
+        {
+            let folder = self.bot_project(&bot_id);
+            self.open_target(
+                OpenTarget::Bot {
+                    bot_id: bot_id.clone(),
+                    thread_id: Some("main".to_string()),
+                },
+                folder,
+            );
+        }
         self.link.bot_wake(bot_id, prompt);
     }
 

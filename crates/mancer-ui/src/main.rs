@@ -1,12 +1,13 @@
 //! GPL desktop window. It speaks the public socket protocol only.
 
-mod composer;
+extern crate gpui_kit as gpui;
+
+mod clipboard;
 mod desk;
 mod guide;
-mod markdown;
 mod mention;
 mod session;
-mod style;
+mod theme;
 mod workspace;
 
 fn main() {

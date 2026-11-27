@@ -330,7 +330,13 @@ pub(super) fn spawn_event_forwarder(
                         active_threads
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .insert(bot_id.as_str().to_string(), (pid, thread_id));
+                            .insert(bot_id.as_str().to_string(), (pid.clone(), thread_id.clone()));
+                        hub.send_event(ServerNotice::TurnStarted {
+                            source: TurnSource::Bot {
+                                bot_id: pid,
+                                thread_id,
+                            },
+                        });
                     }
                 }
                 BotTurnEvent::TextDelta { bot_id, delta } => {

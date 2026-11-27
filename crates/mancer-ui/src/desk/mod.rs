@@ -4,6 +4,7 @@ mod actions;
 mod bot_builder;
 mod bots;
 mod code;
+mod dock;
 mod notes;
 mod pane;
 mod rail;
@@ -18,9 +19,19 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use gpui::{
-    App, Application, Bounds, Context, Entity, KeyBinding, Render, ScrollHandle, Timer,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
+use gpui_kit::component::IndexPath;
+use gpui_kit::component::combobox::{ComboboxEvent, ComboboxState};
+use gpui_kit::component::diff::DiffState;
+use gpui_kit::component::input::{Copy, Cut, InputEvent, InputState, Paste, TextareaState};
+use gpui_kit::component::message_scroller::MessageScrollerState;
+use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
+use gpui_kit::component::select::{SelectEvent, SelectState};
+use gpui_kit::component::text::TextViewState;
+use gpui_kit::component::time_field::{TimeFieldEvent, TimeFieldState};
+use gpui_kit::component::tree::TreeEvent;
+use gpui_kit::{
+    App, AppContext as _, Bounds, Entity, EventEmitter, Focusable as _, KeyBinding, SharedString,
+    TitlebarOptions, WindowBounds, WindowOptions, actions, px, size,
 };
 use mancer_protocol::{
     AgentConfig, BotId, BotSummary, JobRun, JobStatus, LiveViewOpened, OpenTarget,
@@ -28,17 +39,61 @@ use mancer_protocol::{
     default_socket_path,
 };
 
-use crate::composer::{
-    Backspace, Composer, ComposerEvent, InsertNewline, MoveLeft, MoveRight, Paste, Submit,
-};
 use crate::mention::Mention;
 use crate::session::Link;
-use crate::workspace::{CodeEditor, EditorEvent, FileTree, TerminalEvent, TerminalView};
-use bot_builder::{BotBuilderFields, BotBuilderPane};
+use crate::workspace::{
+    CodeEditor, EditorEvent, FileTree, SaveFile, SendInterrupt, TerminalEvent, TerminalView,
+};
+use bot_builder::BotBuilderPane;
 use settings::{AgentDraft, Pane, Section};
 use transcript::{Entry, ToolFace};
 
 const MAX_CONCURRENT_RUNS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ChoiceItem {
+    pub(super) value: String,
+    pub(super) label: SharedString,
+}
+
+impl ChoiceItem {
+    pub(super) fn new(value: impl Into<String>, label: impl Into<SharedString>) -> Self {
+        Self {
+            value: value.into(),
+            label: label.into(),
+        }
+    }
+}
+
+impl SearchableListItem for ChoiceItem {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+
+pub(super) fn choice_vec(pairs: impl IntoIterator<Item = (String, String)>) -> SearchableVec<ChoiceItem> {
+    SearchableVec::new(
+        pairs
+            .into_iter()
+            .map(|(value, label)| ChoiceItem::new(value, label))
+            .collect::<Vec<_>>(),
+    )
+}
+
+pub(super) fn string_choice_vec(items: &[String]) -> SearchableVec<ChoiceItem> {
+    SearchableVec::new(
+        items
+            .iter()
+            .map(|value| ChoiceItem::new(value.clone(), value.clone()))
+            .collect::<Vec<_>>(),
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ApprovalKey(RequestId);
@@ -65,6 +120,7 @@ struct ActiveRun {
     agent_open: Option<(usize, String)>,
     parked: bool,
     seeded_from_history: bool,
+    received_chunk: bool,
 }
 
 struct HeldPrompt {
@@ -148,13 +204,6 @@ impl NewChatChoice {
         }
     }
 
-    pub(super) fn matches_query(&self, query: &str) -> bool {
-        let needle = query.trim().to_lowercase();
-        needle.is_empty()
-            || self.menu_label().to_lowercase().contains(&needle)
-            || self.start_label().to_lowercase().contains(&needle)
-    }
-
     pub(super) fn matches_current(
         &self,
         target: Option<&TurnSource>,
@@ -177,38 +226,29 @@ impl NewChatChoice {
     }
 }
 
-pub(super) const RAIL_MIN: f32 = 180.;
-pub(super) const RAIL_MAX: f32 = 480.;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Menu {
-    Closed,
-    Models,
-    Thinking,
-    Agents,
+pub(super) enum DeskEvent {
+    SyncDocks,
+    OpenSettings,
+    CloseSettings,
+    OpenDiff,
+    CloseDialog,
+    NotifySuccess(SharedString),
+    NotifyError(SharedString),
 }
 
-pub(super) struct RailDrag;
-pub(super) struct WorkspaceDrag;
-pub(super) struct TreeDrag;
-pub(super) struct TerminalDrag;
-
-actions!(mancer_desk, [ToggleCode, ToggleTerminal]);
-
-pub(super) struct DragGhost;
-
-impl Render for DragGhost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
-}
+actions!(mancer_desk, [ToggleCode, ToggleTerminal, ResetLayout]);
 
 pub(super) struct JobFields {
-    pub(super) name: Entity<Composer>,
-    pub(super) project: Entity<Composer>,
-    pub(super) prompt: Entity<Composer>,
-    pub(super) hour_scroll: ScrollHandle,
-    pub(super) minute_scroll: ScrollHandle,
+    pub(super) name: Entity<InputState>,
+    pub(super) project: Entity<InputState>,
+    pub(super) prompt: Entity<TextareaState>,
+    pub(super) time: Entity<TimeFieldState>,
+    pub(super) target: Entity<SelectState<SearchableVec<ChoiceItem>>>,
+    pub(super) kind: Entity<SelectState<SearchableVec<ChoiceItem>>>,
+    pub(super) every: Entity<SelectState<SearchableVec<ChoiceItem>>>,
+    pub(super) rate: Entity<SelectState<SearchableVec<ChoiceItem>>>,
+    pub(super) catch_up: Entity<SelectState<SearchableVec<ChoiceItem>>>,
+    pub(super) overlap: Entity<SelectState<SearchableVec<ChoiceItem>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,18 +257,6 @@ pub(super) enum JobKind {
     Weekdays,
     Hourly,
     Every,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum JobMenu {
-    Closed,
-    Kind,
-    Time,
-    Every,
-    Rate,
-    CatchUp,
-    Overlap,
-    Target,
 }
 
 #[derive(Clone)]
@@ -243,7 +271,6 @@ pub(super) struct JobForm {
     pub(super) overlap: String,
     pub(super) agent: String,
     pub(super) worktree: bool,
-    pub(super) menu: JobMenu,
 }
 
 struct ThreadPane {
@@ -262,7 +289,6 @@ pub(super) struct SchedulePane {
     pub(super) job_form: Option<JobForm>,
     pub(super) jobs: Vec<JobStatus>,
     pub(super) runs: Vec<JobRun>,
-    pub(super) runs_open: bool,
 }
 
 pub(super) struct ServicePane {
@@ -276,16 +302,22 @@ pub(super) struct ReviewPane {
     pub(super) review_id: Option<String>,
     pub(super) review_diff: String,
     pub(super) review_error: String,
+    pub(super) diff_state: Entity<DiffState>,
+    pub(super) diff_synced_sig: u64,
+    pub(super) diff_parse_error: Option<String>,
 }
 
 pub(super) struct Desk {
-    composer: Entity<Composer>,
-    search: Entity<Composer>,
-    menu_search: Entity<Composer>,
-    menu_query: String,
+    composer: Entity<TextareaState>,
+    search: Entity<InputState>,
+    model_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
+    thinking_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
     schedule: SchedulePane,
     link: Link,
-    scroll: ScrollHandle,
+    scroller: Entity<MessageScrollerState>,
+    reply_views: HashMap<usize, Entity<TextViewState>>,
+    scroller_target: Option<TurnSource>,
+    scroller_sigs: Vec<u64>,
     preview: String,
     thread: ThreadPane,
     picking: bool,
@@ -296,6 +328,8 @@ pub(super) struct Desk {
     start_error: String,
     roster: Vec<AgentConfig>,
     drafts: Vec<AgentDraft>,
+    drafts_dirty: bool,
+    saving_agents: bool,
     draft_seq: u64,
     open_ticket: u64,
     settings_error: String,
@@ -310,8 +344,7 @@ pub(super) struct Desk {
     thinking: String,
     models: Vec<String>,
     levels: Vec<String>,
-    menu: Menu,
-    rail_width: f32,
+    pickers_dirty: bool,
     paths: Vec<String>,
     service: ServicePane,
     review: ReviewPane,
@@ -323,6 +356,7 @@ pub(super) struct Desk {
     tool_open: Option<usize>,
     open_tool: Option<String>,
     agent_open: Option<(usize, String)>,
+    thinking_open: HashSet<usize>,
     approvals: BTreeMap<ApprovalKey, PermissionRequest>,
     deciding: HashSet<RequestId>,
     runs: HashMap<TurnSource, ActiveRun>,
@@ -332,176 +366,380 @@ pub(super) struct Desk {
     pane: Pane,
     code_open: bool,
     terminal_open: bool,
-    workspace_width: f32,
-    tree_width: f32,
-    terminal_height: f32,
     tree: FileTree,
     editor: Entity<CodeEditor>,
     terminal: Entity<TerminalView>,
+    pub(crate) guide: Option<crate::guide::GuideShowcase>,
+}
+
+impl EventEmitter<DeskEvent> for Desk {}
+
+gpui_kit::assets::icon_assets!(ExtraIcons, [Code, Pencil]);
+
+struct MancerAssets;
+
+impl gpui::AssetSource for MancerAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = ExtraIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        let mut items = gpui_kit::assets::Assets.list(path)?;
+        items.extend(ExtraIcons.list(path)?);
+        Ok(items)
+    }
 }
 
 pub(crate) fn launch() {
-    Application::new().run(|cx: &mut App| {
-        cx.bind_keys([
-            KeyBinding::new("enter", Submit, Some("Composer")),
-            KeyBinding::new("shift-enter", InsertNewline, Some("Composer")),
-            KeyBinding::new("backspace", Backspace, Some("Composer")),
-            KeyBinding::new("left", MoveLeft, Some("Composer")),
-            KeyBinding::new("right", MoveRight, Some("Composer")),
-            KeyBinding::new("secondary-v", Paste, Some("Composer")),
-            KeyBinding::new("shift-insert", Paste, Some("Composer")),
-            KeyBinding::new("paste", Paste, Some("Composer")),
-            KeyBinding::new("secondary-b", ToggleCode, None),
-            KeyBinding::new("secondary-`", ToggleTerminal, None),
-        ]);
-        let (notes_tx, notes_rx) = mpsc::channel();
-        let link = Link::start(socket_path(), notes_tx);
-        let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
-        let window = match cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Mancer".into()),
+    gpui_kit::application()
+        .with_assets(MancerAssets)
+        .run(|cx: &mut App| {
+            gpui_kit::init(cx);
+            crate::theme::apply_mancer_theme(cx);
+            dock::register_all_panels(cx);
+            cx.bind_keys(app_key_bindings(cx));
+            let (notes_tx, notes_rx) = mpsc::channel();
+            let link = Link::start(socket_path(), notes_tx);
+            let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
+            let desk_holder: std::rc::Rc<std::cell::RefCell<Option<Entity<Desk>>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let holder_for_window = desk_holder.clone();
+            let (window_handle, _workspace) = match gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Mancer".into()),
+                        ..Default::default()
+                    }),
+                    app_id: Some("mancer".to_string()),
                     ..Default::default()
-                }),
-                app_id: Some("mancer".to_string()),
-                ..Default::default()
-            },
-            |window, cx| {
-                cx.new(|cx| {
-                    let composer = cx.new(Composer::new);
-                    let search = cx.new(Composer::search);
-                    let menu_search = cx.new(Composer::query);
-                    let job_fields = JobFields {
-                        name: cx.new(|cx| Composer::line("name", cx)),
-                        project: cx.new(|cx| Composer::line("project", cx)),
-                        prompt: cx.new(|cx| Composer::line("prompt", cx)),
-                        hour_scroll: ScrollHandle::new(),
-                        minute_scroll: ScrollHandle::new(),
-                    };
-                    let bot_fields = BotBuilderFields {
-                        id: cx.new(|cx| Composer::line("bot-id (a-z, 0-9, -)", cx)),
-                        name: cx.new(|cx| Composer::line("Display name", cx)),
-                        role_prompt: cx.new(|cx| {
-                            Composer::area("Role instructions (Shift+Enter for newline)", cx)
-                        }),
-                        profile_id: cx.new(|cx| Composer::line("profile id (optional)", cx)),
-                        credential_aliases: cx.new(|cx| {
-                            Composer::line("credential aliases, comma-separated (optional)", cx)
-                        }),
-                        project: cx.new(|cx| Composer::line("/abs/host/project (optional)", cx)),
-                    };
-                    composer.read(cx).focus(window);
-                    Desk::new(
-                        composer,
-                        search,
-                        menu_search,
-                        job_fields,
-                        bot_fields,
-                        link,
-                        cx,
+                },
+                cx,
+                move |window, cx| {
+                    let desk = cx.new(|cx| Desk::build_for_window(link, window, cx));
+                    *holder_for_window.borrow_mut() = Some(desk.clone());
+                    cx.set_global(dock::DeskGlobal(desk.clone()));
+                    cx.new(|cx| dock::MancerWorkspace::new(desk, window, cx))
+                },
+            ) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    eprintln!("mancer: {error}");
+                    return;
+                }
+            };
+            let Some(desk) = desk_holder.borrow_mut().take() else {
+                return;
+            };
+            let Some(root_window) = window_handle.downcast::<gpui_kit::base::Root>() else {
+                eprintln!("mancer: open_window did not mount Root");
+                return;
+            };
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let _ = root_window.update(cx, |_, window, cx| {
+                desk.update(cx, |desk, cx| {
+                    let focus = desk.composer.focus_handle(cx);
+                    focus.focus(window, cx);
+
+                    let composer = desk.composer.clone();
+                    cx.subscribe_in(
+                        &composer,
+                        window,
+                        |desk, composer, event: &InputEvent, window, cx| match event {
+                            InputEvent::PressEnter {
+                                secondary: false,
+                                shift: false,
+                            } => {
+                                let text = composer.read(cx).value().to_string();
+                                desk.send_prompt(text, window, cx);
+                            }
+                            InputEvent::Change => {
+                                let (text, cursor) = {
+                                    let read = composer.read(cx);
+                                    (read.value().to_string(), read.cursor())
+                                };
+                                desk.on_draft(&text, cursor, cx);
+                            }
+                            _ => {}
+                        },
                     )
-                })
-            },
-        ) {
-            Ok(window) => window,
-            Err(error) => {
-                eprintln!("mancer: {error}");
-                return;
-            }
-        };
-        let desk = match window.update(cx, |_, _, cx| cx.entity()) {
-            Ok(desk) => desk,
-            Err(error) => {
-                eprintln!("mancer: {error}");
-                return;
-            }
-        };
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        let _ = window.update(cx, |desk, window, cx| {
-            desk.composer.read(cx).focus(window);
-            let composer = desk.composer.clone();
-            let search = desk.search.clone();
-            cx.subscribe(
-                &composer,
-                |desk, _, event: &ComposerEvent, cx| match event {
-                    ComposerEvent::Submit(text) => desk.send_prompt(text.clone(), cx),
-                    ComposerEvent::Edit { text, cursor } => desk.on_draft(text, *cursor, cx),
-                },
-            )
-            .detach();
-            cx.subscribe(&search, |desk, _, event: &ComposerEvent, cx| {
-                if let ComposerEvent::Edit { text, .. } = event {
-                    desk.filter = text.clone();
-                    cx.notify();
-                }
-            })
-            .detach();
-            let menu_search = desk.menu_search.clone();
-            cx.subscribe(
-                &menu_search,
-                |desk, _, event: &ComposerEvent, cx| match event {
-                    ComposerEvent::Edit { text, .. } => {
-                        desk.menu_query = text.clone();
-                        cx.notify();
+                    .detach();
+
+                    let search = desk.search.clone();
+                    cx.subscribe_in(&search, window, |desk, search, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            desk.filter = search.read(cx).value().to_string();
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+
+                    let model_combo = desk.model_combo.clone();
+                    cx.subscribe(
+                        &model_combo,
+                        |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, cx| {
+                            if let ComboboxEvent::Change(values) = event
+                                && let Some(model) = values.first().cloned()
+                            {
+                                desk.choose_model(model);
+                                cx.notify();
+                            }
+                        },
+                    )
+                    .detach();
+
+                    let thinking_combo = desk.thinking_combo.clone();
+                    cx.subscribe(
+                        &thinking_combo,
+                        |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, cx| {
+                            if let ComboboxEvent::Change(values) = event
+                                && let Some(level) = values.first().cloned()
+                            {
+                                desk.choose_thinking(level);
+                                cx.notify();
+                            }
+                        },
+                    )
+                    .detach();
+
+                    let bot_model = desk.bot_builder.fields.model_combo.clone();
+                    cx.subscribe_in(
+                        &bot_model,
+                        window,
+                        |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, window, cx| {
+                            if let ComboboxEvent::Change(values) = event {
+                                let value = values.first().cloned().unwrap_or_default();
+                                desk.on_bot_model_picked(value, window, cx);
+                            }
+                        },
+                    )
+                    .detach();
+
+                    let bot_thinking = desk.bot_builder.fields.thinking_combo.clone();
+                    cx.subscribe(
+                        &bot_thinking,
+                        |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, cx| {
+                            if let ComboboxEvent::Change(values) = event {
+                                desk.bot_builder.thinking =
+                                    values.first().cloned().unwrap_or_default();
+                                cx.notify();
+                            }
+                        },
+                    )
+                    .detach();
+
+                    let job_target = desk.schedule.job_fields.target.clone();
+                    cx.subscribe(
+                        &job_target,
+                        |desk, _, event: &SelectEvent<SearchableVec<ChoiceItem>>, cx| {
+                            if let SelectEvent::Confirm(Some(value)) = event
+                                && let Some(form) = desk.schedule.job_form.as_mut()
+                            {
+                                form.agent = value.clone();
+                                cx.notify();
+                            }
+                        },
+                    )
+                    .detach();
+
+                    let job_kind = desk.schedule.job_fields.kind.clone();
+                    cx.subscribe(
+                        &job_kind,
+                        |desk, _, event: &SelectEvent<SearchableVec<ChoiceItem>>, cx| {
+                            if let SelectEvent::Confirm(Some(value)) = event
+                                && let Some(form) = desk.schedule.job_form.as_mut()
+                            {
+                                form.kind = schedule::kind_from(value);
+                                cx.notify();
+                            }
+                        },
+                    )
+                    .detach();
+
+                    let job_every = desk.schedule.job_fields.every.clone();
+                    cx.subscribe(
+                        &job_every,
+                        |desk, _, event: &SelectEvent<SearchableVec<ChoiceItem>>, cx| {
+                            if let SelectEvent::Confirm(Some(value)) = event
+                                && let Some(form) = desk.schedule.job_form.as_mut()
+                            {
+                                form.every = value.clone();
+                                cx.notify();
+                            }
+                        },
+                    )
+                    .detach();
+
+                    let job_rate = desk.schedule.job_fields.rate.clone();
+                    cx.subscribe(
+                        &job_rate,
+                        |desk, _, event: &SelectEvent<SearchableVec<ChoiceItem>>, cx| {
+                            if let SelectEvent::Confirm(Some(value)) = event
+                                && let Some(form) = desk.schedule.job_form.as_mut()
+                            {
+                                form.rate = value.clone();
+                                cx.notify();
+                            }
+                        },
+                    )
+                    .detach();
+
+                    let job_catch_up = desk.schedule.job_fields.catch_up.clone();
+                    cx.subscribe(
+                        &job_catch_up,
+                        |desk, _, event: &SelectEvent<SearchableVec<ChoiceItem>>, cx| {
+                            if let SelectEvent::Confirm(Some(value)) = event
+                                && let Some(form) = desk.schedule.job_form.as_mut()
+                            {
+                                form.catch_up = value.clone();
+                                cx.notify();
+                            }
+                        },
+                    )
+                    .detach();
+
+                    let job_overlap = desk.schedule.job_fields.overlap.clone();
+                    cx.subscribe(
+                        &job_overlap,
+                        |desk, _, event: &SelectEvent<SearchableVec<ChoiceItem>>, cx| {
+                            if let SelectEvent::Confirm(Some(value)) = event
+                                && let Some(form) = desk.schedule.job_form.as_mut()
+                            {
+                                form.overlap = value.clone();
+                                cx.notify();
+                            }
+                        },
+                    )
+                    .detach();
+
+                    let job_time = desk.schedule.job_fields.time.clone();
+                    cx.subscribe(&job_time, |desk, _, event: &TimeFieldEvent, cx| {
+                        let TimeFieldEvent::Change(time) = event;
+                        if let Some(form) = desk.schedule.job_form.as_mut() {
+                            form.hour = u8::try_from(time.hour()).unwrap_or(8);
+                            form.minute = u8::try_from(time.minute()).unwrap_or(0);
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+
+                    let editor = desk.editor.clone();
+                    cx.subscribe(&editor, |desk, _, event: &EditorEvent, cx| {
+                        desk.on_editor(event, cx);
+                    })
+                    .detach();
+                    if let Some(tree_state) = desk.tree.state.clone() {
+                        cx.subscribe(&tree_state, |desk, _, event: &TreeEvent, cx| {
+                            desk.on_tree_event(event, cx);
+                        })
+                        .detach();
                     }
-                    ComposerEvent::Submit(_) => desk.pick_menu_match(cx),
-                },
-            )
-            .detach();
-            let editor = desk.editor.clone();
-            cx.subscribe(&editor, |desk, _, event: &EditorEvent, cx| {
-                desk.on_editor(event, cx);
-            })
-            .detach();
-            let terminal = desk.terminal.clone();
-            cx.subscribe(&terminal, |desk, terminal, event: &TerminalEvent, cx| {
-                desk.on_terminal(&terminal, event, cx);
-            })
-            .detach();
-        });
-        cx.spawn(async move |cx| {
-            let mut tick = 0u8;
-            loop {
-                Timer::after(Duration::from_millis(16)).await;
-                let mut batch = Vec::new();
-                while let Ok(note) = notes_rx.try_recv() {
-                    batch.push(note);
-                }
-                tick = tick.wrapping_add(1);
-                let pulse = tick.is_multiple_of(20);
-                let tool_tick = tick.is_multiple_of(25);
-                if batch.is_empty() && !pulse && !tool_tick {
-                    continue;
-                }
-                let applied = cx.update(|cx| {
-                    desk.update(cx, |desk, cx| {
-                        let fresh = !batch.is_empty();
-                        if fresh {
-                            desk.apply(batch, cx);
-                        }
-                        let settled = tool_tick && desk.tick_tools();
-                        if pulse && desk.generating() {
-                            desk.pulse();
-                            cx.notify();
-                        } else if fresh || settled {
-                            cx.notify();
-                        }
-                    });
+                    let terminal = desk.terminal.clone();
+                    cx.subscribe(&terminal, |desk, terminal, event: &TerminalEvent, cx| {
+                        desk.on_terminal(&terminal, event, cx);
+                    })
+                    .detach();
                 });
-                if applied.is_err() {
-                    break;
+            });
+            let weak_desk = desk.downgrade();
+            cx.spawn(async move |cx| {
+                let mut tick = 0u8;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                    let mut batch = Vec::new();
+                    while let Ok(note) = notes_rx.try_recv() {
+                        batch.push(note);
+                    }
+                    tick = tick.wrapping_add(1);
+                    let pulse = tick.is_multiple_of(20);
+                    let tool_tick = tick.is_multiple_of(25);
+                    if batch.is_empty() && !pulse && !tool_tick {
+                        continue;
+                    }
+                    let applied = cx.update(|cx| {
+                        weak_desk.update(cx, |desk, cx| {
+                            let fresh = !batch.is_empty();
+                            if fresh {
+                                desk.apply(batch, cx);
+                            }
+                            let settled = tool_tick && desk.tick_tools();
+                            if pulse && desk.generating() {
+                                desk.pulse();
+                                cx.notify();
+                            } else if fresh || settled {
+                                cx.notify();
+                            }
+                        })
+                    });
+                    if applied.is_err() {
+                        break;
+                    }
                 }
-            }
-        })
-        .detach();
-        cx.activate(true);
+            })
+            .detach();
+            cx.activate(true);
+        });
+}
+
+pub(crate) fn app_key_bindings(cx: &gpui::App) -> Vec<KeyBinding> {
+    [
+        bind_key("secondary-b", Box::new(ToggleCode), None, cx),
+        bind_key("secondary-`", Box::new(ToggleTerminal), None, cx),
+        bind_key("secondary-s", Box::new(SaveFile), Some("CodeEditor"), cx),
+        // Standard CUA and hardware clipboard keys for gpui-kit inputs.
+        bind_key("ctrl-insert", Box::new(Copy), Some("Input"), cx),
+        bind_key("copy", Box::new(Copy), Some("Input"), cx),
+        bind_key("shift-insert", Box::new(Paste), Some("Input"), cx),
+        bind_key("paste", Box::new(Paste), Some("Input"), cx),
+        bind_key("shift-delete", Box::new(Cut), Some("Input"), cx),
+        bind_key("cut", Box::new(Cut), Some("Input"), cx),
+        // Read-only selectable views (`TextView`, `Diff`).
+        bind_key("ctrl-insert", Box::new(Copy), Some("TextView"), cx),
+        bind_key("copy", Box::new(Copy), Some("TextView"), cx),
+        bind_key("ctrl-insert", Box::new(Copy), Some("Diff"), cx),
+        bind_key("copy", Box::new(Copy), Some("Diff"), cx),
+        // Terminal clipboard shortcuts (Ctrl+C remains SIGINT, overriding Root's ctrl-c Copy).
+        bind_key("ctrl-c", Box::new(SendInterrupt), Some("Terminal"), cx),
+        bind_key("ctrl-shift-c", Box::new(Copy), Some("Terminal"), cx),
+        bind_key("ctrl-insert", Box::new(Copy), Some("Terminal"), cx),
+        bind_key("copy", Box::new(Copy), Some("Terminal"), cx),
+        bind_key("ctrl-shift-v", Box::new(Paste), Some("Terminal"), cx),
+        bind_key("shift-insert", Box::new(Paste), Some("Terminal"), cx),
+        bind_key("paste", Box::new(Paste), Some("Terminal"), cx),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn bind_key(
+    keystrokes: &str,
+    action: Box<dyn gpui::Action>,
+    context: Option<&str>,
+    cx: &gpui::App,
+) -> Option<KeyBinding> {
+    let context_predicate = context.and_then(|ctx| {
+        gpui::KeyBindingContextPredicate::parse(ctx)
+            .ok()
+            .map(std::rc::Rc::new)
     });
+    match KeyBinding::load(keystrokes, action, context_predicate, false, None, cx) {
+        Ok(binding) => Some(binding),
+        Err(error) => {
+            eprintln!("mancer: invalid keybinding {keystrokes}: {error}");
+            None
+        }
+    }
 }
 
 fn socket_path() -> PathBuf {

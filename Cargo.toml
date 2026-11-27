@@ -15,7 +15,7 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 publish = false
 
 [workspace.dependencies]
@@ -41,9 +41,23 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 expect_used = "warn"
 unwrap_used = "warn"
 
-# xattr 0.2.3 reads `libc::ENOATTR`. Current libc does not define that name on Linux.
-[patch.crates-io]
-xattr = { path = "third_party/xattr" }
-
 [patch."https://github.com/pinhole-io/superglue"]
 superglue = { path = "../superglue" }
+
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+[profile.dev.package]
+resvg = { opt-level = 3 }
+rustybuzz = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+smol = { opt-level = 3 }
+gpui-pre = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+gpui-pre-sum-tree = { opt-level = 3 }
+tree-sitter = { opt-level = 3 }
+ropey = { opt-level = 3 }
+markdown = { opt-level = 3 }
+xml5ever = { opt-level = 3 }

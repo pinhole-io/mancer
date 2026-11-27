@@ -1,11 +1,96 @@
-//! Style guide. Every sample uses the constructors the window uses.
+//! Theme and `gpui-kit` component showcase inside Settings -> Style.
 
-use gpui::{MouseButton, div, prelude::*, px};
+use gpui::{Context, Entity, Hsla, SharedString, Window, div, prelude::*, px};
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::badge::Badge;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::collapsible::Collapsible;
+use gpui_kit::component::dialog::{DialogClose, DialogFooter};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::select::{Select, SelectState};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
+    WindowExt as _, h_flex, v_flex,
+};
 
-use crate::style::{self, Tone};
+use crate::desk::{ChoiceItem, Desk, choice_vec};
 
-/// Scroll of every control, in rest and selected states.
-pub(crate) fn view() -> impl gpui::IntoElement {
+/// Live widget states rendered by the Settings -> Style showcase.
+pub(crate) struct GuideShowcase {
+    pub(crate) input: Entity<InputState>,
+    pub(crate) select: Entity<SelectState<SearchableVec<ChoiceItem>>>,
+    pub(crate) collapsible_open: bool,
+}
+
+impl GuideShowcase {
+    pub(crate) fn new(window: &mut Window, cx: &mut gpui::App) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter or enter value"));
+        let select = cx.new(|cx| {
+            SelectState::new(
+                choice_vec([
+                    ("daily".to_string(), "Daily".to_string()),
+                    ("weekdays".to_string(), "Weekdays".to_string()),
+                    ("hourly".to_string(), "Hourly".to_string()),
+                ]),
+                Some(IndexPath::default()),
+                window,
+                cx,
+            )
+        });
+        Self {
+            input,
+            select,
+            collapsible_open: false,
+        }
+    }
+}
+
+/// Scrollable showcase of Mancer's `ThemeConfig` tokens and `gpui-kit` controls.
+pub(crate) fn view(cx: &mut Context<Desk>, guide: &GuideShowcase) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let open = guide.collapsible_open;
+    let chevron = if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+
+    let trigger = h_flex()
+        .id("guide-collapsible-trigger")
+        .w_full()
+        .px_2()
+        .py_1()
+        .gap_2()
+        .rounded(theme.radius)
+        .bg(theme.secondary)
+        .cursor_pointer()
+        .on_click(cx.listener(|desk, _, _, cx| {
+            if let Some(guide) = desk.guide.as_mut() {
+                guide.collapsible_open = !guide.collapsible_open;
+                cx.notify();
+            }
+        }))
+        .child(Icon::new(chevron).xsmall())
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.foreground)
+                .child("Collapsible tool output"),
+        );
+
+    let collapsible_body = div()
+        .w_full()
+        .p_2()
+        .rounded(theme.radius)
+        .bg(theme.sidebar)
+        .border_1()
+        .border_color(theme.border)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child("cargo test -p mancer-ui: ok");
+
     div()
         .flex_1()
         .min_h(px(0.))
@@ -16,269 +101,207 @@ pub(crate) fn view() -> impl gpui::IntoElement {
         .child(
             div()
                 .id("style-guide")
-                .w(style::column())
+                .w(px(640.))
                 .max_w_full()
                 .min_w(px(0.))
                 .h_full()
                 .overflow_y_scroll()
+                .px_4()
+                .py_4()
+                .flex()
+                .flex_col()
+                .gap_5()
                 .child(
                     div()
-                        .py_4()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .child(style::meta(
-                            "One accent. Hairline borders. Flat rows until they are selected.",
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Mancer ThemeConfig tokens and gpui-kit components."),
+                )
+                .child(group(
+                    "Theme Tokens",
+                    h_flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(swatch("Background", theme.background, &theme))
+                        .child(swatch("Sidebar", theme.sidebar, &theme))
+                        .child(swatch("Secondary", theme.secondary, &theme))
+                        .child(swatch("List Active", theme.list_active, &theme))
+                        .child(swatch("Primary", theme.primary, &theme))
+                        .child(swatch("Border", theme.border, &theme))
+                        .child(swatch("Ring", theme.ring, &theme))
+                        .child(swatch("Foreground", theme.foreground, &theme))
+                        .child(swatch("Muted", theme.muted_foreground, &theme))
+                        .child(swatch("Success", theme.success, &theme))
+                        .child(swatch("Warning", theme.warning, &theme))
+                        .child(swatch("Danger", theme.danger, &theme)),
+                    &theme,
+                ))
+                .child(group(
+                    "Buttons",
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(Button::new("guide-btn-primary").label("Primary").primary())
+                        .child(Button::new("guide-btn-outline").label("Outline").outline())
+                        .child(Button::new("guide-btn-ghost").label("Ghost").ghost())
+                        .child(Button::new("guide-btn-success").label("Allow").success())
+                        .child(Button::new("guide-btn-danger").label("Deny").danger())
+                        .child(
+                            Button::new("guide-btn-small")
+                                .label("Small")
+                                .small()
+                                .outline(),
+                        )
+                        .child(
+                            Button::new("guide-btn-disabled")
+                                .label("Disabled")
+                                .outline()
+                                .disabled(true),
+                        ),
+                    &theme,
+                ))
+                .child(group(
+                    "Input & Select",
+                    v_flex()
+                        .gap_2()
+                        .w(px(320.))
+                        .max_w_full()
+                        .child(crate::clipboard::primary_input(
+                            guide.input.clone(),
+                            Input::new(&guide.input)
+                                .small()
+                                .prefix(Icon::new(IconName::Search).small())
+                                .cleanable(true),
                         ))
-                        .child(group(
-                            "Color",
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_3()
-                                .child(swatch("Window", style::window()))
-                                .child(swatch("Canvas", style::canvas()))
-                                .child(swatch("Raised", style::raised()))
-                                .child(swatch("Chip", style::chip()))
-                                .child(swatch("Selected", style::selected()))
-                                .child(swatch("Line", style::border()))
-                                .child(swatch("Focus", style::focus_border()))
-                                .child(swatch("Text", style::text()))
-                                .child(swatch("Muted", style::muted()))
-                                .child(swatch("Hint", style::placeholder()))
-                                .child(swatch("Allow", style::allow()))
-                                .child(swatch("Deny", style::deny()))
-                                .child(swatch("Danger", style::danger())),
+                        .child(Select::new(&guide.select).small()),
+                    &theme,
+                ))
+                .child(group(
+                    "Badges & Tags",
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            Badge::new().count(3).child(
+                                Button::new("guide-badge-count")
+                                    .label("Approvals")
+                                    .small()
+                                    .outline(),
+                            ),
+                        )
+                        .child(
+                            Badge::new().dot().color(theme.success).child(
+                                Button::new("guide-badge-dot")
+                                    .label("Running")
+                                    .small()
+                                    .ghost(),
+                            ),
+                        )
+                        .child(Tag::primary().small().child("code"))
+                        .child(Tag::secondary().small().child("agent"))
+                        .child(Tag::success().small().child("running"))
+                        .child(Tag::warning().small().child("approval"))
+                        .child(Tag::danger().small().child("failed")),
+                    &theme,
+                ))
+                .child(group(
+                    "Alerts",
+                    v_flex()
+                        .gap_2()
+                        .child(Alert::info("guide-alert-info", "Connected to mancerd."))
+                        .child(Alert::warning(
+                            "guide-alert-warn",
+                            "Bot is waiting for human approval.",
                         ))
-                        .child(group(
-                            "Type",
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(style::title("Section title"))
-                                .child(div().text_sm().child("Body copy in the thread."))
-                                .child(style::meta("Meta, ages, and empty lines."))
-                                .child(style::alarm("A short danger line.")),
-                        ))
-                        .child(group(
-                            "Controls",
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(style::icon_button("g-icon", "+", false, noop()))
-                                .child(style::icon_button("g-send", "▶", true, noop()))
-                                .child(style::icon_toggle("g-gear", "⚙\u{FE0E}", false, noop()))
-                                .child(style::icon_toggle("g-gear-on", "⚙\u{FE0E}", true, noop()))
-                                .child(style::tool_chip("g-chip", "composer".into(), false, noop()))
-                                .child(style::tool_chip(
-                                    "g-chip-on",
-                                    "composer".into(),
-                                    true,
-                                    noop(),
-                                ))
-                                .child(style::button("g-save", "Save", Tone::Primary, noop()))
-                                .child(style::button("g-close", "Close", Tone::Ghost, noop()))
-                                .child(style::decision_button("g-allow", "Allow", true, noop()))
-                                .child(style::decision_button("g-deny", "Deny", false, noop()))
-                                .child(style::text_line("g-line".into(), "Accept".into(), noop()))
-                                .child(style::mark_button("g-mark", "▶", false, noop()))
-                                .child(style::mark_button("g-mark-hot", "×", true, noop()))
-                                .child(style::badge("g-badge", "agent", noop())),
-                        ))
-                        .child(group(
-                            "Lists",
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(style::thread_row(
-                                    "g-idle",
-                                    "Idle thread".into(),
-                                    "2m".into(),
-                                    false,
-                                    None,
-                                    noop(),
-                                    noop(),
-                                ))
-                                .child(style::thread_row(
-                                    "g-on",
-                                    "Selected thread".into(),
-                                    "1h".into(),
-                                    true,
-                                    None,
-                                    noop(),
-                                    noop(),
-                                ))
-                                .child(style::thread_row(
-                                    "g-work",
-                                    "Working thread".into(),
-                                    "now".into(),
-                                    false,
-                                    Some(1),
-                                    noop(),
-                                    noop(),
-                                ))
-                                .child(style::popover().p_1().flex().flex_col().child(
-                                    style::menu_row("g-menu".into(), "Menu row".into(), noop()),
-                                )),
-                        ))
-                        .child(group(
-                            "Fields",
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(style::meta("When"))
-                                .child(style::select_face(
-                                    "g-select",
-                                    "Weekdays".into(),
-                                    false,
-                                    noop(),
-                                ))
-                                .child(style::search_mark())
-                                .child(
-                                    style::code_well()
-                                        .text_sm()
-                                        .child(div().child("fn ready() {}")),
-                                ),
-                        ))
-                        .child(group(
-                            "Thread",
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .justify_end()
-                                        .child(style::bubble().child("Ship the style guide.")),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .italic()
-                                        .text_color(style::muted())
-                                        .child("Thinking."),
-                                )
-                                .child(
-                                    style::quiet_line("g-tool")
-                                        .child(style::disclosure_line(false, "Read file"))
-                                        .on_mouse_down(MouseButton::Left, noop()),
-                                )
-                                .child(
-                                    style::panel().child(style::meta("Output")).child(
-                                        style::code_well().text_xs().child(div().child("ok")),
-                                    ),
-                                )
-                                .child(
-                                    style::notice()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(0.))
-                                                .child("execute cargo test"),
-                                        )
-                                        .child(style::decision_button(
-                                            "g-ask-allow",
-                                            "Allow",
-                                            true,
-                                            noop(),
-                                        ))
-                                        .child(style::decision_button(
-                                            "g-ask-deny",
-                                            "Deny",
-                                            false,
-                                            noop(),
-                                        )),
-                                ),
-                        ))
-                        .child(group(
-                            "Status",
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_3()
-                                .child(status_sample("running"))
-                                .child(status_sample("starting"))
-                                .child(status_sample("stopped"))
-                                .child(status_sample("unhealthy"))
-                                .child(status_sample("backing_off"))
-                                .child(status_sample("failed"))
-                                .child(status_sample("unknown")),
-                        ))
-                        .child(group(
-                            "Dialog",
-                            style::sheet()
-                                .child(style::title("New job"))
-                                .child(style::meta("Name"))
-                                .child(style::select_face(
-                                    "g-dialog-select",
-                                    "Daily".into(),
-                                    true,
-                                    noop(),
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap_2()
-                                        .child(style::button(
-                                            "g-dialog-save",
-                                            "Save",
-                                            Tone::Primary,
-                                            noop(),
-                                        ))
-                                        .child(style::button(
-                                            "g-dialog-close",
-                                            "Close",
-                                            Tone::Ghost,
-                                            noop(),
-                                        )),
-                                ),
+                        .child(Alert::error(
+                            "guide-alert-err",
+                            "File changed on disk while open.",
                         )),
-                ),
+                    &theme,
+                ))
+                .child(group(
+                    "Collapsible & Dialog",
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            Collapsible::new()
+                                .open(open)
+                                .motion_id("guide-collapsible")
+                                .w_full()
+                                .gap_1()
+                                .child(trigger)
+                                .content(collapsible_body),
+                        )
+                        .child(
+                            div().child(
+                                Button::new("guide-open-dialog")
+                                    .label("Open Sample Dialog")
+                                    .small()
+                                    .outline()
+                                    .on_click(|_, window, cx| {
+                                        window.open_dialog(cx, |dialog, _, _| {
+                                            dialog
+                                                .title("Sample Dialog")
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .child("gpui-kit Dialog mounted on Root."),
+                                                )
+                                                .footer(
+                                                    DialogFooter::new().child(
+                                                        DialogClose::new().trigger(|btn| {
+                                                            btn.label("Close").primary()
+                                                        }),
+                                                    ),
+                                                )
+                                        });
+                                    }),
+                            ),
+                        ),
+                    &theme,
+                )),
         )
 }
 
-fn group(name: &'static str, body: impl gpui::IntoElement) -> impl gpui::IntoElement {
-    div()
-        .flex()
-        .flex_col()
+fn group(
+    name: &'static str,
+    body: impl IntoElement,
+    theme: &gpui_kit::component::Theme,
+) -> impl IntoElement {
+    v_flex()
         .gap_2()
-        .child(style::title(name))
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(theme.foreground)
+                .child(name),
+        )
         .child(body)
 }
 
-fn swatch(name: &'static str, color: gpui::Rgba) -> impl gpui::IntoElement {
-    div()
-        .w(px(88.))
-        .flex()
-        .flex_col()
+fn swatch(
+    name: &'static str,
+    color: Hsla,
+    theme: &gpui_kit::component::Theme,
+) -> impl IntoElement {
+    v_flex()
+        .w(px(96.))
         .gap_1()
         .child(
             div()
                 .h(px(36.))
-                .rounded(px(8.))
+                .rounded(theme.radius)
                 .bg(color)
                 .border_1()
-                .border_color(style::border()),
+                .border_color(theme.border),
         )
-        .child(style::meta(name))
-}
-
-fn status_sample(state: &'static str) -> impl gpui::IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(style::status_icon(state))
-        .child(style::meta(state))
-}
-
-fn noop() -> impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static {
-    |_event, _window, _app| {}
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(SharedString::from(name)),
+        )
 }

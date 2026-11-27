@@ -8,15 +8,22 @@ use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
-use gpui::{
+use gpui_kit::component::badge::Badge;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Copy, Paste};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex};
+use gpui_kit::{
     App, Bounds, ClipboardItem, Context, Element, ElementId, Entity, EventEmitter, FocusHandle,
     Focusable, GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, PaintQuad, Pixels, Point as UiPoint, Rgba,
-    ScrollDelta, ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, Window, div, fill,
-    point, prelude::*, px, relative, size,
+    ScrollDelta, ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun, Window,
+    actions, div, fill, point, prelude::*, px, relative, size,
 };
 
-use crate::style;
+use crate::theme::{ansi16, ansi256};
+
+actions!(mancer_terminal, [SendInterrupt]);
 
 const CELL_FLOOR: f32 = 1.;
 
@@ -168,10 +175,10 @@ impl TerminalView {
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
-        if mods.secondary() && !mods.shift && !mods.alt && (key == "b" || key == "`") {
+        if mods.secondary(cx) && !mods.shift && !mods.alt && (key == "b" || key == "`") {
             return;
         }
-        if mods.secondary() && mods.shift && key == "c" {
+        if mods.secondary(cx) && mods.shift && key == "c" {
             self.copy_selection(cx);
             cx.stop_propagation();
             return;
@@ -192,11 +199,8 @@ impl TerminalView {
             return;
         }
         let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
-        let bracketed = self.term.mode().contains(TermMode::BRACKETED_PASTE);
-        if mods.secondary() && key == "v" {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.send(bracket_paste(&text, bracketed), cx);
-            }
+        if mods.secondary(cx) && key == "v" {
+            self.paste_clipboard(cx);
             cx.stop_propagation();
             return;
         }
@@ -220,7 +224,7 @@ impl TerminalView {
         cx.emit(TerminalEvent::Write { data });
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let lines = match event.delta {
             ScrollDelta::Lines(delta) => delta.y.round() as i32,
             ScrollDelta::Pixels(delta) => (f32::from(delta.y) / 16.).round() as i32,
@@ -245,13 +249,60 @@ impl TerminalView {
         Some(row * usize::from(self.cols) + col)
     }
 
-    fn copy_selection(&self, cx: &mut Context<Self>) {
-        let Some(range) = self.selection.clone() else {
-            return;
-        };
+    fn selected_text(&self) -> Option<String> {
+        let range = self.selection.clone()?;
         let text = selection_text(&self.term, self.cols, range);
-        if !text.is_empty() {
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn copy_selection(&self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() || self.exited.is_some() || self.id.is_none() {
+            return;
+        }
+        let bracketed = self.term.mode().contains(TermMode::BRACKETED_PASTE);
+        self.send(bracket_paste(text, bracketed), cx);
+    }
+
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.paste_text(&text, cx);
+        }
+    }
+
+    fn paste_primary(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = crate::clipboard::read_primary_or_clipboard(cx) {
+            self.paste_text(&text, cx);
+        }
+    }
+
+    fn on_copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_text().is_some() {
+            self.copy_selection(cx);
+            cx.stop_propagation();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn on_paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_clipboard(cx);
+        cx.stop_propagation();
+    }
+
+    fn on_interrupt(&mut self, _: &SendInterrupt, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.exited.is_some() || self.id.is_none() {
+            return;
+        }
+        let app_cursor = self.term.mode().contains(TermMode::APP_CURSOR);
+        if let Some(bytes) = encode_key("c", Some("c"), true, false, false, app_cursor) {
+            self.send(bytes, cx);
+            cx.stop_propagation();
         }
     }
 }
@@ -274,23 +325,35 @@ impl Render for TerminalView {
             self.cwd.clone().into()
         };
         let live = self.id.is_some() && self.exited.is_none();
+        let view_for_menu = cx.entity();
         div()
             .key_context("Terminal")
             .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
-            .bg(style::window())
+            .bg(cx.theme().background)
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_interrupt))
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                     this.selecting = true;
                     if let Some(index) = this.cell_at(event.position) {
                         this.selection = Some(index..index);
                     }
                     cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.paste_primary(cx);
+                    cx.stop_propagation();
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
@@ -305,47 +368,98 @@ impl Render for TerminalView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, _, _, cx| {
                     this.selecting = false;
+                    if let Some(text) = this.selected_text() {
+                        crate::clipboard::write_primary_selection(&text, cx);
+                    }
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, event, _, cx| this.on_scroll(event, cx)))
+            .on_scroll(cx.listener(|this, event, _, cx| this.on_scroll(event, cx)))
             .child(
-                div()
-                    .h(style::bar())
-                    .min_h(style::bar())
+                h_flex()
+                    .h(px(36.))
+                    .min_h(px(36.))
+                    .max_h(px(36.))
                     .px_2()
-                    .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .border_b_1()
-                    .border_color(style::border())
-                    .child(style::line_ink(title).text_xs().truncate())
+                    .border_color(cx.theme().border)
                     .child(
                         div()
-                            .flex()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        h_flex()
                             .items_center()
-                            .gap_1()
-                            .child(style::meta(if live { "live" } else { "idle" }))
-                            .child(style::mark_button(
-                                "term-restart",
-                                "↻",
-                                false,
-                                cx.listener(|this, _, _, cx| this.restart(cx)),
-                            ))
-                            .child(style::mark_button(
-                                "term-close",
-                                "×",
-                                false,
-                                cx.listener(|this, _, _, cx| this.close_session(cx)),
-                            )),
+                            .gap_1p5()
+                            .child(
+                                Badge::new().dot().color(if live {
+                                    cx.theme().green
+                                } else {
+                                    cx.theme().muted_foreground
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if live { "live" } else { "idle" }),
+                            )
+                            .child(
+                                Button::new("term-restart")
+                                    .icon(IconName::RotateCw)
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
+                            )
+                            .child(
+                                Button::new("term-close")
+                                    .icon(IconName::Close)
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| this.close_session(cx))),
+                            ),
                     ),
             )
             .child(
                 div()
+                    .id("terminal-grid")
                     .flex_1()
                     .min_h(px(0.))
+                    .context_menu(move |menu, _, cx| {
+                        let has_selection = view_for_menu.read(cx).selected_text().is_some();
+                        let can_paste = {
+                            let view = view_for_menu.read(cx);
+                            view.id.is_some()
+                                && view.exited.is_none()
+                                && cx
+                                    .read_from_clipboard()
+                                    .and_then(|item| item.text())
+                                    .is_some_and(|text| !text.is_empty())
+                        };
+                        let copy_view = view_for_menu.clone();
+                        let paste_view = view_for_menu.clone();
+                        menu.item(
+                            PopupMenuItem::new("Copy")
+                                .disabled(!has_selection)
+                                .on_click(move |_, _, cx| {
+                                    copy_view.update(cx, |term, cx| term.copy_selection(cx));
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Paste")
+                                .disabled(!can_paste)
+                                .on_click(move |_, _, cx| {
+                                    paste_view.update(cx, |term, cx| term.paste_clipboard(cx));
+                                }),
+                        )
+                    })
                     .child(TerminalElement { view: cx.entity() }),
             )
     }
@@ -360,14 +474,6 @@ struct TerminalPaint {
     backs: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
     cell: gpui::Size<Pixels>,
-}
-
-impl IntoElement for TerminalElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for TerminalElement {
@@ -405,9 +511,15 @@ impl Element for TerminalElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
+        let palette = TermPalette {
+            bg: cx.theme().background.into(),
+            fg: cx.theme().foreground.into(),
+            selection: cx.theme().selection.into(),
+            cursor: cx.theme().foreground.into(),
+        };
         let cell_h = window.line_height();
         let sample_font = mono(window, false);
-        let sample = shape_run(window, "M", sample_font, font_size, style::text());
+        let sample = shape_run(window, "M", sample_font, font_size, palette.fg);
         let cell_w = sample.width.max(px(CELL_FLOOR));
         let (cols, rows) = grid_size(
             f32::from(bounds.size.width),
@@ -440,7 +552,7 @@ impl Element for TerminalElement {
             let selected = selected
                 .as_ref()
                 .is_some_and(|range| range.contains(&index));
-            lines[row as usize].push(PaintCell::from_indexed(indexed.cell, selected));
+            lines[row as usize].push(PaintCell::from_indexed(indexed.cell, selected, &palette));
         }
         let cursor_row = cursor_point.line.0 + offset;
         let cursor = if cursor_row >= 0 && cursor_row < i32::from(rows) {
@@ -452,7 +564,7 @@ impl Element for TerminalElement {
                     ),
                     size(cell_w, cell_h),
                 ),
-                style::text(),
+                palette.cursor,
             ))
         } else {
             None
@@ -461,8 +573,8 @@ impl Element for TerminalElement {
         let mut shaped = Vec::new();
         for (row_index, cells) in lines.iter().enumerate() {
             let top = bounds.top() + cell_h * row_index;
-            backs.extend(back_quads(cells, bounds.left(), top, cell_w, cell_h));
-            shaped.push(shape_cells(window, cells, font_size));
+            backs.extend(back_quads(cells, bounds.left(), top, cell_w, cell_h, palette.bg));
+            shaped.push(shape_cells(window, cells, font_size, palette.fg));
         }
         TerminalPaint {
             rows: shaped,
@@ -493,11 +605,21 @@ impl Element for TerminalElement {
             let _ = line.paint(
                 point(bounds.left(), bounds.top() + cell_h * index),
                 cell_h,
+                TextAlign::Left,
+                None,
                 window,
                 cx,
             );
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct TermPalette {
+    bg: Rgba,
+    fg: Rgba,
+    selection: Rgba,
+    cursor: Rgba,
 }
 
 struct PaintCell {
@@ -510,15 +632,19 @@ struct PaintCell {
 }
 
 impl PaintCell {
-    fn from_indexed(cell: &alacritty_terminal::term::cell::Cell, selected: bool) -> Self {
+    fn from_indexed(
+        cell: &alacritty_terminal::term::cell::Cell,
+        selected: bool,
+        palette: &TermPalette,
+    ) -> Self {
         let bg = if selected {
-            style::selected()
+            palette.selection
         } else {
-            color_of(cell.bg, false)
+            color_of(cell.bg, false, palette)
         };
         Self {
             ch: if cell.c == '\0' { ' ' } else { cell.c },
-            fg: color_of(cell.fg, true),
+            fg: color_of(cell.fg, true, palette),
             bg,
             bold: cell.flags.contains(Flags::BOLD),
             italic: cell.flags.contains(Flags::ITALIC),
@@ -527,37 +653,37 @@ impl PaintCell {
     }
 }
 
-fn color_of(color: Color, foreground: bool) -> Rgba {
+fn color_of(color: Color, foreground: bool, palette: &TermPalette) -> Rgba {
     match color {
-        Color::Named(named) => named_color(named, foreground),
+        Color::Named(named) => named_color(named, foreground, palette),
         Color::Spec(rgb) => style_rgb(rgb.r, rgb.g, rgb.b),
-        Color::Indexed(index) => style::ansi256(index),
+        Color::Indexed(index) => ansi256(index),
     }
 }
 
-fn named_color(named: NamedColor, _foreground: bool) -> Rgba {
+fn named_color(named: NamedColor, _foreground: bool, palette: &TermPalette) -> Rgba {
     match named {
-        NamedColor::Black => style::ansi16(0),
-        NamedColor::Red => style::ansi16(1),
-        NamedColor::Green => style::ansi16(2),
-        NamedColor::Yellow => style::ansi16(3),
-        NamedColor::Blue => style::ansi16(4),
-        NamedColor::Magenta => style::ansi16(5),
-        NamedColor::Cyan => style::ansi16(6),
-        NamedColor::White => style::ansi16(7),
-        NamedColor::BrightBlack | NamedColor::DimBlack => style::ansi16(8),
-        NamedColor::BrightRed | NamedColor::DimRed => style::ansi16(9),
-        NamedColor::BrightGreen | NamedColor::DimGreen => style::ansi16(10),
-        NamedColor::BrightYellow | NamedColor::DimYellow => style::ansi16(11),
-        NamedColor::BrightBlue | NamedColor::DimBlue => style::ansi16(12),
-        NamedColor::BrightMagenta | NamedColor::DimMagenta => style::ansi16(13),
-        NamedColor::BrightCyan | NamedColor::DimCyan => style::ansi16(14),
-        NamedColor::BrightWhite | NamedColor::DimWhite => style::ansi16(15),
+        NamedColor::Black => ansi16(0),
+        NamedColor::Red => ansi16(1),
+        NamedColor::Green => ansi16(2),
+        NamedColor::Yellow => ansi16(3),
+        NamedColor::Blue => ansi16(4),
+        NamedColor::Magenta => ansi16(5),
+        NamedColor::Cyan => ansi16(6),
+        NamedColor::White => ansi16(7),
+        NamedColor::BrightBlack | NamedColor::DimBlack => ansi16(8),
+        NamedColor::BrightRed | NamedColor::DimRed => ansi16(9),
+        NamedColor::BrightGreen | NamedColor::DimGreen => ansi16(10),
+        NamedColor::BrightYellow | NamedColor::DimYellow => ansi16(11),
+        NamedColor::BrightBlue | NamedColor::DimBlue => ansi16(12),
+        NamedColor::BrightMagenta | NamedColor::DimMagenta => ansi16(13),
+        NamedColor::BrightCyan | NamedColor::DimCyan => ansi16(14),
+        NamedColor::BrightWhite | NamedColor::DimWhite => ansi16(15),
         NamedColor::Foreground
         | NamedColor::BrightForeground
         | NamedColor::DimForeground
-        | NamedColor::Cursor => style::text(),
-        NamedColor::Background => style::window(),
+        | NamedColor::Cursor => palette.fg,
+        NamedColor::Background => palette.bg,
     }
 }
 
@@ -571,6 +697,7 @@ fn back_quads(
     top: Pixels,
     cell_w: Pixels,
     cell_h: Pixels,
+    default_bg: Rgba,
 ) -> Vec<PaintQuad> {
     let mut quads = Vec::new();
     let mut index = 0;
@@ -581,7 +708,7 @@ fn back_quads(
         while index < cells.len() && cells[index].bg == bg {
             index += 1;
         }
-        if bg == style::window() {
+        if bg == default_bg {
             continue;
         }
         quads.push(fill(
@@ -595,10 +722,15 @@ fn back_quads(
     quads
 }
 
-fn shape_cells(window: &mut Window, cells: &[PaintCell], font_size: Pixels) -> ShapedLine {
+fn shape_cells(
+    window: &mut Window,
+    cells: &[PaintCell],
+    font_size: Pixels,
+    default_fg: Rgba,
+) -> ShapedLine {
     if cells.is_empty() {
         let font = mono(window, false);
-        return shape_run(window, " ", font, font_size, style::text());
+        return shape_run(window, " ", font, font_size, default_fg);
     }
     let mut text = String::new();
     let mut runs = Vec::new();
@@ -790,7 +922,16 @@ pub(crate) fn bracket_paste(text: &str, enabled: bool) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bracket_paste, encode_key, grid_size};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use alacritty_terminal::term::TermMode;
+    use gpui_kit::TestAppContext;
+    use gpui_kit::base::Root;
+    use gpui_kit::component::input::{Copy, Paste};
+    use gpui_kit::{AppContext as _, ClipboardItem, Entity, px, size};
+
+    use super::{TerminalEvent, TerminalView, bracket_paste, encode_key, grid_size};
 
     #[test]
     fn keys_match_the_terminal_modes() {
@@ -814,5 +955,83 @@ mod tests {
         assert_eq!(grid_size(10_000., 10_000., 8., 16.), (500, 200));
         assert_eq!(grid_size(1., 1., 8., 16.), (2, 2));
         assert_eq!(grid_size(80. * 8., 24. * 16., 8., 16.), (80, 24));
+    }
+
+    #[gpui_kit::test]
+    fn terminal_copy_and_paste_actions_and_shortcuts_work(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_mancer_theme(cx);
+            cx.bind_keys(crate::desk::app_key_bindings(cx));
+        });
+
+        let holder: Rc<RefCell<Option<Entity<TerminalView>>>> = Rc::new(RefCell::new(None));
+        let slot = holder.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let term = cx.new(TerminalView::new);
+            *slot.borrow_mut() = Some(term.clone());
+            Root::new(term, window, cx)
+        });
+        cx.simulate_resize(size(px(800.), px(400.)));
+        cx.run_until_parked();
+
+        let Some(term) = holder.borrow_mut().take() else {
+            panic!("terminal was not initialized");
+        };
+
+        let written: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(Vec::new()));
+        let written_ref = written.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&term, move |_, event: &TerminalEvent, _| {
+                if let TerminalEvent::Write { data } = event {
+                    written_ref.borrow_mut().push(data.clone());
+                }
+            })
+        });
+
+        cx.update(|window, cx| {
+            term.update(cx, |t, cx| {
+                t.mark_open("term-1".to_string(), "/tmp".to_string(), cx);
+                t.push_bytes(b"echo ok", cx);
+                t.selection = Some(0..7);
+                t.focus.focus(window, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+
+        // Copy via action and Ctrl+Insert.
+        cx.update(|window, cx| window.dispatch_action(Box::new(Copy), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())),
+            Some("echo ok".to_string())
+        );
+
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("ls -la".to_string()));
+        });
+        cx.simulate_keystrokes("shift-insert");
+        cx.run_until_parked();
+        assert_eq!(written.borrow().as_slice(), [b"ls -la".to_vec()]);
+
+        // Bracketed paste mode wraps pasted payloads.
+        cx.update(|window, cx| {
+            term.update(cx, |t, cx| {
+                t.push_bytes(b"\x1b[?2004h", cx);
+                assert!(t.term.mode().contains(TermMode::BRACKETED_PASTE));
+            });
+            window.dispatch_action(Box::new(Paste), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            written.borrow().last().cloned(),
+            Some(b"\x1b[200~ls -la\x1b[201~".to_vec())
+        );
+
+        // Ctrl+C still sends SIGINT (0x03), while Ctrl+Shift+C copies selection.
+        cx.simulate_keystrokes("ctrl-c");
+        cx.run_until_parked();
+        assert_eq!(written.borrow().last().cloned(), Some(vec![3]));
     }
 }

@@ -736,6 +736,9 @@ pub struct TerminalOpened {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerNotice {
+    TurnStarted {
+        source: TurnSource,
+    },
     Assistant {
         source: TurnSource,
         text: String,

@@ -1,15 +1,17 @@
 //! Settings pane. Agents, Bots, and Style tabs.
 
-use gpui::{Context, Entity, MouseButton, SharedString, div, prelude::*, px};
+use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _};
 use mancer_protocol::{
     AgentConfig, BotSummary, MAX_AGENT_ARGS, MAX_AGENTS, valid_agent_name, valid_agent_word,
 };
 
-use crate::composer::Composer;
-use crate::style::{self, Tone};
-
 use super::bot_builder::{self, BotBuilderPane};
-use super::{Desk, Menu};
+use super::{Desk, DeskEvent};
 
 /// Which surface fills the main pane.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,9 +30,9 @@ pub(crate) enum Section {
 
 /// One agent row on the settings page.
 pub(crate) struct AgentDraft {
-    pub name: Entity<Composer>,
-    pub program: Entity<Composer>,
-    pub args: Vec<Entity<Composer>>,
+    pub name: Entity<InputState>,
+    pub program: Entity<InputState>,
+    pub args: Vec<Entity<InputState>>,
     pub state: String,
     pub error: String,
 }
@@ -54,13 +56,11 @@ pub(super) struct SettingsState<'a> {
     pub(super) error: &'a str,
     pub(super) bots: &'a [BotSummary],
     pub(super) bot_builder: &'a BotBuilderPane,
-    pub(super) role_focused: bool,
     pub(super) section: Section,
-    pub(super) menu_search: Entity<Composer>,
-    pub(super) menu_query: &'a str,
+    pub(super) guide: Option<&'a crate::guide::GuideShowcase>,
 }
 
-/// The settings page. The left list is the section. The right area is the active tab.
+/// The settings page. Top `TabBar` switches between Agents, Bots, and Style.
 pub(super) fn view(cx: &mut Context<Desk>, state: SettingsState<'_>) -> impl gpui::IntoElement {
     let SettingsState {
         drafts,
@@ -68,22 +68,17 @@ pub(super) fn view(cx: &mut Context<Desk>, state: SettingsState<'_>) -> impl gpu
         error,
         bots,
         bot_builder,
-        role_focused,
         section,
-        menu_search,
-        menu_query,
+        guide,
     } = state;
     let names = drafts
         .iter()
-        .map(|draft| draft.name.read(cx).text().trim().to_string())
+        .map(|draft| draft.name.read(cx).value().trim().to_string())
         .collect::<Vec<_>>();
     let body = match section {
         Section::Agents => agents(cx, drafts, &names, from_cli, error).into_any_element(),
-        Section::Bots => {
-            bot_builder::view(cx, bots, bot_builder, role_focused, menu_search, menu_query)
-                .into_any_element()
-        }
-        Section::Style => style_page().into_any_element(),
+        Section::Bots => bot_builder::view(cx, bots, bot_builder).into_any_element(),
+        Section::Style => style_page(cx, guide).into_any_element(),
     };
     div()
         .flex_1()
@@ -91,85 +86,59 @@ pub(super) fn view(cx: &mut Context<Desk>, state: SettingsState<'_>) -> impl gpu
         .min_w(px(0.))
         .w_full()
         .flex()
-        .flex_row()
-        .child(sections(cx, section))
+        .flex_col()
+        .child(section_tabs(cx, section))
         .child(body)
 }
 
-fn sections(cx: &mut Context<Desk>, current: Section) -> impl gpui::IntoElement {
+fn section_tabs(cx: &mut Context<Desk>, current: Section) -> impl gpui::IntoElement {
+    let selected_index = match current {
+        Section::Agents => 0,
+        Section::Bots => 1,
+        Section::Style => 2,
+    };
     div()
-        .w(px(160.))
-        .flex_shrink_0()
-        .h_full()
-        .border_r_1()
-        .border_color(style::border())
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(section_row(
-            cx,
-            "section-agents",
-            "Agents",
-            Section::Agents,
-            current,
-        ))
-        .child(section_row(
-            cx,
-            "section-bots",
-            "Bots",
-            Section::Bots,
-            current,
-        ))
-        .child(section_row(
-            cx,
-            "section-style",
-            "Style",
-            Section::Style,
-            current,
-        ))
-}
-
-fn section_row(
-    cx: &mut Context<Desk>,
-    id: &'static str,
-    label: &'static str,
-    section: Section,
-    current: Section,
-) -> impl gpui::IntoElement {
-    let on = section == current;
-    let mut row = div()
-        .id(id)
         .w_full()
-        .px_2()
-        .py_1()
-        .rounded(px(6.))
-        .text_sm()
-        .cursor_pointer()
-        .child(style::line_ink(label));
-    if on {
-        row = row.bg(style::selected()).text_color(style::text());
-    } else {
-        row = row
-            .text_color(style::muted())
-            .hover(|mark| mark.bg(style::row_hover()).text_color(style::text()))
-            .active(|mark| mark.bg(style::row_pressed()).text_color(style::text()));
-    }
-    row.on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |desk, _, _, cx| {
-            desk.section = section;
-            desk.bot_builder.menu = super::bot_builder::BotMenu::Closed;
-            if section == Section::Bots {
-                desk.request_bot_catalog();
-                desk.link.bots();
-            }
-            cx.notify();
-        }),
-    )
+        .h(px(36.))
+        .min_h(px(36.))
+        .max_h(px(36.))
+        .px_4()
+        .flex()
+        .items_center()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            TabBar::new("settings-sections")
+                .segmented()
+                .small()
+                .selected_index(selected_index)
+                .on_click(cx.listener(|desk, index: &usize, _, cx| {
+                    let section = match *index {
+                        1 => Section::Bots,
+                        2 => Section::Style,
+                        _ => Section::Agents,
+                    };
+                    desk.section = section;
+                    if section == Section::Bots {
+                        desk.request_bot_catalog();
+                        desk.link.bots();
+                    }
+                    cx.notify();
+                }))
+                .child(Tab::new().label("Agents"))
+                .child(Tab::new().label("Bots"))
+                .child(Tab::new().label("Style")),
+        )
 }
 
-fn style_page() -> impl gpui::IntoElement {
+fn style_page(
+    cx: &mut Context<Desk>,
+    guide: Option<&crate::guide::GuideShowcase>,
+) -> impl gpui::IntoElement {
+    let content = match guide {
+        Some(showcase) => crate::guide::view(cx, showcase).into_any_element(),
+        None => div().into_any_element(),
+    };
     div()
         .flex_1()
         .min_w(px(0.))
@@ -177,7 +146,7 @@ fn style_page() -> impl gpui::IntoElement {
         .h_full()
         .flex()
         .flex_col()
-        .child(crate::guide::view())
+        .child(content)
 }
 
 fn agents(
@@ -197,29 +166,55 @@ fn agents(
         .flex()
         .flex_col()
         .gap_4()
-        .child(style::title("Agents"))
-        .child(style::meta(
-            "Each row is one program and its arguments. The page does not store API keys.",
-        ))
-        .child(style::meta(
-            "A missing claude-agent-acp or codex-acp is installed with npm.",
-        ))
-        .child(style::meta(
-            "Claude Code runs claude-agent-acp. Log in with that CLI before the first prompt.",
-        ))
-        .child(style::meta(
-            "Codex runs codex-acp. Log in with Codex before the first prompt.",
-        ))
-        .child(style::meta(
-            "Cursor runs agent acp. Log in with agent login before the first prompt.",
-        ));
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child("Agents"),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(
+                    "Each row is one program and its arguments. The page does not store API keys.",
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("A missing claude-agent-acp or codex-acp is installed with npm."),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(
+                    "Claude Code runs claude-agent-acp. Log in with that CLI before the first prompt.",
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("Codex runs codex-acp. Log in with Codex before the first prompt."),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("Cursor runs agent acp. Log in with agent login before the first prompt."),
+        );
     if from_cli {
-        body = body.child(style::alarm(
+        body = body.child(Alert::warning(
+            "settings-cli-warning",
             "This list comes from --agent. Stop mancerd and start it without --agent.",
         ));
     }
     if !error.is_empty() {
-        body = body.child(style::alarm(error.to_string()));
+        body = body.child(Alert::error("settings-error", error.to_string()));
     }
     let mut rows = div().flex().flex_col().gap_2();
     for (index, draft) in drafts.iter().enumerate() {
@@ -228,15 +223,17 @@ fn agents(
     body = body.child(rows);
     if !from_cli {
         body = body.child(preset_row(cx, names));
-        body = body.child(style::button(
-            "save-agents",
-            "Save",
-            Tone::Primary,
-            cx.listener(|desk, _, _, cx| {
-                desk.save_agents(cx);
-                cx.notify();
-            }),
-        ));
+        body = body.child(
+            div().child(
+                Button::new("save-agents")
+                    .label("Save")
+                    .primary()
+                    .on_click(cx.listener(|desk, _, _, cx| {
+                        desk.save_agents(cx);
+                        cx.notify();
+                    })),
+            ),
+        );
     }
     body
 }
@@ -253,26 +250,29 @@ fn preset_row(cx: &mut Context<Desk>, names: &[String]) -> impl gpui::IntoElemen
             .iter()
             .map(|arg| (*arg).to_string())
             .collect::<Vec<_>>();
-        row = row.child(style::button(
-            *id,
-            *label,
-            Tone::Ghost,
-            cx.listener(move |desk, _, _, cx| {
-                let words = args.iter().map(String::as_str).collect::<Vec<_>>();
-                desk.add_preset(&name, &program, &words, cx);
-                cx.notify();
-            }),
-        ));
+        row = row.child(
+            Button::new(*id)
+                .label(*label)
+                .small()
+                .outline()
+                .on_click(cx.listener(move |desk, _, window, cx| {
+                    let words = args.iter().map(String::as_str).collect::<Vec<_>>();
+                    desk.add_preset(&name, &program, &words, window, cx);
+                    cx.notify();
+                })),
+        );
     }
-    row = row.child(style::button(
-        "add-agent",
-        "Add agent",
-        Tone::Ghost,
-        cx.listener(|desk, _, _, cx| {
-            desk.add_agent(cx);
-            cx.notify();
-        }),
-    ));
+    row = row.child(
+        Button::new("add-agent")
+            .label("Add agent")
+            .icon(IconName::Plus)
+            .small()
+            .ghost()
+            .on_click(cx.listener(|desk, _, window, cx| {
+                desk.add_agent(window, cx);
+                cx.notify();
+            })),
+    );
     row
 }
 
@@ -294,46 +294,53 @@ fn agent_row(
         line = line.child(field_slot(field.clone()));
         if !from_cli {
             let row = index;
-            line = line.child(style::mark_button(
-                SharedString::from(format!("drop-arg-{index}-{arg_index}")),
-                "−",
-                false,
-                cx.listener(move |desk, _, _, cx| {
-                    desk.remove_argument(row, arg_index);
-                    cx.notify();
-                }),
-            ));
+            line = line.child(
+                Button::new(SharedString::from(format!("drop-arg-{index}-{arg_index}")))
+                    .icon(IconName::Minus)
+                    .xsmall()
+                    .ghost()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.remove_argument(row, arg_index);
+                        cx.notify();
+                    })),
+            );
         }
     }
     if !draft.state.is_empty() {
         line = line.child(
-            style::meta(draft.state.clone())
+            div()
                 .flex_none()
                 .max_w(px(88.))
-                .truncate(),
+                .truncate()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(draft.state.clone()),
         );
     }
     if !from_cli {
         let row = index;
         line = line
-            .child(style::mark_button(
-                SharedString::from(format!("add-arg-{index}")),
-                "+",
-                false,
-                cx.listener(move |desk, _, _, cx| {
-                    desk.add_argument(row, cx);
-                    cx.notify();
-                }),
-            ))
-            .child(style::mark_button(
-                SharedString::from(format!("drop-agent-{index}")),
-                "×",
-                true,
-                cx.listener(move |desk, _, _, cx| {
-                    desk.remove_draft(row);
-                    cx.notify();
-                }),
-            ));
+            .child(
+                Button::new(SharedString::from(format!("add-arg-{index}")))
+                    .icon(IconName::Plus)
+                    .xsmall()
+                    .ghost()
+                    .on_click(cx.listener(move |desk, _, window, cx| {
+                        desk.add_argument(row, window, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("drop-agent-{index}")))
+                    .icon(IconName::Close)
+                    .xsmall()
+                    .danger()
+                    .ghost()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.remove_draft(row);
+                        cx.notify();
+                    })),
+            );
     }
     let mut block = div()
         .w_full()
@@ -343,26 +350,32 @@ fn agent_row(
         .gap_1()
         .child(line);
     if !draft.error.is_empty() {
-        block = block.child(style::alarm(draft.error.clone()));
+        block = block.child(Alert::error(
+            SharedString::from(format!("agent-error-{index}")),
+            draft.error.clone(),
+        ));
     }
     block
 }
 
-fn field_slot(field: Entity<Composer>) -> gpui::Div {
-    div().flex_1().min_w(px(0.)).child(field)
+fn field_slot(field: Entity<InputState>) -> gpui::Div {
+    crate::clipboard::primary_input(field.clone(), Input::new(&field).small())
+        .flex_1()
+        .min_w(px(0.))
 }
 
 impl Desk {
-    pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pane = Pane::Settings;
-        self.menu = Menu::Closed;
         self.settings_error.clear();
         self.expect_roster = true;
         if !self.roster.is_empty() {
-            self.fill_drafts(&self.roster.clone(), cx);
+            let roster = self.roster.clone();
+            self.fill_drafts(&roster, window, cx);
         }
         self.link.config_get();
         self.link.bots();
+        cx.emit(DeskEvent::OpenSettings);
     }
 
     pub(super) fn show_agents(
@@ -371,16 +384,25 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         let refresh = self.expect_roster || self.settings_error == "agents are updating";
-        self.roster = section.agents.clone();
+        self.roster = section.agents;
         self.settings_from_cli = section.from_cli;
         if refresh {
-            self.fill_drafts(&section.agents, cx);
+            self.drafts_dirty = true;
             self.expect_roster = false;
             self.settings_error.clear();
+            if self.saving_agents {
+                self.saving_agents = false;
+                cx.emit(DeskEvent::NotifySuccess("Agents saved.".into()));
+            }
         }
     }
 
-    pub(super) fn fill_drafts(&mut self, agents: &[AgentConfig], cx: &mut Context<Self>) {
+    pub(super) fn fill_drafts(
+        &mut self,
+        agents: &[AgentConfig],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut drafts = Vec::new();
         for agent in agents {
             let program = agent.argv.first().map(String::as_str).unwrap_or("");
@@ -396,12 +418,14 @@ impl Desk {
                 args,
                 &agent.state,
                 &agent.error,
+                window,
                 cx,
             ));
         }
         self.drafts = drafts;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn make_draft<'a>(
         &mut self,
         name: &str,
@@ -409,24 +433,32 @@ impl Desk {
         args: impl IntoIterator<Item = &'a str>,
         state: &str,
         error: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AgentDraft {
-        let mut draft = AgentDraft {
-            name: cx.new(|cx| Composer::line("name", cx)),
-            program: cx.new(|cx| Composer::line("program", cx)),
-            args: Vec::new(),
-            state: state.to_string(),
-            error: error.to_string(),
-        };
-        fill_field(&draft.name, name.to_string(), cx);
-        fill_field(&draft.program, program.to_string(), cx);
+        let name_val = name.to_string();
+        let program_val = program.to_string();
+        let name_state = cx.new(|cx| InputState::new(window, cx).placeholder("name"));
+        name_state.update(cx, |s, cx| s.set_value(name_val, window, cx));
+
+        let program_state = cx.new(|cx| InputState::new(window, cx).placeholder("program"));
+        program_state.update(cx, |s, cx| s.set_value(program_val, window, cx));
+
+        let mut arg_states = Vec::new();
         for arg in args {
-            let field = cx.new(|cx| Composer::line("argument", cx));
-            fill_field(&field, arg.to_string(), cx);
-            draft.args.push(field);
+            let val = arg.to_string();
+            let field = cx.new(|cx| InputState::new(window, cx).placeholder("argument"));
+            field.update(cx, |s, cx| s.set_value(val, window, cx));
+            arg_states.push(field);
         }
         self.draft_seq = self.draft_seq.saturating_add(1);
-        draft
+        AgentDraft {
+            name: name_state,
+            program: program_state,
+            args: arg_states,
+            state: state.to_string(),
+            error: error.to_string(),
+        }
     }
 
     pub(super) fn add_preset(
@@ -434,6 +466,7 @@ impl Desk {
         name: &str,
         program: &str,
         args: &[&str],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.settings_from_cli || self.drafts.len() >= MAX_AGENTS {
@@ -442,20 +475,20 @@ impl Desk {
         if self
             .drafts
             .iter()
-            .any(|draft| draft.name.read(cx).text().trim() == name)
+            .any(|draft| draft.name.read(cx).value().trim() == name)
         {
             return;
         }
-        let draft = self.make_draft(name, program, args.iter().copied(), "", "", cx);
+        let draft = self.make_draft(name, program, args.iter().copied(), "", "", window, cx);
         self.drafts.push(draft);
     }
 
-    pub(super) fn add_agent(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn add_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_from_cli || self.drafts.len() >= MAX_AGENTS {
             self.settings_error = "too many agents".to_string();
             return;
         }
-        let draft = self.make_draft("", "", std::iter::empty(), "", "", cx);
+        let draft = self.make_draft("", "", std::iter::empty(), "", "", window, cx);
         self.drafts.push(draft);
     }
 
@@ -468,7 +501,12 @@ impl Desk {
         }
     }
 
-    pub(super) fn add_argument(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn add_argument(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let full = self
             .drafts
             .get(index)
@@ -477,10 +515,13 @@ impl Desk {
             self.settings_error = "too many arguments".to_string();
             return;
         }
-        let Some(draft) = self.drafts.get_mut(index) else {
+        if self.drafts.get(index).is_none() {
             return;
-        };
-        draft.args.push(cx.new(|cx| Composer::line("argument", cx)));
+        }
+        let field = cx.new(|cx| InputState::new(window, cx).placeholder("argument"));
+        if let Some(draft) = self.drafts.get_mut(index) {
+            draft.args.push(field);
+        }
     }
 
     pub(super) fn remove_argument(&mut self, index: usize, arg: usize) {
@@ -501,9 +542,13 @@ impl Desk {
             Ok(agents) => {
                 self.settings_error.clear();
                 self.expect_roster = true;
+                self.saving_agents = true;
                 self.link.config_set(agents);
             }
-            Err(message) => self.settings_error = message,
+            Err(message) => {
+                self.settings_error = message.clone();
+                cx.emit(DeskEvent::NotifyError(message.into()));
+            }
         }
     }
 }
@@ -521,7 +566,7 @@ pub(super) fn collect_agents(
     let mut seen = Vec::new();
     let mut agents = Vec::new();
     for draft in drafts {
-        let name = draft.name.read(cx).text().trim().to_string();
+        let name = draft.name.read(cx).value().trim().to_string();
         if !valid_agent_name(&name) {
             return Err("invalid agent name".to_string());
         }
@@ -529,13 +574,13 @@ pub(super) fn collect_agents(
             return Err("duplicate agent name".to_string());
         }
         seen.push(name.clone());
-        let program = draft.program.read(cx).text().trim().to_string();
+        let program = draft.program.read(cx).value().trim().to_string();
         if !valid_agent_word(&program) {
             return Err("invalid argument".to_string());
         }
         let mut argv = vec![program];
         for field in &draft.args {
-            let word = field.read(cx).text().trim().to_string();
+            let word = field.read(cx).value().trim().to_string();
             if word.is_empty() {
                 continue;
             }
@@ -555,11 +600,4 @@ pub(super) fn collect_agents(
         });
     }
     Ok(agents)
-}
-
-pub(super) fn fill_field(field: &Entity<Composer>, text: String, cx: &mut Context<Desk>) {
-    field.update(cx, |composer, cx| {
-        let cursor = text.len();
-        composer.apply_text(text, cursor, cx);
-    });
 }

@@ -1,38 +1,132 @@
 //! Service list and fault text.
 
-use gpui::{AnyElement, Context, MouseButton, SharedString, div, prelude::*, px};
-
-use crate::style;
+use gpui::{AnyElement, App, Context, MouseButton, SharedString, div, prelude::*, px};
+use gpui_kit::component::badge::Badge;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
+use gpui_kit::component::collapsible::Collapsible;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 
 use super::rail::ServiceView;
 use super::*;
 
-pub(super) fn service_pane(cx: &mut Context<Desk>, services: ServiceView<'_>) -> impl IntoElement {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StatusKind {
+    Running,
+    Starting,
+    Stopped,
+    Unhealthy,
+    BackingOff,
+    Failed,
+    Unknown,
+}
+
+pub(super) fn status_kind(state: &str) -> StatusKind {
+    match state {
+        "running" => StatusKind::Running,
+        "starting" => StatusKind::Starting,
+        "stopped" => StatusKind::Stopped,
+        "unhealthy" => StatusKind::Unhealthy,
+        "backing_off" => StatusKind::BackingOff,
+        "failed" => StatusKind::Failed,
+        _ => StatusKind::Unknown,
+    }
+}
+
+pub(super) fn status_mark(state: &str, cx: &App) -> AnyElement {
+    let inner: AnyElement = match status_kind(state) {
+        StatusKind::Running => Badge::new().dot().color(cx.theme().green).into_any_element(),
+        StatusKind::Starting => Spinner::new()
+            .xsmall()
+            .color(cx.theme().ring)
+            .into_any_element(),
+        StatusKind::Stopped => Icon::new(IconName::Square)
+            .xsmall()
+            .text_color(cx.theme().muted_foreground)
+            .into_any_element(),
+        StatusKind::Unhealthy => Icon::new(IconName::TriangleAlert)
+            .xsmall()
+            .text_color(cx.theme().warning)
+            .into_any_element(),
+        StatusKind::BackingOff => Icon::new(IconName::RotateCw)
+            .xsmall()
+            .text_color(cx.theme().warning)
+            .into_any_element(),
+        StatusKind::Failed => Icon::new(IconName::CircleX)
+            .xsmall()
+            .text_color(cx.theme().danger_foreground)
+            .into_any_element(),
+        StatusKind::Unknown => Icon::new(IconName::Info)
+            .xsmall()
+            .text_color(cx.theme().muted_foreground)
+            .into_any_element(),
+    };
+    div()
+        .w(px(14.))
+        .h(px(14.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(inner)
+        .into_any_element()
+}
+
+pub(super) fn service_pane_body(
+    cx: &mut Context<Desk>,
+    services: ServiceView<'_>,
+) -> impl IntoElement {
     let ServiceView {
         rows,
         open,
         logs,
         trace,
     } = services;
-    let mut pane = style::side_block("services")
-        .max_h(px(340.))
-        .child(style::meta("Services"));
+    let mut pane = v_flex()
+        .id("services")
+        .overflow_hidden()
+        .bg(cx.theme().background)
+        .size_full()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .p_2()
+        .gap_2();
     if rows.is_empty() {
-        return pane.child(style::meta("No services."));
+        return pane.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("No services."),
+        );
     }
     for service in rows {
         let id = service.id.clone();
         let name: SharedString = service.name.clone().into();
         let row_id: SharedString = format!("svc-{id}").into();
-        let mut item = div().w_full().flex().flex_col().gap_1().child(
-            style::hover_row(row_id)
-                .flex()
+        let is_open = open == Some(service.id.as_str());
+        let mut item = v_flex().w_full().gap_1().child(
+            h_flex()
+                .id(row_id)
+                .rounded(cx.theme().radius)
+                .px_2()
+                .py_1()
+                .cursor_pointer()
+                .when(is_open, |row| row.bg(cx.theme().list_active))
+                .hover(|row| row.bg(cx.theme().list_hover))
                 .items_center()
                 .gap_2()
                 .min_w(px(0.))
                 .text_xs()
-                .child(style::line_ink(name).flex_1().min_w(px(0.)).truncate())
-                .child(style::status_icon(&service.state))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_color(cx.theme().foreground)
+                        .truncate()
+                        .child(name),
+                )
+                .child(status_mark(&service.state, cx))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |desk, _, _, cx| {
@@ -41,30 +135,41 @@ pub(super) fn service_pane(cx: &mut Context<Desk>, services: ServiceView<'_>) ->
                     }),
                 ),
         );
-        if open == Some(service.id.as_str()) {
+        if is_open {
             let stop_id = service.id.clone();
             let restart_id = service.id.clone();
             item = item.child(fault_row(cx, &service.id, logs, trace));
             item = item.child(
-                div()
-                    .flex()
+                h_flex()
                     .gap_2()
-                    .child(style::text_line(
-                        SharedString::from(format!("stop-{}", service.id)),
-                        "Stop".into(),
-                        cx.listener(move |desk, _, _, cx| {
-                            desk.stop_service(stop_id.clone());
-                            cx.notify();
-                        }),
-                    ))
-                    .child(style::text_line(
-                        SharedString::from(format!("restart-{}", service.id)),
-                        "Restart".into(),
-                        cx.listener(move |desk, _, _, cx| {
-                            desk.restart_service(restart_id.clone());
-                            cx.notify();
-                        }),
-                    )),
+                    .items_center()
+                    .child(
+                        Button::new(SharedString::from(format!("stop-{}", service.id)))
+                            .label("Stop")
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |desk, _, _, cx| {
+                                desk.stop_service(stop_id.clone());
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("restart-{}", service.id)))
+                            .label("Restart")
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |desk, _, _, cx| {
+                                desk.restart_service(restart_id.clone());
+                                cx.notify();
+                            })),
+                    )
+                    .when(!logs.is_empty(), |row| {
+                        row.child(
+                            Clipboard::new(SharedString::from(format!("copy-svc-{}", service.id)))
+                                .xsmall()
+                                .value(logs.to_string()),
+                        )
+                    }),
             );
         }
         pane = pane.child(item);
@@ -149,67 +254,68 @@ pub(super) fn fault_row(cx: &mut Context<Desk>, id: &str, logs: &str, open: bool
         .lines()
         .filter(|line| line.trim() != fault.summary)
         .collect();
-    let mut column = div()
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .text_xs()
-                .text_color(if fault.exception {
-                    style::danger()
-                } else {
-                    style::muted()
-                })
-                .child(style::line_ink(fault.summary.clone())),
-        );
+    let mut column = v_flex().w_full().min_w(px(0.)).gap_1().child(
+        div()
+            .text_xs()
+            .text_color(if fault.exception {
+                cx.theme().danger_foreground
+            } else {
+                cx.theme().muted_foreground
+            })
+            .child(fault.summary.clone()),
+    );
     if !stack.is_empty() {
-        column = column.child(
-            div()
-                .id(SharedString::from(format!("fault-{id}")))
-                .py(px(1.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .text_xs()
-                .text_color(style::muted())
-                .cursor_pointer()
-                .hover(|row| row.bg(style::row_hover()).text_color(style::text()))
-                .child(style::disclosure(open))
-                .child(style::line_ink("Trace"))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|desk, _, _, cx| {
-                        desk.toggle_trace();
-                        cx.notify();
-                    }),
-                ),
-        );
-    }
-    if open && !stack.is_empty() {
-        let mut list = div()
+        let chevron = if open {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        let trigger = h_flex()
+            .id(SharedString::from(format!("fault-{id}")))
+            .py_0p5()
+            .items_center()
+            .gap_1p5()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .cursor_pointer()
+            .hover(|row| row.bg(cx.theme().list_hover).text_color(cx.theme().foreground))
+            .child(Icon::new(chevron).xsmall())
+            .child("Trace")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|desk, _, _, cx| {
+                    desk.toggle_trace();
+                    cx.notify();
+                }),
+            );
+
+        let mut list = v_flex()
             .id(SharedString::from(format!("trace-{id}")))
             .max_h(px(140.))
             .overflow_y_scroll()
-            .flex()
-            .flex_col()
             .text_xs()
-            .text_color(style::muted());
+            .text_color(cx.theme().muted_foreground);
         for line in stack {
             list = list.child(div().child(line.to_string()));
         }
-        column = column.child(list);
+
+        column = column.child(
+            Collapsible::new()
+                .open(open)
+                .motion_id(SharedString::from(format!("trace-col-{id}")))
+                .w_full()
+                .min_w(px(0.))
+                .gap_1()
+                .child(trigger)
+                .content(list),
+        );
     }
     column.into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::style::{StatusKind, status_kind};
-
-    use super::fault_from;
+    use super::{StatusKind, fault_from, status_kind};
 
     #[test]
     fn a_service_log_keeps_the_exception_and_the_trace() -> Result<(), String> {
