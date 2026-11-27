@@ -96,6 +96,10 @@ impl Desk {
                     self.fail_call(message);
                 }
                 Note::Models { target, list } => {
+                    if matches!(target, TurnSource::Chief { .. } | TurnSource::Bot { .. }) {
+                        self.bot_builder.models = list.models.clone();
+                        self.bot_builder.catalog_levels = list.catalog_levels.clone();
+                    }
                     if self.thread.target.as_ref() == Some(&target) {
                         self.model = list.current;
                         self.thinking = list.thinking;
@@ -128,6 +132,9 @@ impl Desk {
                 Note::Deleted { target, opened } => self.deleted(target, opened),
                 Note::Agents(section) => self.show_agents(section, cx),
                 Note::Bots(rows) => {
+                    if matches!(self.thread.target, Some(TurnSource::Bot { .. })) {
+                        self.start_error.clear();
+                    }
                     sync_bots_and_takeovers(&mut self.bots, &mut self.takeovers, rows);
                 }
                 Note::BotSaved(summary) => {
@@ -414,6 +421,7 @@ impl Desk {
             entry.ws_url = Some(opened.ws_url.clone());
         }
         self.live_views.insert(bot_id, opened);
+        self.start_error.clear();
     }
 
     fn fail_call(&mut self, message: String) {

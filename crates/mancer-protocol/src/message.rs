@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path};
 use std::str::FromStr;
@@ -574,6 +575,9 @@ pub struct ModelList {
     pub models: Vec<String>,
     #[serde(default)]
     pub levels: Vec<String>,
+    /// Reasoning levels for each catalog id. Empty on older servers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub catalog_levels: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

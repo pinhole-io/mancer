@@ -242,47 +242,84 @@ impl BotHost {
         prompt: Option<String>,
     ) -> Result<BotSummary, String> {
         let coven_id = to_coven_id(bot_id)?;
+        let existing = self
+            .store
+            .get_bot(&coven_id)
+            .await
+            .map_err(|err| err.to_string())?;
         self.store
             .cancel_wake(&coven_id)
             .await
             .map_err(|err| err.to_string())?;
+        let text = prompt
+            .map(|prompt| prompt.trim().to_string())
+            .filter(|prompt| !prompt.is_empty())
+            .unwrap_or_else(|| {
+                let role = existing.spec.system_prompt.trim();
+                if role.is_empty() {
+                    "You are awake. Inspect your state and continue your role.".to_string()
+                } else {
+                    format!("You are awake. Carry out your role:\n\n{role}")
+                }
+            });
+        let roster = self.ensure_roster().await?;
+        roster.set_credentials(provider_credentials(&self.settings));
         self.store
-            .set_presence(&coven_id, &coven::BotPresence::Idle)
+            .set_presence(&coven_id, &coven::BotPresence::Working)
             .await
             .map_err(|err| err.to_string())?;
-
-        if let Some(text) = prompt
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-        {
-            let roster = self.ensure_roster().await?;
-            let host = Arc::clone(self);
-            let bid = bot_id.clone();
-            let cid = coven_id.clone();
-            tokio::spawn(async move {
-                let source = TurnSource::Bot {
-                    bot_id: bid.clone(),
-                    thread_id: DEFAULT_THREAD_ID.to_string(),
-                };
-                if host.hub.try_begin_turn(source.clone(), None).is_err() {
-                    return;
-                }
-                let (approval, callbacks) = host.build_turn_bridges(&bid, DEFAULT_THREAD_ID, None);
-                let _ = roster
-                    .run_turn(BotTurnRequest {
-                        bot_id: cid,
-                        thread_id: DEFAULT_THREAD_ID.to_string(),
-                        user_text: text.clone(),
-                        unattended: false,
-                        approval: Some(approval),
-                        callbacks: Some(callbacks),
-                    })
-                    .await;
-                host.record_thread_activity(&bid, DEFAULT_THREAD_ID, Some(&text), None);
-                host.hub.end_turn_source(&source);
-                host.hub.send_event(ServerNotice::TurnEnded { source });
-            });
+        let source = TurnSource::Bot {
+            bot_id: bot_id.clone(),
+            thread_id: DEFAULT_THREAD_ID.to_string(),
+        };
+        if let Err(err) = self.hub.try_begin_turn(source.clone(), None) {
+            let _ = self
+                .store
+                .set_presence(&coven_id, &coven::BotPresence::Idle)
+                .await;
+            return Err(err.to_string());
         }
+        let host = Arc::clone(self);
+        let bid = bot_id.clone();
+        let cid = coven_id.clone();
+        tokio::spawn(async move {
+            let (approval, callbacks) = host.build_turn_bridges(&bid, DEFAULT_THREAD_ID, None);
+            let outcome = roster
+                .run_turn(BotTurnRequest {
+                    bot_id: cid.clone(),
+                    thread_id: DEFAULT_THREAD_ID.to_string(),
+                    user_text: text.clone(),
+                    unattended: false,
+                    approval: Some(approval),
+                    callbacks: Some(callbacks),
+                })
+                .await;
+            if let Err(err) = outcome {
+                let message = err.to_string();
+                eprintln!("mancerd: bot wake turn failed: {message}");
+                let _ = host
+                    .store
+                    .set_presence(
+                        &cid,
+                        &coven::BotPresence::Errored {
+                            message: message.clone(),
+                        },
+                    )
+                    .await;
+                host.hub.send_event(ServerNotice::Error {
+                    source: Some(source.clone()),
+                    message,
+                });
+                if let Ok(summary) = host.get_bot_summary(&bid).await {
+                    host.hub
+                        .send_event(ServerNotice::BotChanged { bot: summary });
+                }
+            } else {
+                host.record_thread_activity(&bid, DEFAULT_THREAD_ID, Some(&text), None);
+            }
+            host.hub.end_turn_source(&source);
+            host.hub.send_event(ServerNotice::TurnEnded { source });
+        });
 
         let summary = self.get_bot_summary(bot_id).await?;
         self.hub.send_event(ServerNotice::BotChanged {

@@ -280,7 +280,7 @@ impl BotHostCallbacks for BotCallbacksBridge {
                     thread_id: self.thread_id.clone(),
                 },
                 kind: ToolKind::Read,
-                title: format!("Question: {}", clip_chars(&question, 120)),
+                title: format!("Question: {}", clip_chars(&question, 400)),
                 command: None,
                 path: None,
                 project: Some(self.folder.display().to_string()),
@@ -357,13 +357,14 @@ pub(super) fn spawn_event_forwarder(
                 }
                 BotTurnEvent::ToolCallStarted {
                     bot_id,
+                    call_id,
                     tool_name,
                     arguments,
                 } => {
                     if let Some(source) = lookup_source(&active_threads, &bot_id) {
                         hub.send_event(ServerNotice::Tool {
                             source,
-                            id: String::new(),
+                            id: call_id,
                             text: clip_chars(&tool_name, 500),
                             input: arguments,
                             output: String::new(),
@@ -372,6 +373,7 @@ pub(super) fn spawn_event_forwarder(
                 }
                 BotTurnEvent::ToolCallFinished {
                     bot_id,
+                    call_id,
                     tool_name,
                     ok,
                     result,
@@ -381,7 +383,7 @@ pub(super) fn spawn_event_forwarder(
                         let output = if ok { result } else { error };
                         hub.send_event(ServerNotice::Tool {
                             source,
-                            id: String::new(),
+                            id: call_id,
                             text: clip_chars(&tool_name, 500),
                             input: String::new(),
                             output,

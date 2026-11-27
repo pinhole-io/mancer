@@ -104,6 +104,8 @@ impl Render for Desk {
                     bot_builder: &self.bot_builder,
                     role_focused,
                     section: self.section,
+                    menu_search: self.menu_search.clone(),
+                    menu_query: &self.menu_query,
                 },
             ));
         } else {
@@ -190,6 +192,9 @@ impl Render for Desk {
                             _ => column,
                         },
                     };
+                }
+                if !self.start_error.is_empty() {
+                    column = column.child(style::alarm(self.start_error.clone()));
                 }
                 if show_wait {
                     column = column.child(

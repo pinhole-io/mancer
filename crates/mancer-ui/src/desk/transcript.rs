@@ -344,6 +344,7 @@ pub(super) fn agent_board(
 
 pub(super) fn tool_card(cx: &mut Context<Desk>, card: &ToolCard, open: bool) -> AnyElement {
     let id = card.id.clone();
+    let label = tool_card_label(card, open);
     let mut column = if open {
         style::panel()
     } else {
@@ -351,7 +352,7 @@ pub(super) fn tool_card(cx: &mut Context<Desk>, card: &ToolCard, open: bool) -> 
     };
     column = column.child(
         style::quiet_line(SharedString::from(format!("tool-card-{id}")))
-            .child(style::disclosure_line(open, card.title.clone()))
+            .child(style::disclosure_line(open, label))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |desk, _, _, cx| {
@@ -365,6 +366,39 @@ pub(super) fn tool_card(cx: &mut Context<Desk>, card: &ToolCard, open: bool) -> 
         column = column.child(tool_section(&card.id, "output", "Output", &card.output));
     }
     column.into_any_element()
+}
+
+fn tool_card_label(card: &ToolCard, open: bool) -> String {
+    if open {
+        return card.title.clone();
+    }
+    let args = compact_tool_preview(&card.input, 96);
+    if args.is_empty() {
+        card.title.clone()
+    } else {
+        format!("{}  {args}", card.title)
+    }
+}
+
+fn compact_tool_preview(raw: &str, max_chars: usize) -> String {
+    let mut collapsed = String::new();
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+        if collapsed.chars().count() >= max_chars {
+            collapsed.push('…');
+            break;
+        }
+    }
+    collapsed
 }
 
 pub(super) fn tool_section(card_id: &str, kind: &str, label: &str, text: &str) -> AnyElement {

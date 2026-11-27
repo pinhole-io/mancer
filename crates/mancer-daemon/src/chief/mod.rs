@@ -426,7 +426,7 @@ impl ChiefHost {
                     ToolPoint::Call => {
                         stream_hub.send_event(ServerNotice::Tool {
                             source: stream_source.clone(),
-                            id: String::new(),
+                            id: tool_piece.call_id,
                             text: tool_piece.name.chars().take(500).collect(),
                             input: tool_piece.arguments,
                             output: String::new(),
@@ -445,7 +445,7 @@ impl ChiefHost {
                         });
                         stream_hub.send_event(ServerNotice::Tool {
                             source: stream_source.clone(),
-                            id: String::new(),
+                            id: tool_piece.call_id,
                             text: tool_piece.name.chars().take(500).collect(),
                             input: String::new(),
                             output,

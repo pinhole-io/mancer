@@ -385,10 +385,6 @@ pub(crate) fn launch() {
                         role_prompt: cx.new(|cx| {
                             Composer::area("Role instructions (Shift+Enter for newline)", cx)
                         }),
-                        model: cx.new(|cx| Composer::line("model (optional)", cx)),
-                        thinking: cx.new(|cx| {
-                            Composer::line("thinking (optional, e.g. low, medium, high)", cx)
-                        }),
                         profile_id: cx.new(|cx| Composer::line("profile id (optional)", cx)),
                         credential_aliases: cx.new(|cx| {
                             Composer::line("credential aliases, comma-separated (optional)", cx)

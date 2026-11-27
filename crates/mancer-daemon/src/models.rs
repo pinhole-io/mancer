@@ -1,6 +1,8 @@
 //! Harn-backed SuperGlue gateway credentials and live model catalog resolution
 //! for every in-process model caller inside `mancerd` (Chief, Coven bots, and titles).
 
+use std::collections::BTreeMap;
+
 use coven::{DEFAULT_MODEL, DEFAULT_THINKING};
 use jig::{ApiMode, SuperGlueCompleter};
 use mancer_protocol::ModelList;
@@ -182,11 +184,16 @@ fn assemble_model_list(
         .map(str::to_string)
         .unwrap_or(default_thinking);
     let levels = thinking_levels(&current);
+    let mut catalog_levels = BTreeMap::new();
+    for model in &models {
+        catalog_levels.insert(model.clone(), thinking_levels(model));
+    }
     ModelList {
         current,
         thinking,
         models,
         levels,
+        catalog_levels,
     }
 }
 
@@ -241,6 +248,12 @@ mod tests {
         assert_eq!(list.current, "anthropic:claude-opus-4-6");
         assert_eq!(list.models.len(), 2);
         assert_eq!(list.levels, thinking_levels("anthropic:claude-opus-4-6"));
+        assert_eq!(
+            list.catalog_levels
+                .get("openai:gpt-6-luna")
+                .map(Vec::as_slice),
+            Some(thinking_levels("openai:gpt-6-luna").as_slice())
+        );
     }
 
     #[tokio::test]

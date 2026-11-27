@@ -720,6 +720,7 @@ impl Desk {
     }
 
     pub(super) fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        self.bot_builder.menu = super::bot_builder::BotMenu::Closed;
         self.menu = if self.menu == menu {
             Menu::Closed
         } else {
@@ -744,6 +745,11 @@ impl Desk {
     }
 
     pub(super) fn pick_menu_match(&mut self, cx: &mut Context<Self>) {
+        if self.pick_bot_menu_match() {
+            self.clear_menu_query(cx);
+            cx.notify();
+            return;
+        }
         match self.menu {
             Menu::Agents => {
                 if let Some(first) = self.filtered_new_chat_choices().into_iter().next() {

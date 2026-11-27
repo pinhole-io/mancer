@@ -56,6 +56,8 @@ pub(super) struct SettingsState<'a> {
     pub(super) bot_builder: &'a BotBuilderPane,
     pub(super) role_focused: bool,
     pub(super) section: Section,
+    pub(super) menu_search: Entity<Composer>,
+    pub(super) menu_query: &'a str,
 }
 
 /// The settings page. The left list is the section. The right area is the active tab.
@@ -68,6 +70,8 @@ pub(super) fn view(cx: &mut Context<Desk>, state: SettingsState<'_>) -> impl gpu
         bot_builder,
         role_focused,
         section,
+        menu_search,
+        menu_query,
     } = state;
     let names = drafts
         .iter()
@@ -75,7 +79,10 @@ pub(super) fn view(cx: &mut Context<Desk>, state: SettingsState<'_>) -> impl gpu
         .collect::<Vec<_>>();
     let body = match section {
         Section::Agents => agents(cx, drafts, &names, from_cli, error).into_any_element(),
-        Section::Bots => bot_builder::view(cx, bots, bot_builder, role_focused).into_any_element(),
+        Section::Bots => {
+            bot_builder::view(cx, bots, bot_builder, role_focused, menu_search, menu_query)
+                .into_any_element()
+        }
         Section::Style => style_page().into_any_element(),
     };
     div()
@@ -152,7 +159,9 @@ fn section_row(
         MouseButton::Left,
         cx.listener(move |desk, _, _, cx| {
             desk.section = section;
+            desk.bot_builder.menu = super::bot_builder::BotMenu::Closed;
             if section == Section::Bots {
+                desk.request_bot_catalog();
                 desk.link.bots();
             }
             cx.notify();
