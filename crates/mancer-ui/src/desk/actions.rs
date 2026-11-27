@@ -731,7 +731,6 @@ impl Desk {
             return;
         }
         if self.menu == Menu::Models
-            && self.models.is_empty()
             && let Some(target) = self.thread.target.clone()
         {
             self.link.models(target);

@@ -136,7 +136,9 @@ pub(super) async fn run_desk_call(
                 serde_json::to_value(&opened).map_err(|err| err.to_string())
             }
             OpenTarget::Chief { thread_id } => {
-                let opened = chief.open_thread(thread_id.as_deref(), folder.as_deref());
+                let opened = chief
+                    .open_thread(thread_id.as_deref(), folder.as_deref())
+                    .await;
                 serde_json::to_value(&opened).map_err(|err| err.to_string())
             }
         },
@@ -163,7 +165,7 @@ pub(super) async fn run_desk_call(
                 serde_json::to_value(&list).map_err(|err| err.to_string())
             }
             TurnSource::Chief { .. } => {
-                let list = chief.models();
+                let list = chief.models().await?;
                 serde_json::to_value(&list).map_err(|err| err.to_string())
             }
         },
@@ -177,7 +179,7 @@ pub(super) async fn run_desk_call(
                 serde_json::to_value(&list).map_err(|err| err.to_string())
             }
             TurnSource::Chief { .. } => {
-                let list = chief.set_model(&model);
+                let list = chief.set_model(&model).await;
                 serde_json::to_value(&list).map_err(|err| err.to_string())
             }
         },

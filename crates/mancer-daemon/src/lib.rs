@@ -6,6 +6,7 @@ mod chief;
 mod fs;
 mod jobs;
 mod mcp;
+mod models;
 mod porque;
 mod review;
 mod server;

@@ -13,7 +13,6 @@ use superglue::guardrails::GuardrailRegistry;
 use superglue::hooks::HookRegistry;
 use superglue::http::{ClientConfig, HttpClient};
 use superglue::openai::ChatMessage;
-use superglue::providers::ProviderCredentials;
 use superglue::tools::ToolRegistry;
 
 const TITLE_CHARS: usize = 80;
@@ -203,8 +202,11 @@ fn clip_chars(text: &str, max: usize) -> String {
 
 async fn ask(model: &str, message: &str) -> Result<Option<String>, String> {
     let http = HttpClient::new(ClientConfig::default()).map_err(|error| error.to_string())?;
-    let mut options = ChatOptions::new("https://api.openai.com", "", model);
-    options.provider_credentials = Some(std::sync::Arc::new(ProviderCredentials::from_env()));
+    let base_url = crate::models::gateway_or_openai_base_url_env();
+    let mut options = ChatOptions::new(&base_url, "", model);
+    options.provider_credentials = Some(std::sync::Arc::new(
+        crate::models::provider_credentials_env(),
+    ));
     options.max_tool_rounds = 1;
     options.max_completion_tokens = Some(32);
     options.system_prompt = Some(TITLE_SYSTEM.to_string());

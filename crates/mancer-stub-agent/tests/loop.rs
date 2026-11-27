@@ -468,6 +468,20 @@ fn end_to_end_bot_save_open_prompt_and_live_view_over_socket() -> Result<(), Str
         let kevin_mock = KevinMockServer::start().await;
         let openai_mock = WireMockServer::start().await;
 
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "object": "list",
+                "data": [
+                    { "id": "openai:gpt-6-luna" },
+                    { "id": "anthropic:claude-opus-4-6" },
+                    { "id": "openrouter:deepseek/deepseek-v4.1-flash" },
+                    { "id": "openai:text-embedding-3-small" }
+                ]
+            })))
+            .mount(&openai_mock)
+            .await;
+
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(
@@ -556,6 +570,40 @@ fn end_to_end_bot_save_open_prompt_and_live_view_over_socket() -> Result<(), Str
             bot_id: bot_id.clone(),
             thread_id: "main".to_string(),
         }
+    );
+    assert!(opened.models.contains(&"openai:gpt-6-luna".to_string()));
+    assert!(
+        opened
+            .models
+            .contains(&"anthropic:claude-opus-4-6".to_string())
+    );
+    assert!(
+        !opened
+            .models
+            .contains(&"openai:text-embedding-3-small".to_string())
+    );
+
+    let chief_opened = client
+        .open_thread(
+            &started.session_id,
+            &OpenTarget::Chief { thread_id: None },
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(
+        chief_opened
+            .models
+            .contains(&"openai:gpt-6-luna".to_string())
+    );
+    assert!(
+        chief_opened
+            .models
+            .contains(&"openrouter:deepseek/deepseek-v4.1-flash".to_string())
+    );
+    assert!(
+        !chief_opened
+            .models
+            .contains(&"openai:text-embedding-3-small".to_string())
     );
 
     let events = run_prompt(

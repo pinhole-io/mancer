@@ -73,7 +73,10 @@ async fn launch_queued_job_async(parts: SharedParts, ask: crate::jobs::JobAsk) {
     let target_raw = ask.agent.trim();
     if target_raw == "chief" {
         let thread_id = format!("job-{}", ask.run);
-        let _ = parts.chief.open_thread(Some(&thread_id), folder.to_str());
+        let _ = parts
+            .chief
+            .open_thread(Some(&thread_id), folder.to_str())
+            .await;
         let source = TurnSource::Chief {
             thread_id: thread_id.clone(),
         };

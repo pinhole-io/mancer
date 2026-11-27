@@ -10,19 +10,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use coven::{BotRoster, BotStore, BotTurnRequest, DEFAULT_THREAD_ID, VmLeaseManager};
+use coven::{
+    BotRoster, BotRosterConfig, BotStore, BotTurnRequest, DEFAULT_THREAD_ID, VmLeaseManager,
+};
 use mancer_lua::Runtime;
 use mancer_protocol::{
     BotConfig, BotId, BotList, BotSummary, DeletedThread, LiveViewOpened, ModelList, OpenedThread,
     ServerNotice, ThreadRow, TurnSource,
 };
 use serde_json::{Value, json};
-use superglue::providers::{ProviderCredentials, ProviderId};
+use superglue::http::{ClientConfig, HttpClient};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::Settings;
 use crate::agents::utc_stamp;
+use crate::models::{
+    default_model_and_thinking, gateway_or_openai_base_url, provider_credentials,
+    resolve_model_list_best_effort, resolve_model_list_strict,
+};
 use crate::server::Hub;
 use crate::titles::state_dir;
 
@@ -30,16 +36,6 @@ use bridge::{
     BotApprovalBridge, BotCallbacksBridge, from_coven_id, from_coven_summary, map_entries_to_lines,
     spawn_event_forwarder, to_coven_id, to_coven_spec,
 };
-
-const BOT_MODELS: &[&str] = &[
-    "gpt-5.4-mini",
-    "gpt-5.4",
-    "claude-sonnet-4-6",
-    "claude-opus-4-6",
-];
-const BOT_LEVELS: &[&str] = &["none", "low", "medium", "high"];
-const DEFAULT_BOT_MODEL: &str = "gpt-5.4-mini";
-const DEFAULT_BOT_THINKING: &str = "none";
 
 #[derive(Clone, Debug)]
 struct StoredBotThread {
@@ -53,6 +49,7 @@ struct StoredBotThread {
 pub(crate) struct BotHost {
     store: BotStore,
     roster: Mutex<Option<Arc<BotRoster>>>,
+    http: HttpClient,
     threads_path: PathBuf,
     threads: StdMutex<BTreeMap<(String, String), StoredBotThread>>,
     active_threads: Arc<StdMutex<HashMap<String, (BotId, String)>>>,
@@ -81,12 +78,14 @@ impl BotHost {
             .await
             .map_err(|err| format!("failed to open bot store: {err}"))?;
 
+        let http = HttpClient::new(ClientConfig::default()).map_err(|err| err.to_string())?;
         let threads_path = base_dir.join("threads.json");
         let threads = load_threads(&threads_path);
 
         let host = Arc::new(Self {
             store,
             roster: Mutex::new(None),
+            http,
             threads_path,
             threads: StdMutex::new(threads),
             active_threads: Arc::new(StdMutex::new(HashMap::new())),
@@ -126,8 +125,8 @@ impl BotHost {
         };
 
         let vm_manager = Arc::new(VmLeaseManager::new(client, self.store.clone()));
-        let base_url = resolve_model_base_url(&self.settings);
-        let creds = resolve_credentials(&self.settings, &base_url);
+        let base_url = gateway_or_openai_base_url(&self.settings);
+        let creds = provider_credentials(&self.settings);
 
         let default_approval = Arc::new(BotApprovalBridge {
             bot_id: None,
@@ -138,8 +137,15 @@ impl BotHost {
             folder: self.settings.project.clone(),
         });
 
+        let (default_model, default_thinking) = default_model_and_thinking();
+        let roster_config = BotRosterConfig {
+            default_model,
+            default_thinking,
+            ..BotRosterConfig::default()
+        };
         let mut roster = BotRoster::new(self.store.clone(), vm_manager)
             .map_err(|err| err.to_string())?
+            .with_config(roster_config)
             .with_base_url(base_url)
             .with_default_approval(default_approval);
         if let Some(porque) = &self.porque {
@@ -412,7 +418,13 @@ impl BotHost {
             out
         };
 
-        let (current, thinking, models, levels) = model_fields_from_spec(&summary.spec);
+        let list = resolve_model_list_best_effort(
+            &self.http,
+            &self.settings,
+            summary.spec.model.as_deref(),
+            summary.spec.thinking.as_deref(),
+        )
+        .await;
         Ok(OpenedThread {
             target: TurnSource::Bot {
                 bot_id: bot_id.clone(),
@@ -421,10 +433,10 @@ impl BotHost {
             folder: resolved_folder,
             title,
             updated_at,
-            model: current,
-            thinking,
-            levels,
-            models,
+            model: list.current,
+            thinking: list.thinking,
+            levels: list.levels,
+            models: list.models,
             lines,
         })
     }
@@ -496,13 +508,13 @@ impl BotHost {
             .get_bot(&coven_id)
             .await
             .map_err(|err| err.to_string())?;
-        let (current, thinking, models, levels) = model_fields_from_spec(&summary.spec);
-        Ok(ModelList {
-            current,
-            thinking,
-            models,
-            levels,
-        })
+        resolve_model_list_strict(
+            &self.http,
+            &self.settings,
+            summary.spec.model.as_deref(),
+            summary.spec.thinking.as_deref(),
+        )
+        .await
     }
 
     pub(crate) async fn set_model(&self, bot_id: &BotId, model: &str) -> Result<ModelList, String> {
@@ -518,7 +530,13 @@ impl BotHost {
             .update_bot_spec(&spec)
             .await
             .map_err(|err| err.to_string())?;
-        self.models(bot_id).await
+        Ok(resolve_model_list_best_effort(
+            &self.http,
+            &self.settings,
+            spec.model.as_deref(),
+            spec.thinking.as_deref(),
+        )
+        .await)
     }
 
     pub(crate) async fn set_thinking(&self, bot_id: &BotId, level: &str) -> Result<(), String> {
@@ -561,6 +579,7 @@ impl BotHost {
             })
             .or_else(|| summary.spec.worktree_path.clone());
         let roster = self.ensure_roster().await?;
+        roster.set_credentials(provider_credentials(&self.settings));
         let (approval, callbacks) =
             self.build_turn_bridges(bot_id, thread_id, effective_folder.as_deref());
         let outcome = roster
@@ -633,60 +652,6 @@ impl BotHost {
         }
         save_threads(&self.threads_path, &guard);
     }
-}
-
-pub(crate) fn resolve_model_base_url(settings: &Settings) -> String {
-    if let Some(url) = settings
-        .model_base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-    {
-        return url.to_string();
-    }
-    for key in ["OPENAI_BASE_URL", "SUPERGLUE_GATEWAY_URL"] {
-        if let Ok(val) = std::env::var(key)
-            && !val.trim().is_empty()
-        {
-            return val.trim().to_string();
-        }
-    }
-    "https://api.openai.com".to_string()
-}
-
-pub(crate) fn resolve_credentials(settings: &Settings, base_url: &str) -> ProviderCredentials {
-    let mut creds = ProviderCredentials::from_env();
-    if let Some(api_key) = settings
-        .model_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-    {
-        creds.insert_key(ProviderId::OpenAi, api_key);
-        creds.insert_base_url(ProviderId::OpenAi, base_url);
-    } else if settings.model_base_url.is_some() {
-        creds.insert_base_url(ProviderId::OpenAi, base_url);
-    }
-    creds
-}
-
-fn model_fields_from_spec(spec: &coven::BotSpec) -> (String, String, Vec<String>, Vec<String>) {
-    let current = spec
-        .model
-        .clone()
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| DEFAULT_BOT_MODEL.to_string());
-    let thinking = spec
-        .thinking
-        .clone()
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| DEFAULT_BOT_THINKING.to_string());
-    let mut models: Vec<String> = BOT_MODELS.iter().map(|m| (*m).to_string()).collect();
-    if !models.contains(&current) {
-        models.insert(0, current.clone());
-    }
-    let levels = BOT_LEVELS.iter().map(|l| (*l).to_string()).collect();
-    (current, thinking, models, levels)
 }
 
 fn load_threads(path: &Path) -> BTreeMap<(String, String), StoredBotThread> {

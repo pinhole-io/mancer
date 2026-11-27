@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jig::{
-    AgentRunner, AgentSpec, ApiMode, Budget, CoordinationSource, DoneCheck, EngineDriver,
-    RoundBudget, StaticDriver, StreamPiece, SuperGlueCompleter, ToolPoint, ToolPolicy, ToolSet,
-    TurnError, TurnInput, TurnMessage, TurnRole, VerifierRegistry, WorkflowRegistry,
+    AgentRunner, AgentSpec, Budget, CoordinationSource, DoneCheck, EngineDriver, RoundBudget,
+    StaticDriver, StreamPiece, SuperGlueCompleter, ToolPoint, ToolPolicy, ToolSet, TurnError,
+    TurnInput, TurnMessage, TurnRole, VerifierRegistry, WorkflowRegistry,
 };
 use mancer_lua::Runtime;
 use mancer_protocol::{
@@ -32,9 +32,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Settings;
 use crate::agents::utc_stamp;
-use crate::bots::{BotHost, resolve_credentials, resolve_model_base_url};
+use crate::bots::BotHost;
 use crate::jobs::JobHost;
 use crate::mcp::SessionDesk;
+use crate::models::{
+    build_completer, provider_credentials, resolve_model_list_best_effort,
+    resolve_model_list_strict,
+};
 use crate::server::Hub;
 use crate::services::ServiceHost;
 use crate::titles::state_dir;
@@ -44,15 +48,6 @@ use tools::{CHIEF_TOOL_NAMES, ChiefToolContext, register_chief_tools};
 const CHIEF_LANE_ID: &str = "chief_desk";
 const CHIEF_DEFAULT_THREAD: &str = "main";
 const CHIEF_MAX_ROUNDS: u32 = 16;
-const CHIEF_MODELS: &[&str] = &[
-    "gpt-5.4-mini",
-    "gpt-5.4",
-    "claude-sonnet-4-6",
-    "claude-opus-4-6",
-];
-const CHIEF_LEVELS: &[&str] = &["none", "low", "medium", "high"];
-const DEFAULT_CHIEF_MODEL: &str = "gpt-5.4-mini";
-const DEFAULT_CHIEF_THINKING: &str = "none";
 
 const CHIEF_DRIVERS: &[&str] = &[CHIEF_LANE_ID];
 
@@ -97,6 +92,8 @@ struct PersistedChiefState {
 
 pub(crate) struct ChiefHost {
     completer: Arc<SuperGlueCompleter>,
+    http: HttpClient,
+    settings: Settings,
     state_path: PathBuf,
     state: Mutex<PersistedChiefState>,
     next_thread: AtomicU64,
@@ -126,24 +123,15 @@ impl ChiefHost {
         fs::create_dir_all(&dir).map_err(|err| format!("failed to create chief dir: {err}"))?;
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         let state_path = dir.join("state.json");
-        let mut persisted = load_state(&state_path);
-        if persisted.model.trim().is_empty() {
-            persisted.model = DEFAULT_CHIEF_MODEL.to_string();
-        }
-        if persisted.thinking.trim().is_empty() {
-            persisted.thinking = DEFAULT_CHIEF_THINKING.to_string();
-        }
+        let persisted = load_state(&state_path);
 
         let http = HttpClient::new(ClientConfig::default()).map_err(|err| err.to_string())?;
-        let base_url = resolve_model_base_url(settings);
-        let creds = resolve_credentials(settings, &base_url);
-        let completer = SuperGlueCompleter::from_client(http)
-            .with_mode(ApiMode::ChatCompletions)
-            .with_base_url(base_url);
-        completer.set_credentials(creds);
+        let completer = build_completer(http.clone(), settings);
 
         Ok(Arc::new(Self {
             completer: Arc::new(completer),
+            http,
+            settings: settings.clone(),
             state_path,
             state: Mutex::new(persisted),
             next_thread: AtomicU64::new(1),
@@ -158,56 +146,76 @@ impl ChiefHost {
         }))
     }
 
-    pub(crate) fn open_thread(
+    pub(crate) async fn open_thread(
         &self,
         thread_id: Option<&str>,
         folder: Option<&str>,
     ) -> OpenedThread {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let tid = match thread_id.filter(|id| !id.is_empty()) {
-            Some(id) => id.to_string(),
-            None => {
-                if guard.threads.is_empty() {
-                    CHIEF_DEFAULT_THREAD.to_string()
-                } else {
-                    format!("ct{}", self.next_thread.fetch_add(1, Ordering::Relaxed))
+        let (tid, opened_lines, opened_title, opened_updated, opened_folder, model, thinking) = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let tid = match thread_id.filter(|id| !id.is_empty()) {
+                Some(id) => id.to_string(),
+                None => {
+                    if guard.threads.is_empty() {
+                        CHIEF_DEFAULT_THREAD.to_string()
+                    } else {
+                        format!("ct{}", self.next_thread.fetch_add(1, Ordering::Relaxed))
+                    }
                 }
+            };
+            let default_folder = folder
+                .filter(|f| !f.is_empty())
+                .map(str::to_string)
+                .or_else(|| Some(self.project.display().to_string()));
+            let entry = guard
+                .threads
+                .entry(tid.clone())
+                .or_insert_with(|| ChiefThreadState {
+                    id: tid.clone(),
+                    title: "Chief".to_string(),
+                    updated_at: utc_stamp(),
+                    folder: default_folder,
+                    lines: Vec::new(),
+                    transcript: Vec::new(),
+                });
+            if let Some(explicit) = folder.filter(|f| !f.is_empty()) {
+                entry.folder = Some(explicit.to_string());
             }
+            let opened_lines = entry.lines.clone();
+            let opened_title = entry.title.clone();
+            let opened_updated = entry.updated_at.clone();
+            let opened_folder = entry.folder.clone();
+            let model = guard.model.clone();
+            let thinking = guard.thinking.clone();
+            save_state(&self.state_path, &guard);
+            (
+                tid,
+                opened_lines,
+                opened_title,
+                opened_updated,
+                opened_folder,
+                model,
+                thinking,
+            )
         };
-        let default_folder = folder
-            .filter(|f| !f.is_empty())
-            .map(str::to_string)
-            .or_else(|| Some(self.project.display().to_string()));
-        let entry = guard
-            .threads
-            .entry(tid.clone())
-            .or_insert_with(|| ChiefThreadState {
-                id: tid.clone(),
-                title: "Chief".to_string(),
-                updated_at: utc_stamp(),
-                folder: default_folder,
-                lines: Vec::new(),
-                transcript: Vec::new(),
-            });
-        if let Some(explicit) = folder.filter(|f| !f.is_empty()) {
-            entry.folder = Some(explicit.to_string());
-        }
-        let opened_lines = entry.lines.clone();
-        let opened_title = entry.title.clone();
-        let opened_updated = entry.updated_at.clone();
-        let opened_folder = entry.folder.clone();
-        let (current, thinking, models, levels) = model_fields(&guard);
-        save_state(&self.state_path, &guard);
+
+        let list = resolve_model_list_best_effort(
+            &self.http,
+            &self.settings,
+            (!model.trim().is_empty()).then_some(model.as_str()),
+            (!thinking.trim().is_empty()).then_some(thinking.as_str()),
+        )
+        .await;
 
         OpenedThread {
             target: TurnSource::Chief { thread_id: tid },
             folder: opened_folder,
             title: opened_title,
             updated_at: opened_updated,
-            model: current,
-            thinking,
-            levels,
-            models,
+            model: list.current,
+            thinking: list.thinking,
+            levels: list.levels,
+            models: list.models,
             lines: opened_lines,
         }
     }
@@ -235,31 +243,37 @@ impl ChiefHost {
         DeletedThread { opened: None }
     }
 
-    pub(crate) fn models(&self) -> ModelList {
-        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let (current, thinking, models, levels) = model_fields(&guard);
-        ModelList {
-            current,
-            thinking,
-            models,
-            levels,
-        }
+    pub(crate) async fn models(&self) -> Result<ModelList, String> {
+        let (model, thinking) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (guard.model.clone(), guard.thinking.clone())
+        };
+        resolve_model_list_strict(
+            &self.http,
+            &self.settings,
+            (!model.trim().is_empty()).then_some(model.as_str()),
+            (!thinking.trim().is_empty()).then_some(thinking.as_str()),
+        )
+        .await
     }
 
-    pub(crate) fn set_model(&self, model: &str) -> ModelList {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let trimmed = model.trim();
-        if !trimmed.is_empty() {
-            guard.model = trimmed.to_string();
-            save_state(&self.state_path, &guard);
-        }
-        let (current, thinking, models, levels) = model_fields(&guard);
-        ModelList {
-            current,
-            thinking,
-            models,
-            levels,
-        }
+    pub(crate) async fn set_model(&self, model: &str) -> ModelList {
+        let (saved_model, saved_thinking) = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                guard.model = trimmed.to_string();
+                save_state(&self.state_path, &guard);
+            }
+            (guard.model.clone(), guard.thinking.clone())
+        };
+        resolve_model_list_best_effort(
+            &self.http,
+            &self.settings,
+            (!saved_model.trim().is_empty()).then_some(saved_model.as_str()),
+            (!saved_thinking.trim().is_empty()).then_some(saved_thinking.as_str()),
+        )
+        .await
     }
 
     pub(crate) fn set_thinking(&self, level: &str) {
@@ -279,7 +293,7 @@ impl ChiefHost {
         unattended: bool,
         cancel: CancellationToken,
     ) -> Result<String, String> {
-        let (prior_transcript, model, thinking, resolved_folder) = {
+        let (prior_transcript, saved_model, saved_thinking, resolved_folder) = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let entry = guard
                 .threads
@@ -303,6 +317,17 @@ impl ChiefHost {
                 folder,
             )
         };
+        let resolved_models = resolve_model_list_best_effort(
+            &self.http,
+            &self.settings,
+            (!saved_model.trim().is_empty()).then_some(saved_model.as_str()),
+            (!saved_thinking.trim().is_empty()).then_some(saved_thinking.as_str()),
+        )
+        .await;
+        self.completer
+            .set_credentials(provider_credentials(&self.settings));
+        let model = resolved_models.current;
+        let thinking = resolved_models.thinking;
 
         let prior_history = history_from_transcript(&prior_transcript);
         let source = TurnSource::Chief {
@@ -497,25 +522,6 @@ fn history_from_transcript(transcript: &[ChatMessage]) -> Vec<TurnMessage> {
             })
         })
         .collect()
-}
-
-fn model_fields(state: &PersistedChiefState) -> (String, String, Vec<String>, Vec<String>) {
-    let current = if state.model.trim().is_empty() {
-        DEFAULT_CHIEF_MODEL.to_string()
-    } else {
-        state.model.clone()
-    };
-    let thinking = if state.thinking.trim().is_empty() {
-        DEFAULT_CHIEF_THINKING.to_string()
-    } else {
-        state.thinking.clone()
-    };
-    let mut models: Vec<String> = CHIEF_MODELS.iter().map(|m| (*m).to_string()).collect();
-    if !models.contains(&current) {
-        models.insert(0, current.clone());
-    }
-    let levels = CHIEF_LEVELS.iter().map(|l| (*l).to_string()).collect();
-    (current, thinking, models, levels)
 }
 
 fn load_state(path: &Path) -> PersistedChiefState {
