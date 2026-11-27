@@ -3,3 +3,8 @@
 .harn/
 __pycache__/
 .env
+*.db
+*.db-shm
+*.db-wal
+examples/config/bots/
+examples/config/chief/
