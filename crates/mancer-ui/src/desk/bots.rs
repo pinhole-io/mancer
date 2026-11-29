@@ -9,7 +9,9 @@ use gpui_kit::component::badge::Badge;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use mancer_protocol::{
     BotId, BotPresence, BotSummary, BotVmMode, Decision, LiveViewOpened, OpenTarget,
     PermissionRequest, RequestId, RequestSource, TurnSource,
@@ -119,7 +121,10 @@ pub(super) fn presence_icon(
 ) -> AnyElement {
     let inner: AnyElement =
         if running_turn || matches!(presence, BotPresence::Working | BotPresence::BootingVm) {
-            Spinner::new().xsmall().color(cx.theme().ring).into_any_element()
+            Spinner::new()
+                .xsmall()
+                .color(cx.theme().ring)
+                .into_any_element()
         } else {
             match presence {
                 BotPresence::Idle => Icon::new(IconName::Square)
@@ -142,9 +147,10 @@ pub(super) fn presence_icon(
                     .xsmall()
                     .text_color(cx.theme().danger_foreground)
                     .into_any_element(),
-                BotPresence::BootingVm | BotPresence::Working => {
-                    Spinner::new().xsmall().color(cx.theme().ring).into_any_element()
-                }
+                BotPresence::BootingVm | BotPresence::Working => Spinner::new()
+                    .xsmall()
+                    .color(cx.theme().ring)
+                    .into_any_element(),
             }
         };
 
@@ -238,7 +244,7 @@ pub(super) fn source_label(source: &RequestSource, bots: &[BotSummary]) -> Strin
     }
 }
 
-/// Top row in the left rail giving one-click access to the Chief coordinator.
+/// Top section in the left rail giving one-click access to the Chief coordinator.
 pub(super) fn chief_rail_row(
     cx: &mut Context<Desk>,
     selected: bool,
@@ -258,17 +264,18 @@ pub(super) fn chief_rail_row(
     let edge = if selected {
         cx.theme().ring
     } else {
-        cx.theme().background
+        cx.theme().border
     };
 
-    let mut row = h_flex()
+    let mut card = h_flex()
         .id("rail-chief")
         .w_full()
-        .h_full()
         .items_center()
         .gap_2()
-        .px_3()
-        .border_l_2()
+        .px_2p5()
+        .py_1p5()
+        .rounded(cx.theme().radius)
+        .border_1()
         .border_color(edge)
         .bg(rest)
         .cursor_pointer()
@@ -282,39 +289,54 @@ pub(super) fn chief_rail_row(
         );
 
     if working.is_some() {
-        row = row.child(Spinner::new().xsmall().color(cx.theme().ring));
+        card = card.child(Spinner::new().xsmall().color(cx.theme().ring));
     }
 
-    row = row.child(
-        div()
+    card = card.child(
+        v_flex()
             .flex_1()
             .min_w(px(0.))
-            .text_sm()
-            .text_color(cx.theme().foreground)
-            .truncate()
-            .child("Chief"),
+            .gap_0p5()
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .truncate()
+                    .child("Chief"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .truncate()
+                    .child("Manage bots, jobs, and tasks"),
+            ),
     );
 
     if attention {
-        row = row.child(Tag::danger().xsmall().child("approval"));
-    } else {
-        row = row.child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child("coordinator"),
-        );
+        card = card.child(Tag::danger().xsmall().child("approval"));
+    } else if working.is_some() {
+        card = card.child(Tag::secondary().xsmall().child("working"));
     }
 
-    div()
+    v_flex()
         .w_full()
         .flex_shrink_0()
-        .h(px(36.))
-        .min_h(px(36.))
-        .max_h(px(36.))
+        .gap_1()
+        .px_2()
+        .py_2()
         .border_b_1()
         .border_color(cx.theme().border)
-        .child(row)
+        .child(
+            div()
+                .px_1()
+                .text_xs()
+                .font_medium()
+                .text_color(cx.theme().muted_foreground)
+                .child("Coordinator"),
+        )
+        .child(card)
 }
 
 /// Bots section in the left rail above `Threads`.
@@ -327,6 +349,12 @@ pub(super) fn bots_rail_pane(
     runs: &HashMap<TurnSource, ActiveRun>,
     _phase: u8,
 ) -> impl IntoElement + use<> {
+    let header_title: SharedString = if bots.is_empty() {
+        "Bots".into()
+    } else {
+        format!("Bots ({})", bots.len()).into()
+    };
+
     let mut block = v_flex()
         .id("rail-bots")
         .flex_shrink_0()
@@ -346,12 +374,14 @@ pub(super) fn bots_rail_pane(
                 .child(
                     div()
                         .text_xs()
+                        .font_medium()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Bots"),
+                        .child(header_title),
                 )
                 .child(
                     Button::new("bot-new")
                         .icon(IconName::Plus)
+                        .label("New")
                         .xsmall()
                         .ghost()
                         .on_click(cx.listener(|desk, _, window, cx| {
@@ -367,7 +397,8 @@ pub(super) fn bots_rail_pane(
                 .px_1()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child("No bots configured."),
+                .whitespace_normal()
+                .child("No bots yet. Create a microVM bot for coding or browser tasks."),
         );
     }
 
@@ -944,22 +975,43 @@ pub(super) fn background_attention_banners(
     stack
 }
 
+pub(super) const MAIN_THREAD_ID: &str = "main";
+
+pub(super) fn resolve_bot_open_target(
+    bot_id: &BotId,
+    runs: &HashMap<TurnSource, ActiveRun>,
+) -> OpenTarget {
+    if let Some(TurnSource::Bot { thread_id, .. }) = runs
+        .keys()
+        .find(|target| matches!(target, TurnSource::Bot { bot_id: id, .. } if id == bot_id))
+    {
+        return OpenTarget::Bot {
+            bot_id: bot_id.clone(),
+            thread_id: Some(thread_id.clone()),
+        };
+    }
+    OpenTarget::Bot {
+        bot_id: bot_id.clone(),
+        thread_id: Some(MAIN_THREAD_ID.to_string()),
+    }
+}
+
 impl Desk {
     pub(super) fn open_chief(&mut self) {
         self.pane = Pane::Chat;
-        self.open_target(OpenTarget::Chief { thread_id: None }, None);
+        self.open_target(
+            OpenTarget::Chief {
+                thread_id: Some(MAIN_THREAD_ID.to_string()),
+            },
+            None,
+        );
     }
 
     pub(super) fn open_bot(&mut self, bot_id: BotId) {
         self.pane = Pane::Chat;
         let folder = self.bot_project(&bot_id);
-        self.open_target(
-            OpenTarget::Bot {
-                bot_id,
-                thread_id: None,
-            },
-            folder,
-        );
+        let target = resolve_bot_open_target(&bot_id, &self.runs);
+        self.open_target(target, folder);
     }
 
     pub(super) fn bot_project(&self, bot_id: &BotId) -> Option<String> {
@@ -1156,6 +1208,46 @@ mod tests {
             active_bot_view_url(&bot.config.id, Some(&bot), &takeovers, &BTreeMap::new())
                 .as_deref(),
             Some("http://127.0.0.1:42000/view")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rail_open_target_resumes_running_or_main_chat() -> Result<(), String> {
+        let bot_id = BotId::new("hello-world").map_err(|err| err.to_string())?;
+        let mut runs = HashMap::new();
+        assert_eq!(
+            resolve_bot_open_target(&bot_id, &runs),
+            OpenTarget::Bot {
+                bot_id: bot_id.clone(),
+                thread_id: Some("main".to_string())
+            }
+        );
+
+        runs.insert(
+            TurnSource::Bot {
+                bot_id: bot_id.clone(),
+                thread_id: "job-7".to_string(),
+            },
+            ActiveRun {
+                title: "Running".to_string(),
+                lines: Vec::new(),
+                tools: super::super::transcript::ToolFace::new(),
+                held: String::new(),
+                tool_open: None,
+                open_tool: None,
+                agent_open: None,
+                parked: false,
+                seeded_from_history: true,
+                received_chunk: false,
+            },
+        );
+        assert_eq!(
+            resolve_bot_open_target(&bot_id, &runs),
+            OpenTarget::Bot {
+                bot_id,
+                thread_id: Some("job-7".to_string())
+            }
         );
         Ok(())
     }

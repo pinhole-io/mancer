@@ -79,15 +79,10 @@ pub(super) fn open_runs_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut
             );
         }
 
-        dialog
-            .title("Runs")
-            .w(px(560.))
-            .child(list)
-            .footer(
-                DialogFooter::new().child(
-                    DialogClose::new().trigger(|button| button.label("Close").ghost()),
-                ),
-            )
+        dialog.title("Runs").w(px(560.)).child(list).footer(
+            DialogFooter::new()
+                .child(DialogClose::new().trigger(|button| button.label("Close").ghost())),
+        )
     });
 }
 
@@ -126,15 +121,12 @@ pub(super) fn open_job_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut 
                     let mut vform = v_form()
                         .columns(2)
                         .small()
-                        .child(
-                            Field::new()
-                                .col_span(2)
-                                .label("Name")
-                                .child(crate::clipboard::primary_input(
-                                    fields.name.clone(),
-                                    Input::new(&fields.name).small(),
-                                )),
-                        )
+                        .child(Field::new().col_span(2).label("Name").child(
+                            crate::clipboard::primary_input(
+                                fields.name.clone(),
+                                Input::new(&fields.name).small(),
+                            ),
+                        ))
                         .child(
                             Field::new()
                                 .col_span(2)
@@ -183,15 +175,12 @@ pub(super) fn open_job_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut 
                                 .label("Overlap")
                                 .child(Select::new(&fields.overlap).small()),
                         )
-                        .child(
-                            Field::new()
-                                .col_span(2)
-                                .label("Project")
-                                .child(crate::clipboard::primary_input(
-                                    fields.project.clone(),
-                                    Input::new(&fields.project).small(),
-                                )),
-                        )
+                        .child(Field::new().col_span(2).label("Project").child(
+                            crate::clipboard::primary_input(
+                                fields.project.clone(),
+                                Input::new(&fields.project).small(),
+                            ),
+                        ))
                         .child(
                             Field::new().col_span(2).child(
                                 Checkbox::new("job-worktree")
@@ -205,15 +194,12 @@ pub(super) fn open_job_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut 
                                     }),
                             ),
                         )
-                        .child(
-                            Field::new()
-                                .col_span(2)
-                                .label("Prompt")
-                                .child(crate::clipboard::primary_input(
-                                    fields.prompt.clone(),
-                                    Textarea::new(&fields.prompt).small(),
-                                )),
-                        );
+                        .child(Field::new().col_span(2).label("Prompt").child(
+                            crate::clipboard::primary_input(
+                                fields.prompt.clone(),
+                                Textarea::new(&fields.prompt).small(),
+                            ),
+                        ));
 
                     (
                         heading,
@@ -240,17 +226,14 @@ pub(super) fn open_job_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut 
             .footer(
                 DialogFooter::new()
                     .child(DialogClose::new().trigger(|button| button.label("Close").ghost()))
-                    .child(
-                        Button::new("job-save")
-                            .label("Save")
-                            .primary()
-                            .on_click(move |_, _, cx| {
-                                desk_for_save.update(cx, |desk, cx| {
-                                    desk.save_job(cx);
-                                    cx.notify();
-                                });
-                            }),
-                    ),
+                    .child(Button::new("job-save").label("Save").primary().on_click(
+                        move |_, _, cx| {
+                            desk_for_save.update(cx, |desk, cx| {
+                                desk.save_job(cx);
+                                cx.notify();
+                            });
+                        },
+                    )),
             )
     });
 }

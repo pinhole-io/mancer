@@ -738,6 +738,9 @@ pub struct TerminalOpened {
 pub enum ServerNotice {
     TurnStarted {
         source: TurnSource,
+        /// Prompt that started the turn. Empty for a turn the desk already showed.
+        #[serde(default)]
+        text: String,
     },
     Assistant {
         source: TurnSource,

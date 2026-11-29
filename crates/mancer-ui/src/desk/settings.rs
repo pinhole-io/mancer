@@ -223,17 +223,15 @@ fn agents(
     body = body.child(rows);
     if !from_cli {
         body = body.child(preset_row(cx, names));
-        body = body.child(
-            div().child(
-                Button::new("save-agents")
-                    .label("Save")
-                    .primary()
-                    .on_click(cx.listener(|desk, _, _, cx| {
+        body =
+            body.child(
+                div().child(Button::new("save-agents").label("Save").primary().on_click(
+                    cx.listener(|desk, _, _, cx| {
                         desk.save_agents(cx);
                         cx.notify();
-                    })),
-            ),
-        );
+                    }),
+                )),
+            );
     }
     body
 }

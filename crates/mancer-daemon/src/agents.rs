@@ -321,6 +321,28 @@ impl Roster {
         Ok((name, live.id.clone(), Arc::clone(&live.brain), folder))
     }
 
+    /// Finds `thread` on any agent. An unknown id is an error.
+    pub(crate) fn thread_by_id(
+        &self,
+        thread: &str,
+    ) -> Result<(String, Arc<Brain>, PathBuf), String> {
+        if thread.is_empty() {
+            return Err("missing thread id".to_string());
+        }
+        for entry in &self.entries {
+            let Some(live) = entry.threads.iter().find(|live| live.id == thread) else {
+                continue;
+            };
+            let folder = if live.folder.is_empty() {
+                self.project.clone()
+            } else {
+                PathBuf::from(&live.folder)
+            };
+            return Ok((entry.spec.name.clone(), Arc::clone(&live.brain), folder));
+        }
+        Err(format!("unknown thread {thread}"))
+    }
+
     pub(crate) fn touch(&mut self, name: &str, id: &str) {
         let Some(entry) = self
             .entries
@@ -1305,6 +1327,10 @@ mod tests {
         assert!(roster.thread_rows().is_empty());
         assert_eq!(roster.pick(Some("harn")).as_deref(), Ok("harn"));
         assert!(roster.pick(Some("cursor")).is_err());
+        assert!(matches!(
+            roster.thread_by_id("18ec87abab4ea211"),
+            Err(error) if error.contains("unknown thread")
+        ));
     }
 
     #[test]

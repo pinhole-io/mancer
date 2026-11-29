@@ -114,7 +114,10 @@ mod tests {
     fn an_at_sign_keeps_the_path() -> Result<(), String> {
         let mention = active_mention("see @ma please", "see @ma".len()).ok_or("missing @")?;
         if mention.start != 4 || mention.end != 7 || mention.query != "ma" {
-            return Err(format!("mention {}..{} ({})", mention.start, mention.end, mention.query));
+            return Err(format!(
+                "mention {}..{} ({})",
+                mention.start, mention.end, mention.query
+            ));
         }
         Ok(())
     }

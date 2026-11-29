@@ -28,9 +28,9 @@ use gpui_kit::component::{
     h_flex,
 };
 use gpui_kit::{
-    AnyElement, AnyView, App, AppContext as _, Axis, Context, Div, Empty, Entity,
-    EventEmitter, FocusHandle, Focusable, Global, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Stateful,
+    AnyElement, AnyView, App, AppContext as _, Axis, Context, Div, Empty, Entity, EventEmitter,
+    FocusHandle, Focusable, Global, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px, rems, size,
 };
@@ -179,11 +179,13 @@ impl MancerWorkspace {
         subscriptions.push(cx.observe(&desk, |_, _, cx| {
             cx.notify();
         }));
-        subscriptions.push(
-            cx.subscribe_in(&desk, window, |this, _, event: &DeskEvent, window, cx| {
+        subscriptions.push(cx.subscribe_in(
+            &desk,
+            window,
+            |this, _, event: &DeskEvent, window, cx| {
                 this.on_desk_event(event, window, cx);
-            }),
-        );
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &dock_area,
             window,
@@ -202,9 +204,7 @@ impl MancerWorkspace {
         ));
         let quit_area = dock_area.downgrade();
         subscriptions.push(cx.on_app_quit(move |_, cx| {
-            let state = quit_area
-                .read_with(cx, |area, cx| area.dump(cx))
-                .ok();
+            let state = quit_area.read_with(cx, |area, cx| area.dump(cx)).ok();
             async move {
                 if let Some(state) = state
                     && let Some(path) = layout_path()
@@ -352,12 +352,7 @@ impl MancerWorkspace {
         self.sync_docks_from_desk(window, cx);
     }
 
-    fn on_reset_layout(
-        &mut self,
-        _: &ResetLayout,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_reset_layout(&mut self, _: &ResetLayout, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_layout(window, cx);
     }
 
@@ -484,7 +479,10 @@ impl Render for MancerWorkspace {
         let (want_right, want_bottom) = {
             let desk = self.desk.read(cx);
             let has_folder = desk.active_folder().is_some();
-            (has_folder && desk.code_open, has_folder && desk.terminal_open)
+            (
+                has_folder && desk.code_open,
+                has_folder && desk.terminal_open,
+            )
         };
         let (is_right, is_bottom) = {
             let area = self.dock_area.read(cx);
@@ -611,7 +609,10 @@ fn find_panel_by_name(area: &DockArea, name: &str, cx: &App) -> Option<PanelId> 
     ] {
         if let Some(tree) = area.layout(placement) {
             for id in tree.panels() {
-                if area.panel(id).is_some_and(|panel| panel.panel_name(cx) == name) {
+                if area
+                    .panel(id)
+                    .is_some_and(|panel| panel.panel_name(cx) == name)
+                {
                     return Some(id);
                 }
             }
@@ -1084,9 +1085,7 @@ impl MancerTabGroupRenderer {
                                 group.drop_panel(drag.clone(), ix, false, window, cx);
                             }
                         })
-                        .drag_over::<AnyDrag>(|this, _, _, cx| {
-                            this.bg(cx.theme().drop_target)
-                        })
+                        .drag_over::<AnyDrag>(|this, _, _, cx| this.bg(cx.theme().drop_target))
                         .on_drop({
                             let group = group.clone();
                             move |item: &AnyDrag, window, cx| {
@@ -1116,7 +1115,12 @@ impl MancerTabGroupRenderer {
 }
 
 impl TabGroupRenderer for MancerTabGroupRenderer {
-    fn frame(&self, group: &TabGroupContext, window: &mut Window, cx: &mut App) -> Stateful<gpui_kit::Div> {
+    fn frame(
+        &self,
+        group: &TabGroupContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Stateful<gpui_kit::Div> {
         self.inner.frame(group, window, cx)
     }
 
@@ -1220,11 +1224,12 @@ impl Render for ThreadsPanel {
                 .threads
                 .iter()
                 .filter(|row| {
-                    needle.is_empty()
-                        || row.title.to_lowercase().contains(&needle)
-                        || target_short_label(&row.target)
-                            .to_lowercase()
-                            .contains(&needle)
+                    matches!(row.target, mancer_protocol::TurnSource::Agent { .. })
+                        && (needle.is_empty()
+                            || row.title.to_lowercase().contains(&needle)
+                            || target_short_label(&row.target)
+                                .to_lowercase()
+                                .contains(&needle))
                 })
                 .cloned()
                 .collect();
@@ -1799,7 +1804,9 @@ impl Render for TerminalPanel {
 mod tests {
     use gpui_kit::TestAppContext;
     use gpui_kit::base::Root;
-    use gpui_kit::component::dock::{DockAreaState, DockPlacement, DockSkin, PanelInfo, PanelState};
+    use gpui_kit::component::dock::{
+        DockAreaState, DockPlacement, DockSkin, PanelInfo, PanelState,
+    };
     use gpui_kit::{AppContext as _, Entity, px, size};
     use mancer_protocol::ReviewRow;
 

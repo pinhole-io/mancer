@@ -109,8 +109,11 @@ fn build_tree_items(
                     build_tree_items(nested, children, expanded, loading)
                 }
                 Some(_) => vec![
-                    TreeItem::new(format!("{PLACEHOLDER_PREFIX}empty:{}", entry.path), "(empty)")
-                        .disabled(true),
+                    TreeItem::new(
+                        format!("{PLACEHOLDER_PREFIX}empty:{}", entry.path),
+                        "(empty)",
+                    )
+                    .disabled(true),
                 ],
                 None => {
                     let label = if loading.contains(&entry.path) {
@@ -249,13 +252,11 @@ pub(crate) fn view(cx: &mut Context<Desk>, file_tree: &FileTree) -> impl gpui::I
                 row = row.child(div().w(px(12.)).flex_none());
             }
             if !is_placeholder {
-                row = row.child(
-                    Icon::new(icon_name).xsmall().text_color(if selected {
-                        cx.theme().foreground
-                    } else {
-                        cx.theme().muted_foreground
-                    }),
-                );
+                row = row.child(Icon::new(icon_name).xsmall().text_color(if selected {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().muted_foreground
+                }));
             }
             row = row.child(
                 div()

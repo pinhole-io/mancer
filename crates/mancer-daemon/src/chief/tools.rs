@@ -8,8 +8,10 @@ use mancer_lua::{Outcome, Runtime};
 use mancer_protocol::{
     BotConfig, BotId, BotVmMode, Decision, RequestSource, ToolKind, valid_host_folder,
 };
-use serde_json::{Value, json};
-use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolRegistry, ToolSpec};
+use serde_json::{Map, Value, json};
+use superglue::tools::{
+    OnToolError, Tool, ToolContextPolicy, ToolInvokeError, ToolRegistry, ToolRetryPolicy, ToolSpec,
+};
 
 use crate::bots::BotHost;
 use crate::jobs::{AgentDraft, JobHost, JobOp};
@@ -19,8 +21,28 @@ use crate::server::Hub;
 use crate::server::approvals::{ApprovalSpec, evaluate_approval_async};
 use crate::services::{self, ServiceHost, ServiceOp};
 
-pub(super) const CHIEF_TOOL_NAMES: &[&str] =
-    &["bots", "sessions", "automations", "services", "reviews"];
+const BOT_ID_DESC: &str = "Bot identifier slug (1-32 lowercase chars of a-z, 0-9, and '-'; cannot be 'chief', 'owner', or 'mine').";
+
+pub(super) const CHIEF_TOOL_NAMES: &[&str] = &[
+    "bots_list",
+    "bots_status",
+    "bots_create",
+    "bots_delegate",
+    "bots_wake",
+    "bots_pause",
+    "sessions_list",
+    "sessions_delegate",
+    "automations_list",
+    "automations_save",
+    "automations_pause",
+    "automations_resume",
+    "services_list",
+    "services_start",
+    "services_stop",
+    "services_restart",
+    "reviews_list",
+    "reviews_diff",
+];
 
 #[derive(Clone)]
 pub(super) struct ChiefToolContext {
@@ -38,18 +60,18 @@ pub(super) async fn register_chief_tools(
     registry: &ToolRegistry,
     ctx: ChiefToolContext,
 ) -> Result<(), String> {
-    for kind in [
-        ChiefToolKind::Bots,
-        ChiefToolKind::Sessions,
-        ChiefToolKind::Automations,
-        ChiefToolKind::Services,
-        ChiefToolKind::Reviews,
-    ] {
+    let policy = ToolRetryPolicy {
+        on_error: OnToolError::Skip,
+    };
+    for kind in ChiefToolKind::ALL {
         registry
-            .register(Arc::new(ChiefTool {
-                kind,
-                ctx: ctx.clone(),
-            }))
+            .register_with_policy(
+                Arc::new(ChiefTool {
+                    kind,
+                    ctx: ctx.clone(),
+                }),
+                policy.clone(),
+            )
             .await
             .map_err(|err| err.to_string())?;
     }
@@ -58,11 +80,47 @@ pub(super) async fn register_chief_tools(
 
 #[derive(Clone, Copy)]
 enum ChiefToolKind {
-    Bots,
-    Sessions,
-    Automations,
-    Services,
-    Reviews,
+    BotsList,
+    BotsStatus,
+    BotsCreate,
+    BotsDelegate,
+    BotsWake,
+    BotsPause,
+    SessionsList,
+    SessionsDelegate,
+    AutomationsList,
+    AutomationsSave,
+    AutomationsPause,
+    AutomationsResume,
+    ServicesList,
+    ServicesStart,
+    ServicesStop,
+    ServicesRestart,
+    ReviewsList,
+    ReviewsDiff,
+}
+
+impl ChiefToolKind {
+    const ALL: [Self; 18] = [
+        Self::BotsList,
+        Self::BotsStatus,
+        Self::BotsCreate,
+        Self::BotsDelegate,
+        Self::BotsWake,
+        Self::BotsPause,
+        Self::SessionsList,
+        Self::SessionsDelegate,
+        Self::AutomationsList,
+        Self::AutomationsSave,
+        Self::AutomationsPause,
+        Self::AutomationsResume,
+        Self::ServicesList,
+        Self::ServicesStart,
+        Self::ServicesStop,
+        Self::ServicesRestart,
+        Self::ReviewsList,
+        Self::ReviewsDiff,
+    ];
 }
 
 struct ChiefTool {
@@ -70,100 +128,187 @@ struct ChiefTool {
     ctx: ChiefToolContext,
 }
 
+fn prop_str(description: &str) -> Value {
+    json!({ "type": "string", "description": description })
+}
+
+fn prop_str_enum(values: &[&str], description: &str) -> Value {
+    json!({ "type": "string", "enum": values, "description": description })
+}
+
+fn prop_bool(description: &str) -> Value {
+    json!({ "type": "boolean", "description": description })
+}
+
+fn tool_schema(properties: Vec<(&str, Value)>, required: &[&str]) -> Value {
+    let mut map = Map::new();
+    for (name, schema) in properties {
+        map.insert(name.to_owned(), schema);
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(map),
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
 impl Tool for ChiefTool {
     fn spec(&self) -> ToolSpec {
         match self.kind {
-            ChiefToolKind::Bots => ToolSpec::new(
-                "bots",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": ["list", "create", "delegate", "wake", "pause", "status"]
-                        },
-                        "bot_id": { "type": "string" },
-                        "name": { "type": "string" },
-                        "vm_mode": { "type": "string", "enum": ["coding", "browser", "hybrid"] },
-                        "role_prompt": { "type": "string" },
-                        "project": { "type": "string" },
-                        "prompt": { "type": "string" }
-                    },
-                    "required": ["action"],
-                    "additionalProperties": false
-                }),
+            ChiefToolKind::BotsList => ToolSpec::new("bots_list", tool_schema(vec![], &[]))
+                .with_description("List all configured Coven microVM bots and their current presence."),
+            ChiefToolKind::BotsStatus => ToolSpec::new(
+                "bots_status",
+                tool_schema(vec![("bot_id", prop_str(BOT_ID_DESC))], &["bot_id"]),
+            )
+            .with_description("Fetch status and configuration summary for one Coven bot."),
+            ChiefToolKind::BotsCreate => ToolSpec::new(
+                "bots_create",
+                tool_schema(
+                    vec![
+                        ("bot_id", prop_str(BOT_ID_DESC)),
+                        ("name", prop_str("Human-readable display name for the bot (e.g. 'Hello World').")),
+                        (
+                            "vm_mode",
+                            prop_str_enum(
+                                &["coding", "browser", "hybrid"],
+                                "MicroVM capability mode: 'coding' (default), 'browser', or 'hybrid'.",
+                            ),
+                        ),
+                        ("role_prompt", prop_str("Optional system role instructions for the bot.")),
+                        ("project", prop_str("Optional host project directory path mounted for the bot.")),
+                    ],
+                    &["bot_id", "name"],
+                ),
+            )
+            .with_description("Create a new Coven microVM bot (requires both bot_id slug and display name)."),
+            ChiefToolKind::BotsDelegate => ToolSpec::new(
+                "bots_delegate",
+                tool_schema(
+                    vec![
+                        ("bot_id", prop_str(BOT_ID_DESC)),
+                        ("prompt", prop_str("Task instruction to send to the bot.")),
+                    ],
+                    &["bot_id", "prompt"],
+                ),
+            )
+            .with_description("Wake a Coven bot and immediately assign it a task prompt."),
+            ChiefToolKind::BotsWake => ToolSpec::new(
+                "bots_wake",
+                tool_schema(
+                    vec![
+                        ("bot_id", prop_str(BOT_ID_DESC)),
+                        ("prompt", prop_str("Optional wake prompt; uses the bot's role prompt when omitted.")),
+                    ],
+                    &["bot_id"],
+                ),
+            )
+            .with_description("Wake an idle or sleeping Coven bot."),
+            ChiefToolKind::BotsPause => ToolSpec::new(
+                "bots_pause",
+                tool_schema(vec![("bot_id", prop_str(BOT_ID_DESC))], &["bot_id"]),
+            )
+            .with_description("Pause an active Coven bot and cancel any pending wake."),
+            ChiefToolKind::SessionsList => ToolSpec::new("sessions_list", tool_schema(vec![], &[]))
+                .with_description("List existing agent threads."),
+            ChiefToolKind::SessionsDelegate => ToolSpec::new(
+                "sessions_delegate",
+                tool_schema(
+                    vec![
+                        ("prompt", prop_str("Task instruction to send to an agent thread.")),
+                        (
+                            "thread_id",
+                            prop_str(
+                                "Existing agent thread id from sessions_list. Omit this to open a new thread.",
+                            ),
+                        ),
+                        ("worktree", prop_bool("When true, run the delegated task inside an isolated git review worktree. Applies only when thread_id is omitted.")),
+                    ],
+                    &["prompt"],
+                ),
             )
             .with_description(
-                "Inspect or manage Coven microVM bots (list, status, create, delegate, wake, pause).",
+                "Delegate a prompt to a coding agent session. Pass thread_id to continue that thread. Omit thread_id to open a new thread.",
             ),
-            ChiefToolKind::Sessions => ToolSpec::new(
-                "sessions",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "action": { "type": "string", "enum": ["list", "delegate"] },
-                        "prompt": { "type": "string" },
-                        "worktree": { "type": "boolean" }
-                    },
-                    "required": ["action"],
-                    "additionalProperties": false
-                }),
+            ChiefToolKind::AutomationsList => {
+                ToolSpec::new("automations_list", tool_schema(vec![], &[]))
+                    .with_description("List all scheduled automations and their recent run status.")
+            }
+            ChiefToolKind::AutomationsSave => ToolSpec::new(
+                "automations_save",
+                tool_schema(
+                    vec![
+                        ("name", prop_str("Unique name for the scheduled automation.")),
+                        ("when", prop_str("Schedule expression or timestamp (e.g. cron or RFC3339).")),
+                        ("prompt", prop_str("Prompt executed whenever the automation triggers.")),
+                        ("kind", prop_str("Optional job kind (defaults to 'schedule').")),
+                        ("project", prop_str("Optional host project directory path (defaults to the active folder).")),
+                        ("target", prop_str("Optional target agent or bot name (defaults to 'mine').")),
+                        ("reason", prop_str("Optional audit reason (defaults to 'chief').")),
+                        ("worktree", prop_bool("When true, run the scheduled prompt in an isolated git review worktree.")),
+                    ],
+                    &["name", "when", "prompt"],
+                ),
             )
-            .with_description(
-                "List threads across agents, bots, and chief, or delegate a prompt to an agent thread.",
-            ),
-            ChiefToolKind::Automations => ToolSpec::new(
-                "automations",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "action": { "type": "string", "enum": ["list", "save", "pause", "resume"] },
-                        "name": { "type": "string" },
-                        "kind": { "type": "string" },
-                        "when": { "type": "string" },
-                        "prompt": { "type": "string" },
-                        "project": { "type": "string" },
-                        "target": { "type": "string" },
-                        "reason": { "type": "string" },
-                        "worktree": { "type": "boolean" }
-                    },
-                    "required": ["action"],
-                    "additionalProperties": false
-                }),
+            .with_description("Create or update a scheduled automation."),
+            ChiefToolKind::AutomationsPause => {
+                ToolSpec::new("automations_pause", tool_schema(vec![], &[]))
+                    .with_description("Pause all scheduled automations.")
+            }
+            ChiefToolKind::AutomationsResume => {
+                ToolSpec::new("automations_resume", tool_schema(vec![], &[]))
+                    .with_description("Resume all paused scheduled automations.")
+            }
+            ChiefToolKind::ServicesList => ToolSpec::new("services_list", tool_schema(vec![], &[]))
+                .with_description("List supervised background services and their runtime status."),
+            ChiefToolKind::ServicesStart => ToolSpec::new(
+                "services_start",
+                tool_schema(
+                    vec![
+                        ("name", prop_str("Display name for the background service.")),
+                        ("run", prop_str("Shell command to execute for the service.")),
+                        ("project", prop_str("Optional working directory path (defaults to the active folder).")),
+                    ],
+                    &["name", "run"],
+                ),
             )
-            .with_description(
-                "Inspect, save, pause, or resume scheduled automations across agents, bots, and chief.",
-            ),
-            ChiefToolKind::Services => ToolSpec::new(
-                "services",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "action": { "type": "string", "enum": ["list", "start", "stop", "restart"] },
-                        "id": { "type": "string" },
-                        "name": { "type": "string" },
-                        "project": { "type": "string" },
-                        "run": { "type": "string" }
-                    },
-                    "required": ["action"],
-                    "additionalProperties": false
-                }),
+            .with_description("Start a supervised background service."),
+            ChiefToolKind::ServicesStop => ToolSpec::new(
+                "services_stop",
+                tool_schema(
+                    vec![("id", prop_str("Identifier of the running service to stop."))],
+                    &["id"],
+                ),
             )
-            .with_description("List, start, stop, or restart supervised background services."),
-            ChiefToolKind::Reviews => ToolSpec::new(
-                "reviews",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "action": { "type": "string", "enum": ["list", "diff"] },
-                        "id": { "type": "string" },
-                        "folder": { "type": "string" }
-                    },
-                    "required": ["action"],
-                    "additionalProperties": false
-                }),
+            .with_description("Stop a supervised background service by ID."),
+            ChiefToolKind::ServicesRestart => ToolSpec::new(
+                "services_restart",
+                tool_schema(
+                    vec![("id", prop_str("Identifier of the service to restart."))],
+                    &["id"],
+                ),
             )
-            .with_description("List open git review worktrees or read a review branch diff."),
+            .with_description("Restart a supervised background service by ID."),
+            ChiefToolKind::ReviewsList => ToolSpec::new(
+                "reviews_list",
+                tool_schema(
+                    vec![("folder", prop_str("Optional git repository root path (defaults to the active folder)."))],
+                    &[],
+                ),
+            )
+            .with_description("List open git review worktrees."),
+            ChiefToolKind::ReviewsDiff => ToolSpec::new(
+                "reviews_diff",
+                tool_schema(
+                    vec![
+                        ("id", prop_str("Identifier of the review worktree to inspect.")),
+                        ("folder", prop_str("Optional git repository root path (defaults to the active folder).")),
+                    ],
+                    &["id"],
+                ),
+            )
+            .with_description("Read the git diff for an open review worktree."),
         }
     }
 
@@ -181,11 +326,36 @@ impl Tool for ChiefTool {
     {
         Box::pin(async move {
             let outcome = match self.kind {
-                ChiefToolKind::Bots => exec_bots(&self.ctx, &arguments).await,
-                ChiefToolKind::Sessions => exec_sessions(&self.ctx, &arguments).await,
-                ChiefToolKind::Automations => exec_automations(&self.ctx, &arguments).await,
-                ChiefToolKind::Services => exec_services(&self.ctx, &arguments).await,
-                ChiefToolKind::Reviews => exec_reviews(&self.ctx, &arguments),
+                ChiefToolKind::BotsList => exec_bots_list(&self.ctx).await,
+                ChiefToolKind::BotsStatus => exec_bots_status(&self.ctx, &arguments).await,
+                ChiefToolKind::BotsCreate => exec_bots_create(&self.ctx, &arguments).await,
+                ChiefToolKind::BotsDelegate => exec_bots_delegate(&self.ctx, &arguments).await,
+                ChiefToolKind::BotsWake => exec_bots_wake(&self.ctx, &arguments).await,
+                ChiefToolKind::BotsPause => exec_bots_pause(&self.ctx, &arguments).await,
+                ChiefToolKind::SessionsList => self.ctx.sessions.list_threads().await,
+                ChiefToolKind::SessionsDelegate => {
+                    exec_sessions_delegate(&self.ctx, &arguments).await
+                }
+                ChiefToolKind::AutomationsList => self.ctx.jobs.run(&self.ctx.lua, JobOp::List),
+                ChiefToolKind::AutomationsSave => {
+                    exec_automations_save(&self.ctx, &arguments).await
+                }
+                ChiefToolKind::AutomationsPause => {
+                    exec_automations_pause(&self.ctx, &arguments).await
+                }
+                ChiefToolKind::AutomationsResume => {
+                    exec_automations_resume(&self.ctx, &arguments).await
+                }
+                ChiefToolKind::ServicesList => {
+                    services::run(&self.ctx.services, &self.ctx.lua, ServiceOp::List)
+                }
+                ChiefToolKind::ServicesStart => exec_services_start(&self.ctx, &arguments).await,
+                ChiefToolKind::ServicesStop => exec_services_stop(&self.ctx, &arguments).await,
+                ChiefToolKind::ServicesRestart => {
+                    exec_services_restart(&self.ctx, &arguments).await
+                }
+                ChiefToolKind::ReviewsList => exec_reviews_list(&self.ctx, &arguments),
+                ChiefToolKind::ReviewsDiff => exec_reviews_diff(&self.ctx, &arguments),
             };
             outcome
                 .map_err(|msg| ToolInvokeError::handler(msg, Some("chief_tool_error".to_owned())))
@@ -230,273 +400,307 @@ fn shell_not_denied(lua: &Runtime, project: &Path, run: &str) -> Result<(), Stri
     }
 }
 
-async fn exec_bots(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
-    match req_str(args, "action")?.as_str() {
-        "list" => {
-            let list = ctx.bots.list_bots().await?;
-            serde_json::to_value(list).map_err(|err| err.to_string())
-        }
-        "status" => {
-            let id = BotId::new(req_str(args, "bot_id")?).map_err(|err| err.to_string())?;
-            let summary = ctx.bots.get_bot_summary(&id).await?;
-            serde_json::to_value(summary).map_err(|err| err.to_string())
-        }
-        "create" => {
-            let id = BotId::new(req_str(args, "bot_id")?).map_err(|err| err.to_string())?;
-            let name = req_str(args, "name")?;
-            let vm_mode = match opt_str(args, "vm_mode").as_deref().unwrap_or("coding") {
-                "coding" => BotVmMode::Coding,
-                "browser" => BotVmMode::Browser,
-                "hybrid" => BotVmMode::Hybrid,
-                other => return Err(format!("invalid vm_mode {other}")),
-            };
-            let project = opt_str(args, "project");
-            if let Some(proj) = project.as_deref()
-                && !valid_host_folder(proj)
-            {
-                return Err("invalid project folder".to_string());
-            }
-            require_chief_approval(
-                ctx,
-                "chief.bots.create",
-                &format!("chief.bots.create: {}", id.as_str()),
-                &ctx.folder,
-                args,
-            )
-            .await?;
-            let cfg = BotConfig {
-                id: id.clone(),
-                name,
-                role_prompt: opt_str(args, "role_prompt").unwrap_or_default(),
-                vm_mode,
-                model: String::new(),
-                thinking: String::new(),
-                profile_id: None,
-                credential_aliases: Vec::new(),
-                project,
-            };
-            let res = ctx.bots.save_bot(cfg).await;
-            let _ = ctx
-                .jobs
-                .audit("chief.bots.create", id.as_str(), res.is_ok());
-            serde_json::to_value(res?).map_err(|err| err.to_string())
-        }
-        "delegate" => {
-            let id = BotId::new(req_str(args, "bot_id")?).map_err(|err| err.to_string())?;
-            let prompt = req_body(args, "prompt")?;
-            require_chief_approval(
-                ctx,
-                "chief.bots.delegate",
-                &format!("chief.bots.delegate: {}", id.as_str()),
-                &ctx.folder,
-                args,
-            )
-            .await?;
-            let res = ctx.bots.wake_bot(&id, Some(prompt)).await;
-            let _ = ctx
-                .jobs
-                .audit("chief.bots.delegate", id.as_str(), res.is_ok());
-            serde_json::to_value(res?).map_err(|err| err.to_string())
-        }
-        "wake" => {
-            let id = BotId::new(req_str(args, "bot_id")?).map_err(|err| err.to_string())?;
-            let prompt = opt_body(args, "prompt")?;
-            require_chief_approval(
-                ctx,
-                "chief.bots.wake",
-                &format!("chief.bots.wake: {}", id.as_str()),
-                &ctx.folder,
-                args,
-            )
-            .await?;
-            let res = ctx.bots.wake_bot(&id, prompt).await;
-            let _ = ctx.jobs.audit("chief.bots.wake", id.as_str(), res.is_ok());
-            serde_json::to_value(res?).map_err(|err| err.to_string())
-        }
-        "pause" => {
-            let id = BotId::new(req_str(args, "bot_id")?).map_err(|err| err.to_string())?;
-            require_chief_approval(
-                ctx,
-                "chief.bots.pause",
-                &format!("chief.bots.pause: {}", id.as_str()),
-                &ctx.folder,
-                args,
-            )
-            .await?;
-            let res = ctx.bots.pause_bot(&id).await;
-            let _ = ctx.jobs.audit("chief.bots.pause", id.as_str(), res.is_ok());
-            serde_json::to_value(res?).map_err(|err| err.to_string())
-        }
-        other => Err(format!("unknown bots action {other}")),
-    }
+fn parse_bot_id(args: &Value) -> Result<BotId, String> {
+    let raw = req_str(
+        args,
+        "bot_id",
+        "lowercase slug of 1-32 chars [a-z0-9-], excluding chief/owner/mine",
+    )?;
+    BotId::new(raw).map_err(|err| {
+        format!(
+            "invalid `bot_id`: {err} (expected 1-32 chars of lowercase a-z, 0-9, and '-', excluding chief/owner/mine)"
+        )
+    })
 }
 
-async fn exec_sessions(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
-    match req_str(args, "action")?.as_str() {
-        "list" => ctx.sessions.list_threads().await,
-        "delegate" => {
-            let prompt = req_body(args, "prompt")?;
-            let worktree = opt_bool(args, "worktree")?;
-            require_chief_approval(
-                ctx,
-                "chief.sessions.delegate",
-                "chief.sessions.delegate",
-                &ctx.folder,
-                args,
-            )
-            .await?;
-            let res = ctx.sessions.prompt(&prompt, true, worktree).await;
-            let _ = ctx
-                .jobs
-                .audit("chief.sessions.delegate", "session", res.is_ok());
-            res
-        }
-        other => Err(format!("unknown sessions action {other}")),
-    }
+async fn exec_bots_list(ctx: &ChiefToolContext) -> Result<Value, String> {
+    let list = ctx.bots.list_bots().await?;
+    serde_json::to_value(list).map_err(|err| err.to_string())
 }
 
-async fn exec_automations(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
-    match req_str(args, "action")?.as_str() {
-        "list" => ctx.jobs.run(&ctx.lua, JobOp::List),
-        "save" => {
-            require_chief_approval(
-                ctx,
-                "chief.automations.save",
-                "chief.automations.save",
-                &ctx.folder,
-                args,
-            )
-            .await?;
-            let project =
-                opt_str(args, "project").unwrap_or_else(|| ctx.folder.display().to_string());
-            ctx.jobs.save_agent(
-                &ctx.lua,
-                &AgentDraft {
-                    name: req_str(args, "name")?,
-                    kind: opt_str(args, "kind").unwrap_or_else(|| "schedule".to_string()),
-                    when: req_str(args, "when")?,
-                    prompt: req_body(args, "prompt")?,
-                    project,
-                    agent: "chief".to_string(),
-                    target_agent: opt_str(args, "target").unwrap_or_else(|| "mine".to_string()),
-                    reason: opt_str(args, "reason").unwrap_or_else(|| "chief".to_string()),
-                    worktree: opt_bool(args, "worktree")?,
-                },
-            )?;
-            Ok(json!({ "ok": true }))
-        }
-        "pause" => {
-            require_chief_approval(
-                ctx,
-                "chief.automations.pause",
-                "chief.automations.pause",
-                &ctx.folder,
-                args,
-            )
-            .await?;
-            ctx.jobs.pause_all();
-            ctx.jobs.audit("chief.automations.pause", "all", true)?;
-            Ok(json!({ "ok": true }))
-        }
-        "resume" => {
-            require_chief_approval(
-                ctx,
-                "chief.automations.resume",
-                "chief.automations.resume",
-                &ctx.folder,
-                args,
-            )
-            .await?;
-            ctx.jobs.resume_all();
-            ctx.jobs.audit("chief.automations.resume", "all", true)?;
-            Ok(json!({ "ok": true }))
-        }
-        other => Err(format!("unknown automations action {other}")),
-    }
+async fn exec_bots_status(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let id = parse_bot_id(args)?;
+    let summary = ctx.bots.get_bot_summary(&id).await?;
+    serde_json::to_value(summary).map_err(|err| err.to_string())
 }
 
-async fn exec_services(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
-    match req_str(args, "action")?.as_str() {
-        "list" => services::run(&ctx.services, &ctx.lua, ServiceOp::List),
-        "start" => {
-            let name = req_str(args, "name")?;
-            let project =
-                opt_str(args, "project").unwrap_or_else(|| ctx.folder.display().to_string());
-            let run = req_str(args, "run")?;
-            let project_path = PathBuf::from(&project);
-            shell_not_denied(&ctx.lua, &project_path, &run)?;
-            require_chief_approval(
-                ctx,
-                "chief.services.start",
-                &format!("chief.services.start: {run}"),
-                &project_path,
-                args,
-            )
-            .await?;
-            let res = services::run(
-                &ctx.services,
-                &ctx.lua,
-                ServiceOp::Start {
-                    session_id: "chief".to_string(),
-                    name: name.clone(),
-                    project,
-                    run,
-                },
-            );
-            ctx.jobs.audit("chief.services.start", &name, res.is_ok())?;
-            res
+async fn exec_bots_create(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let id = parse_bot_id(args)?;
+    let name = req_str(args, "name", "non-empty display name string")?;
+    let vm_mode = match opt_str(args, "vm_mode").as_deref().unwrap_or("coding") {
+        "coding" => BotVmMode::Coding,
+        "browser" => BotVmMode::Browser,
+        "hybrid" => BotVmMode::Hybrid,
+        other => {
+            return Err(format!(
+                "invalid `vm_mode` '{other}': expected one of 'coding', 'browser', or 'hybrid'"
+            ));
         }
-        "stop" => {
-            let id = req_str(args, "id")?;
-            require_chief_approval(
-                ctx,
-                "chief.services.stop",
-                &format!("chief.services.stop: {id}"),
-                &ctx.folder,
-                args,
-            )
-            .await?;
-            let res = services::run(&ctx.services, &ctx.lua, ServiceOp::Stop(id.clone()));
-            ctx.jobs.audit("chief.services.stop", &id, res.is_ok())?;
-            res
-        }
-        "restart" => {
-            let id = req_str(args, "id")?;
-            require_chief_approval(
-                ctx,
-                "chief.services.restart",
-                &format!("chief.services.restart: {id}"),
-                &ctx.folder,
-                args,
-            )
-            .await?;
-            let res = services::run(&ctx.services, &ctx.lua, ServiceOp::Restart(id.clone()));
-            ctx.jobs.audit("chief.services.restart", &id, res.is_ok())?;
-            res
-        }
-        other => Err(format!("unknown services action {other}")),
-    }
-}
-
-fn exec_reviews(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
-    let root = match opt_str(args, "folder") {
-        Some(raw) if valid_host_folder(&raw) => PathBuf::from(raw),
-        Some(_) => return Err("invalid review folder".to_string()),
-        None => ctx.folder.clone(),
     };
-    match req_str(args, "action")?.as_str() {
-        "list" => review::run(&root, ReviewOp::List),
-        "diff" => review::run(&root, ReviewOp::Diff(req_str(args, "id")?)),
-        other => Err(format!("unknown reviews action {other}")),
+    let project = opt_str(args, "project");
+    if let Some(proj) = project.as_deref()
+        && !valid_host_folder(proj)
+    {
+        return Err(format!(
+            "invalid `project` folder '{proj}': expected an existing non-root directory path"
+        ));
+    }
+    require_chief_approval(
+        ctx,
+        "chief.bots.create",
+        &format!("chief.bots.create: {}", id.as_str()),
+        &ctx.folder,
+        args,
+    )
+    .await?;
+    let cfg = BotConfig {
+        id: id.clone(),
+        name,
+        role_prompt: opt_str(args, "role_prompt").unwrap_or_default(),
+        vm_mode,
+        model: String::new(),
+        thinking: String::new(),
+        profile_id: None,
+        credential_aliases: Vec::new(),
+        project,
+    };
+    let res = ctx.bots.save_bot(cfg).await;
+    let _ = ctx
+        .jobs
+        .audit("chief.bots.create", id.as_str(), res.is_ok());
+    serde_json::to_value(res?).map_err(|err| err.to_string())
+}
+
+async fn exec_bots_delegate(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let id = parse_bot_id(args)?;
+    let prompt = req_body(args, "prompt")?;
+    require_chief_approval(
+        ctx,
+        "chief.bots.delegate",
+        &format!("chief.bots.delegate: {}", id.as_str()),
+        &ctx.folder,
+        args,
+    )
+    .await?;
+    let res = ctx.bots.wake_bot(&id, Some(prompt)).await;
+    let _ = ctx
+        .jobs
+        .audit("chief.bots.delegate", id.as_str(), res.is_ok());
+    serde_json::to_value(res?).map_err(|err| err.to_string())
+}
+
+async fn exec_bots_wake(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let id = parse_bot_id(args)?;
+    let prompt = opt_body(args, "prompt")?;
+    require_chief_approval(
+        ctx,
+        "chief.bots.wake",
+        &format!("chief.bots.wake: {}", id.as_str()),
+        &ctx.folder,
+        args,
+    )
+    .await?;
+    let res = ctx.bots.wake_bot(&id, prompt).await;
+    let _ = ctx.jobs.audit("chief.bots.wake", id.as_str(), res.is_ok());
+    serde_json::to_value(res?).map_err(|err| err.to_string())
+}
+
+async fn exec_bots_pause(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let id = parse_bot_id(args)?;
+    require_chief_approval(
+        ctx,
+        "chief.bots.pause",
+        &format!("chief.bots.pause: {}", id.as_str()),
+        &ctx.folder,
+        args,
+    )
+    .await?;
+    let res = ctx.bots.pause_bot(&id).await;
+    let _ = ctx.jobs.audit("chief.bots.pause", id.as_str(), res.is_ok());
+    serde_json::to_value(res?).map_err(|err| err.to_string())
+}
+
+async fn exec_sessions_delegate(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let prompt = req_body(args, "prompt")?;
+    let thread_id = match args.get("thread_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.contains(['\n', '\r', '\0']) {
+                return Err("invalid `thread_id`".to_string());
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => return Err("invalid `thread_id` (expected string)".to_string()),
+    };
+    let worktree = opt_bool(args, "worktree")?;
+    if thread_id.is_some() && worktree {
+        return Err("worktree applies only to a new thread".to_string());
+    }
+    require_chief_approval(
+        ctx,
+        "chief.sessions.delegate",
+        "chief.sessions.delegate",
+        &ctx.folder,
+        args,
+    )
+    .await?;
+    let res = ctx
+        .sessions
+        .prompt(&prompt, thread_id.is_none(), worktree, thread_id.as_deref())
+        .await;
+    let _ = ctx
+        .jobs
+        .audit("chief.sessions.delegate", "session", res.is_ok());
+    res
+}
+
+async fn exec_automations_save(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let name = req_str(args, "name", "non-empty automation name string")?;
+    let when = req_str(args, "when", "non-empty schedule expression or timestamp")?;
+    let prompt = req_body(args, "prompt")?;
+    let worktree = opt_bool(args, "worktree")?;
+    require_chief_approval(
+        ctx,
+        "chief.automations.save",
+        "chief.automations.save",
+        &ctx.folder,
+        args,
+    )
+    .await?;
+    let project = opt_str(args, "project").unwrap_or_else(|| ctx.folder.display().to_string());
+    ctx.jobs.save_agent(
+        &ctx.lua,
+        &AgentDraft {
+            name,
+            kind: opt_str(args, "kind").unwrap_or_else(|| "schedule".to_string()),
+            when,
+            prompt,
+            project,
+            agent: "chief".to_string(),
+            target_agent: opt_str(args, "target").unwrap_or_else(|| "mine".to_string()),
+            reason: opt_str(args, "reason").unwrap_or_else(|| "chief".to_string()),
+            worktree,
+        },
+    )?;
+    Ok(json!({ "ok": true }))
+}
+
+async fn exec_automations_pause(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    require_chief_approval(
+        ctx,
+        "chief.automations.pause",
+        "chief.automations.pause",
+        &ctx.folder,
+        args,
+    )
+    .await?;
+    ctx.jobs.pause_all();
+    ctx.jobs.audit("chief.automations.pause", "all", true)?;
+    Ok(json!({ "ok": true }))
+}
+
+async fn exec_automations_resume(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    require_chief_approval(
+        ctx,
+        "chief.automations.resume",
+        "chief.automations.resume",
+        &ctx.folder,
+        args,
+    )
+    .await?;
+    ctx.jobs.resume_all();
+    ctx.jobs.audit("chief.automations.resume", "all", true)?;
+    Ok(json!({ "ok": true }))
+}
+
+async fn exec_services_start(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let name = req_str(args, "name", "non-empty service name string")?;
+    let project = opt_str(args, "project").unwrap_or_else(|| ctx.folder.display().to_string());
+    let run = req_str(args, "run", "non-empty command string")?;
+    let project_path = PathBuf::from(&project);
+    shell_not_denied(&ctx.lua, &project_path, &run)?;
+    require_chief_approval(
+        ctx,
+        "chief.services.start",
+        &format!("chief.services.start: {run}"),
+        &project_path,
+        args,
+    )
+    .await?;
+    let res = services::run(
+        &ctx.services,
+        &ctx.lua,
+        ServiceOp::Start {
+            session_id: "chief".to_string(),
+            name: name.clone(),
+            project,
+            run,
+        },
+    );
+    ctx.jobs.audit("chief.services.start", &name, res.is_ok())?;
+    res
+}
+
+async fn exec_services_stop(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let id = req_str(args, "id", "non-empty service ID string")?;
+    require_chief_approval(
+        ctx,
+        "chief.services.stop",
+        &format!("chief.services.stop: {id}"),
+        &ctx.folder,
+        args,
+    )
+    .await?;
+    let res = services::run(&ctx.services, &ctx.lua, ServiceOp::Stop(id.clone()));
+    ctx.jobs.audit("chief.services.stop", &id, res.is_ok())?;
+    res
+}
+
+async fn exec_services_restart(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let id = req_str(args, "id", "non-empty service ID string")?;
+    require_chief_approval(
+        ctx,
+        "chief.services.restart",
+        &format!("chief.services.restart: {id}"),
+        &ctx.folder,
+        args,
+    )
+    .await?;
+    let res = services::run(&ctx.services, &ctx.lua, ServiceOp::Restart(id.clone()));
+    ctx.jobs.audit("chief.services.restart", &id, res.is_ok())?;
+    res
+}
+
+fn review_root(ctx: &ChiefToolContext, args: &Value) -> Result<PathBuf, String> {
+    match opt_str(args, "folder") {
+        Some(raw) if valid_host_folder(&raw) => Ok(PathBuf::from(raw)),
+        Some(raw) => Err(format!(
+            "invalid `folder` '{raw}': expected an existing non-root directory path"
+        )),
+        None => Ok(ctx.folder.clone()),
     }
 }
 
-fn req_str(args: &Value, key: &str) -> Result<String, String> {
+fn exec_reviews_list(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let root = review_root(ctx, args)?;
+    review::run(&root, ReviewOp::List)
+}
+
+fn exec_reviews_diff(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let root = review_root(ctx, args)?;
+    let id = req_str(args, "id", "non-empty review worktree ID string")?;
+    review::run(&root, ReviewOp::Diff(id))
+}
+
+fn req_str(args: &Value, key: &str, expected: &str) -> Result<String, String> {
     let Some(val) = args.get(key).and_then(Value::as_str) else {
-        return Err(format!("missing {key}"));
+        return Err(format!(
+            "missing required string field `{key}` ({expected})"
+        ));
     };
     if val.is_empty() || val.contains(['\n', '\r', '\0']) {
-        return Err(format!("invalid {key}"));
+        return Err(format!("invalid `{key}` ({expected})"));
     }
     Ok(val.to_string())
 }
@@ -511,10 +715,10 @@ fn opt_str(args: &Value, key: &str) -> Option<String> {
 
 fn req_body(args: &Value, key: &str) -> Result<String, String> {
     let Some(val) = args.get(key).and_then(Value::as_str) else {
-        return Err(format!("missing {key}"));
+        return Err(format!("missing required string field `{key}`"));
     };
     if val.is_empty() || val.len() > 8_192 || val.contains('\0') {
-        return Err(format!("invalid {key}"));
+        return Err(format!("invalid `{key}` (must be 1-8192 non-null bytes)"));
     }
     Ok(val.to_string())
 }
@@ -527,10 +731,12 @@ fn opt_body(args: &Value, key: &str) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let Some(val) = raw.as_str() else {
-        return Err(format!("invalid {key}"));
+        return Err(format!("invalid `{key}` (expected string)"));
     };
     if val.len() > 8_192 || val.contains('\0') {
-        return Err(format!("invalid {key}"));
+        return Err(format!(
+            "invalid `{key}` (must be at most 8192 non-null bytes)"
+        ));
     }
     let trimmed = val.trim();
     if trimmed.is_empty() {
@@ -544,6 +750,168 @@ fn opt_bool(args: &Value, key: &str) -> Result<bool, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(val)) => Ok(*val),
-        Some(_) => Err(format!("invalid {key}")),
+        Some(_) => Err(format!("invalid `{key}` (expected boolean)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use mancer_lua::{InMemoryStore, Runtime};
+    use mancer_protocol::TurnSource;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::Settings;
+    use crate::jobs::JobHost;
+    use crate::mcp::{BoxDeskFuture, SessionDesk};
+    use crate::services::{ServiceHost, open as open_services};
+    use crate::titles::Titles;
+
+    struct DummyDesk;
+
+    impl SessionDesk for DummyDesk {
+        fn list_threads(&self) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(json!([])) })
+        }
+
+        fn open_thread(&self, _id: Option<String>) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn prompt<'a>(
+            &'a self,
+            _text: &'a str,
+            _fresh: bool,
+            _worktree: bool,
+            _thread_id: Option<&'a str>,
+        ) -> BoxDeskFuture<'a, Result<Value, String>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn notify_review(&self, _id: &str) {}
+
+        fn ask_permission(&self, _ask: mancer_acp::PermissionAsk) -> BoxDeskFuture<'_, Decision> {
+            Box::pin(async { Decision::Deny })
+        }
+    }
+
+    async fn test_context(dir: &Path) -> Result<ChiefToolContext, Box<dyn std::error::Error>> {
+        let lua = Arc::new(Runtime::open(None, Arc::new(InMemoryStore::default()))?);
+        let hub = Arc::new(Hub::new(dir.to_path_buf(), Arc::new(Titles::open(None))));
+        let settings = Settings::new(dir.to_path_buf(), dir.join("mancer.sock"))
+            .with_config_dir(Some(dir.to_path_buf()));
+        let bots = BotHost::open(
+            &settings,
+            Arc::clone(&lua),
+            Arc::clone(&hub),
+            None,
+            CancellationToken::new(),
+        )
+        .await?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let supervisor = open_services(&lua)?;
+        let services = ServiceHost::new(supervisor, None);
+        Ok(ChiefToolContext {
+            thread_id: "main".to_owned(),
+            folder: dir.to_path_buf(),
+            hub,
+            lua,
+            bots,
+            jobs,
+            services,
+            sessions: Arc::new(DummyDesk),
+        })
+    }
+
+    #[tokio::test]
+    async fn chief_tools_use_skip_policy_and_declare_required_schemas()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let ctx = test_context(tmp.path()).await?;
+        let registry = ToolRegistry::new();
+        register_chief_tools(&registry, ctx).await?;
+
+        let specs = registry.list_specs().await;
+        let mut by_name: BTreeMap<String, ToolSpec> = specs
+            .into_iter()
+            .map(|spec| (spec.name.clone(), spec))
+            .collect();
+
+        assert_eq!(by_name.len(), CHIEF_TOOL_NAMES.len());
+        for &name in CHIEF_TOOL_NAMES {
+            assert!(by_name.contains_key(name), "missing chief tool {name}");
+            let policy = registry.policy_for(name).await;
+            assert_eq!(
+                policy.on_error,
+                OnToolError::Skip,
+                "chief tool {name} must return errors to Chief via OnToolError::Skip"
+            );
+        }
+
+        let expected_required: &[(&str, &[&str])] = &[
+            ("bots_list", &[]),
+            ("bots_status", &["bot_id"]),
+            ("bots_create", &["bot_id", "name"]),
+            ("bots_delegate", &["bot_id", "prompt"]),
+            ("bots_wake", &["bot_id"]),
+            ("bots_pause", &["bot_id"]),
+            ("sessions_list", &[]),
+            ("sessions_delegate", &["prompt"]),
+            ("automations_list", &[]),
+            ("automations_save", &["name", "when", "prompt"]),
+            ("automations_pause", &[]),
+            ("automations_resume", &[]),
+            ("services_list", &[]),
+            ("services_start", &["name", "run"]),
+            ("services_stop", &["id"]),
+            ("services_restart", &["id"]),
+            ("reviews_list", &[]),
+            ("reviews_diff", &["id"]),
+        ];
+
+        for &(name, req) in expected_required {
+            let spec = by_name.remove(name).ok_or("missing tool spec")?;
+            let schema = &spec.parameters_schema;
+            assert_eq!(schema["additionalProperties"], false, "{name}");
+            let actual_req: Vec<&str> = schema["required"]
+                .as_array()
+                .ok_or("missing required array")?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(actual_req, req, "required fields mismatch for {name}");
+
+            let props = schema["properties"]
+                .as_object()
+                .ok_or("missing properties object")?;
+            for (prop_name, prop_schema) in props {
+                let desc = prop_schema["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim();
+                assert!(
+                    !desc.is_empty(),
+                    "property {name}.{prop_name} must have a non-empty description"
+                );
+            }
+        }
+
+        // Invoking bots_create without bot_id returns a descriptive error naming bot_id.
+        let err = registry
+            .invoke(
+                "bots_create",
+                json!({ "name": "hello-world", "vm_mode": "coding" }),
+            )
+            .await
+            .err()
+            .ok_or("expected missing bot_id error")?;
+        assert!(err.to_string().contains("bot_id"));
+        let _ = TurnSource::Chief {
+            thread_id: "main".to_owned(),
+        };
+        Ok(())
     }
 }

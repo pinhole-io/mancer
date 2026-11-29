@@ -27,7 +27,11 @@ use super::transcript::{ToolFace, clip_preview, has_conversation};
 use super::*;
 
 impl Desk {
-    pub(super) fn build_for_window(link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn build_for_window(
+        link: Link,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
@@ -113,14 +117,14 @@ impl Desk {
                     .auto_grow(4, 10)
                     .placeholder("Role instructions (Enter for newline)")
             }),
-            profile_id: cx.new(|cx| InputState::new(window, cx).placeholder("profile id (optional)")),
+            profile_id: cx
+                .new(|cx| InputState::new(window, cx).placeholder("profile id (optional)")),
             credential_aliases: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("credential aliases, comma-separated (optional)")
             }),
-            project: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("/abs/host/project (optional)")
-            }),
+            project: cx
+                .new(|cx| InputState::new(window, cx).placeholder("/abs/host/project (optional)")),
             model_combo: cx.new(|cx| {
                 ComboboxState::new(
                     choice_vec(bot_builder::filtered_model_choices(&[], "", "")),
@@ -316,9 +320,10 @@ impl Desk {
         let TurnSource::Bot { bot_id, .. } = target else {
             return false;
         };
-        let any_tracked_bot_run = self.runs.keys().any(|source| {
-            matches!(source, TurnSource::Bot { bot_id: id, .. } if id == bot_id)
-        });
+        let any_tracked_bot_run = self
+            .runs
+            .keys()
+            .any(|source| matches!(source, TurnSource::Bot { bot_id: id, .. } if id == bot_id));
         if any_tracked_bot_run {
             return false;
         }
@@ -602,7 +607,8 @@ impl Desk {
         self.paths.clear();
         self.composer.update(cx, |composer, cx| {
             let token = InlineToken::new(path.clone(), format!("@{path}"));
-            let _ = composer.replace_range_with_token(mention.start..mention.end, token, window, cx);
+            let _ =
+                composer.replace_range_with_token(mention.start..mention.end, token, window, cx);
             composer.insert(" ", window, cx);
             composer.focus(window, cx);
         });
@@ -1067,9 +1073,7 @@ impl Desk {
             .job_fields
             .prompt
             .update(cx, |s, cx| s.set_value(prompt_text, window, cx));
-        if let Ok(time) =
-            jiff::civil::Time::new(clock.hour as i8, clock.minute as i8, 0, 0)
-        {
+        if let Ok(time) = jiff::civil::Time::new(clock.hour as i8, clock.minute as i8, 0, 0) {
             self.schedule
                 .job_fields
                 .time
@@ -1418,7 +1422,7 @@ mod tests {
         let agents = vec![row("harn", "running"), row("claude-code", "failed")];
         let bots = vec![bot("qa-1", None)?];
         let choices = build_new_chat_choices(&agents, &bots);
-        assert_eq!(choices[0].menu_label(), "+ Chief");
+        assert_eq!(choices[0].menu_label(), "Chief");
         assert_eq!(choices[1].menu_label(), "QA (bot:qa-1)");
         assert_eq!(choices[2].menu_label(), "harn");
         assert_eq!(choices[3].menu_label(), "claude-code");

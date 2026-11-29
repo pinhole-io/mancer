@@ -9,7 +9,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, v_flex};
 use mancer_protocol::{
     BotId, BotSummary, JobStatus, OpenTarget, PermissionRequest, ReviewRow, ServiceStatus,
     ThreadRow, TurnSource,
@@ -183,18 +183,50 @@ pub(super) fn threads_panel_body(
         );
     }
 
+    if rows.is_empty() {
+        let has_query = !search.read(cx).value().trim().is_empty();
+        thread_list = thread_list.child(
+            div()
+                .px_3()
+                .py_2()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(if has_query {
+                    "No matching threads."
+                } else {
+                    "No threads yet."
+                }),
+        );
+    }
+
+    let threads_title: SharedString = if rows.is_empty() {
+        "Threads".into()
+    } else {
+        format!("Threads ({})", rows.len()).into()
+    };
+
     let threads = div()
         .flex_1()
         .min_h(px(0.))
         .flex()
         .flex_col()
         .child(
-            div()
+            v_flex()
                 .w_full()
+                .gap_1p5()
                 .px_2()
-                .py_1p5()
+                .pt_2()
+                .pb_1p5()
                 .border_b_1()
                 .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(threads_title),
+                )
                 .child(crate::clipboard::primary_input(
                     search.clone(),
                     Input::new(&search)
@@ -222,7 +254,10 @@ pub(super) struct ReviewView<'a> {
     pub(super) error: &'a str,
 }
 
-pub(super) fn review_pane_body(cx: &mut Context<Desk>, reviews: ReviewView<'_>) -> impl IntoElement {
+pub(super) fn review_pane_body(
+    cx: &mut Context<Desk>,
+    reviews: ReviewView<'_>,
+) -> impl IntoElement {
     let ReviewView {
         rows,
         open,
@@ -263,7 +298,14 @@ pub(super) fn review_pane_body(cx: &mut Context<Desk>, reviews: ReviewView<'_>) 
                     desk.show_review(id.clone(), cx);
                     cx.notify();
                 }))
-                .child(div().w_full().min_w(px(0.)).text_xs().truncate().child(title)),
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .text_xs()
+                        .truncate()
+                        .child(title),
+                ),
         );
         if is_open {
             let accept_id = review.id.clone();

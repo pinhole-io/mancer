@@ -1,7 +1,7 @@
 //! Async `SessionDesk` implementation for MCP tools with per-turn `oneshot` replies.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mancer_acp::PermissionAsk;
@@ -13,8 +13,6 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::{self, Roster};
-use crate::bots::BotHost;
-use crate::chief::ChiefHost;
 use crate::jobs::JobHost;
 use crate::mcp::{BoxDeskFuture, SessionDesk};
 
@@ -25,8 +23,6 @@ use super::turn::{TurnExec, TurnJob, open_job_thread_async, spawn_turn_task};
 
 pub(super) struct McpSessions {
     pub(super) roster: Arc<Mutex<Roster>>,
-    pub(super) bots: Arc<BotHost>,
-    pub(super) chief: OnceLock<Arc<ChiefHost>>,
     pub(super) hub: Arc<Hub>,
     pub(super) lua: Arc<Runtime>,
     pub(super) memory: Arc<InMemoryStore>,
@@ -38,12 +34,7 @@ pub(super) struct McpSessions {
 
 impl SessionDesk for McpSessions {
     fn list_threads(&self) -> BoxDeskFuture<'_, Result<serde_json::Value, String>> {
-        Box::pin(async move {
-            let Some(chief) = self.chief.get() else {
-                return Err("chief is still starting".to_string());
-            };
-            merged_threads_async(&self.roster, &self.hub.titles, &self.bots, chief).await
-        })
+        Box::pin(async move { merged_threads_async(&self.roster, &self.hub.titles) })
     }
 
     fn open_thread(
@@ -67,8 +58,9 @@ impl SessionDesk for McpSessions {
         text: &'a str,
         fresh: bool,
         worktree: bool,
+        thread_id: Option<&'a str>,
     ) -> BoxDeskFuture<'a, Result<serde_json::Value, String>> {
-        Box::pin(async move { run_mcp_prompt(self, text, fresh, worktree).await })
+        Box::pin(async move { run_mcp_prompt(self, text, fresh, worktree, thread_id).await })
     }
 
     fn notify_review(&self, id: &str) {
@@ -104,6 +96,7 @@ async fn run_mcp_prompt(
     text: &str,
     fresh: bool,
     worktree: bool,
+    thread_id: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     if desk.jobs.paused_all() {
         return Err("everything is paused".to_string());
@@ -111,10 +104,14 @@ async fn run_mcp_prompt(
     if text.is_empty() || text.len() > 4_096 || text.contains('\0') {
         return Err("invalid prompt".to_string());
     }
+    let targeted = thread_id.map(str::trim).filter(|id| !id.is_empty());
+    if targeted.is_some() && worktree {
+        return Err("worktree applies only to a new thread".to_string());
+    }
     wait_boot_async(&desk.roster).await;
 
     let mut review = None;
-    let base_folder = if fresh && worktree {
+    let base_folder = if fresh && worktree && targeted.is_none() {
         let project = desk.hub.project.clone();
         let row = tokio::task::spawn_blocking(move || crate::review::open(&project))
             .await
@@ -128,7 +125,10 @@ async fn run_mcp_prompt(
         desk.hub.project.clone()
     };
 
-    let (agent_name, thread_id, brain, folder) = if fresh {
+    let (agent_name, thread_id, brain, folder) = if let Some(id) = targeted {
+        let (agent, brain, folder) = lock(&desk.roster).thread_by_id(id)?;
+        (agent, id.to_string(), brain, folder)
+    } else if fresh {
         let (agent, brain) = agents::start_fresh(&desk.roster, None, &base_folder).await?;
         let thread = open_job_thread_async(&brain, &base_folder).await?;
         brain.set_thread_id(&thread);
@@ -179,7 +179,7 @@ async fn run_mcp_prompt(
             job_run: None,
             job_name: None,
             jobs: Arc::clone(&desk.jobs),
-            live: !fresh,
+            live: targeted.is_some() || !fresh,
             reply_tx: Some(reply_tx),
             cancel,
             exec: TurnExec::Agent {

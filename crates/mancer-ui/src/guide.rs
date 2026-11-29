@@ -249,13 +249,11 @@ pub(crate) fn view(cx: &mut Context<Desk>, guide: &GuideShowcase) -> impl IntoEl
                                                         .text_sm()
                                                         .child("gpui-kit Dialog mounted on Root."),
                                                 )
-                                                .footer(
-                                                    DialogFooter::new().child(
-                                                        DialogClose::new().trigger(|btn| {
-                                                            btn.label("Close").primary()
-                                                        }),
-                                                    ),
-                                                )
+                                                .footer(DialogFooter::new().child(
+                                                    DialogClose::new().trigger(|btn| {
+                                                        btn.label("Close").primary()
+                                                    }),
+                                                ))
                                         });
                                     }),
                             ),
@@ -282,11 +280,7 @@ fn group(
         .child(body)
 }
 
-fn swatch(
-    name: &'static str,
-    color: Hsla,
-    theme: &gpui_kit::component::Theme,
-) -> impl IntoElement {
+fn swatch(name: &'static str, color: Hsla, theme: &gpui_kit::component::Theme) -> impl IntoElement {
     v_flex()
         .w(px(96.))
         .gap_1()

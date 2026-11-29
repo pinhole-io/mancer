@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jig::{
@@ -20,8 +19,7 @@ use jig::{
 };
 use mancer_lua::Runtime;
 use mancer_protocol::{
-    DeletedThread, LineRole, ModelList, OpenedThread, ServerNotice, ThreadRow, TranscriptLine,
-    TurnSource,
+    DeletedThread, LineRole, ModelList, OpenedThread, ServerNotice, TranscriptLine, TurnSource,
 };
 use porque::AgentScope;
 use serde_json::{Value, json};
@@ -96,7 +94,6 @@ pub(crate) struct ChiefHost {
     settings: Settings,
     state_path: PathBuf,
     state: Mutex<PersistedChiefState>,
-    next_thread: AtomicU64,
     project: PathBuf,
     hub: Arc<Hub>,
     lua: Arc<Runtime>,
@@ -134,7 +131,6 @@ impl ChiefHost {
             settings: settings.clone(),
             state_path,
             state: Mutex::new(persisted),
-            next_thread: AtomicU64::new(1),
             project: settings.project.clone(),
             hub: deps.hub,
             lua: deps.lua,
@@ -153,16 +149,7 @@ impl ChiefHost {
     ) -> OpenedThread {
         let (tid, opened_lines, opened_title, opened_updated, opened_folder, model, thinking) = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let tid = match thread_id.filter(|id| !id.is_empty()) {
-                Some(id) => id.to_string(),
-                None => {
-                    if guard.threads.is_empty() {
-                        CHIEF_DEFAULT_THREAD.to_string()
-                    } else {
-                        format!("ct{}", self.next_thread.fetch_add(1, Ordering::Relaxed))
-                    }
-                }
-            };
+            let tid = resolve_chief_thread_id(thread_id);
             let default_folder = folder
                 .filter(|f| !f.is_empty())
                 .map(str::to_string)
@@ -178,6 +165,9 @@ impl ChiefHost {
                     lines: Vec::new(),
                     transcript: Vec::new(),
                 });
+            if tid == CHIEF_DEFAULT_THREAD {
+                entry.title = "Chief".to_string();
+            }
             if let Some(explicit) = folder.filter(|f| !f.is_empty()) {
                 entry.folder = Some(explicit.to_string());
             }
@@ -218,22 +208,6 @@ impl ChiefHost {
             models: list.models,
             lines: opened_lines,
         }
-    }
-
-    pub(crate) fn thread_rows(&self) -> Vec<ThreadRow> {
-        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        guard
-            .threads
-            .values()
-            .map(|entry| ThreadRow {
-                target: TurnSource::Chief {
-                    thread_id: entry.id.clone(),
-                },
-                title: entry.title.clone(),
-                updated_at: entry.updated_at.clone(),
-                folder: entry.folder.clone(),
-            })
-            .collect()
     }
 
     pub(crate) fn delete_thread(&self, thread_id: &str) -> DeletedThread {
@@ -472,7 +446,8 @@ impl ChiefHost {
                 entry.lines.extend(new_lines);
                 entry.transcript = outcome.transcript;
                 entry.updated_at = utc_stamp();
-                if entry.title == "Chief"
+                if thread_id != CHIEF_DEFAULT_THREAD
+                    && entry.title == "Chief"
                     && let Some(first_line) = user_text.lines().find(|l| !l.trim().is_empty())
                 {
                     entry.title = first_line.trim().chars().take(72).collect();
@@ -619,5 +594,26 @@ fn save_state(path: &Path, state: &PersistedChiefState) {
     if fs::write(&tmp, serialized).is_ok() {
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         let _ = fs::rename(&tmp, path);
+    }
+}
+
+fn resolve_chief_thread_id(thread_id: Option<&str>) -> String {
+    match thread_id.filter(|id| !id.is_empty()) {
+        Some(id) if id.starts_with("job-") => id.to_string(),
+        _ => CHIEF_DEFAULT_THREAD.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_chief_thread_id;
+
+    #[test]
+    fn chief_uses_single_main_chat_unless_opening_job_run() {
+        assert_eq!(resolve_chief_thread_id(None), "main");
+        assert_eq!(resolve_chief_thread_id(Some("")), "main");
+        assert_eq!(resolve_chief_thread_id(Some("ct1")), "main");
+        assert_eq!(resolve_chief_thread_id(Some("main")), "main");
+        assert_eq!(resolve_chief_thread_id(Some("job-42")), "job-42");
     }
 }

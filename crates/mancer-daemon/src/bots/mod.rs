@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -16,7 +15,7 @@ use coven::{
 use mancer_lua::Runtime;
 use mancer_protocol::{
     BotConfig, BotId, BotList, BotSummary, DeletedThread, LiveViewOpened, ModelList, OpenedThread,
-    ServerNotice, ThreadRow, TurnSource,
+    ServerNotice, TurnSource,
 };
 use serde_json::{Value, json};
 use superglue::http::{ClientConfig, HttpClient};
@@ -33,7 +32,7 @@ use crate::server::Hub;
 use crate::titles::state_dir;
 
 use bridge::{
-    BotApprovalBridge, BotCallbacksBridge, from_coven_id, from_coven_summary, map_entries_to_lines,
+    BotApprovalBridge, BotCallbacksBridge, from_coven_summary, map_entries_to_lines,
     spawn_event_forwarder, to_coven_id, to_coven_spec,
 };
 
@@ -53,7 +52,6 @@ pub(crate) struct BotHost {
     threads_path: PathBuf,
     threads: StdMutex<BTreeMap<(String, String), StoredBotThread>>,
     active_threads: Arc<StdMutex<HashMap<String, (BotId, String)>>>,
-    next_thread: AtomicU64,
     settings: Settings,
     lua: Arc<Runtime>,
     hub: Arc<Hub>,
@@ -92,7 +90,6 @@ impl BotHost {
             threads_path,
             threads: StdMutex::new(threads),
             active_threads: Arc::new(StdMutex::new(HashMap::new())),
-            next_thread: AtomicU64::new(1),
             settings: settings.clone(),
             lua,
             hub,
@@ -284,6 +281,7 @@ impl BotHost {
         }
         self.hub.send_event(ServerNotice::TurnStarted {
             source: source.clone(),
+            text: String::new(),
         });
         let host = Arc::clone(self);
         let bid = bot_id.clone();
@@ -404,22 +402,7 @@ impl BotHost {
             .get_bot(&coven_id)
             .await
             .map_err(|err| err.to_string())?;
-        let tid = match thread_id.filter(|id| !id.is_empty()) {
-            Some(id) => id.to_string(),
-            None => {
-                let has_any = self
-                    .threads
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .keys()
-                    .any(|(bid, _)| bid == bot_id.as_str());
-                if !has_any {
-                    DEFAULT_THREAD_ID.to_string()
-                } else {
-                    format!("bt{}", self.next_thread.fetch_add(1, Ordering::Relaxed))
-                }
-            }
-        };
+        let tid = resolve_bot_thread_id(thread_id);
 
         let entries = self
             .store
@@ -449,6 +432,9 @@ impl BotHost {
                 updated_at: utc_stamp(),
                 folder: default_folder.clone(),
             });
+            if tid == DEFAULT_THREAD_ID {
+                entry.title = summary.spec.name.clone();
+            }
             if let Some(explicit) = folder.filter(|f| !f.is_empty()) {
                 entry.folder = Some(explicit.to_string());
             }
@@ -482,59 +468,6 @@ impl BotHost {
             models: list.models,
             lines,
         })
-    }
-
-    pub(crate) async fn thread_rows(&self) -> Vec<ThreadRow> {
-        let mut rows = Vec::new();
-        let stored: Vec<StoredBotThread> = {
-            let guard = self.threads.lock().unwrap_or_else(|p| p.into_inner());
-            guard.values().cloned().collect()
-        };
-        let mut seen_main = std::collections::HashSet::new();
-        for item in stored {
-            let Ok(bid) = BotId::new(&item.bot_id) else {
-                continue;
-            };
-            if item.thread_id == DEFAULT_THREAD_ID {
-                seen_main.insert(item.bot_id.clone());
-            }
-            rows.push(ThreadRow {
-                target: TurnSource::Bot {
-                    bot_id: bid,
-                    thread_id: item.thread_id,
-                },
-                title: item.title,
-                updated_at: item.updated_at,
-                folder: item.folder,
-            });
-        }
-        // Also surface `"main"` threads created by unattended wakes if not yet indexed.
-        if let Ok(bots) = self.store.list_bots().await {
-            for summary in bots {
-                let raw_id = summary.spec.id.as_str();
-                if seen_main.contains(raw_id) {
-                    continue;
-                }
-                if let Ok(entries) = self
-                    .store
-                    .load_thread_entries(&summary.spec.id, DEFAULT_THREAD_ID)
-                    .await
-                    && !entries.is_empty()
-                    && let Some(bid) = from_coven_id(&summary.spec.id)
-                {
-                    rows.push(ThreadRow {
-                        target: TurnSource::Bot {
-                            bot_id: bid,
-                            thread_id: DEFAULT_THREAD_ID.to_string(),
-                        },
-                        title: summary.spec.name,
-                        updated_at: utc_stamp(),
-                        folder: summary.spec.worktree_path.map(|p| p.display().to_string()),
-                    });
-                }
-            }
-        }
-        rows
     }
 
     pub(crate) fn delete_thread(&self, bot_id: &BotId, thread_id: &str) -> DeletedThread {
@@ -761,5 +694,26 @@ fn save_threads(path: &Path, map: &BTreeMap<(String, String), StoredBotThread>) 
     if fs::write(&tmp, serialized).is_ok() {
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         let _ = fs::rename(&tmp, path);
+    }
+}
+
+fn resolve_bot_thread_id(thread_id: Option<&str>) -> String {
+    match thread_id.filter(|id| !id.is_empty()) {
+        Some(id) if id.starts_with("job-") => id.to_string(),
+        _ => DEFAULT_THREAD_ID.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_bot_thread_id;
+
+    #[test]
+    fn bots_use_single_main_chat_unless_opening_job_run() {
+        assert_eq!(resolve_bot_thread_id(None), "main");
+        assert_eq!(resolve_bot_thread_id(Some("")), "main");
+        assert_eq!(resolve_bot_thread_id(Some("bt1")), "main");
+        assert_eq!(resolve_bot_thread_id(Some("main")), "main");
+        assert_eq!(resolve_bot_thread_id(Some("job-12")), "job-12");
     }
 }

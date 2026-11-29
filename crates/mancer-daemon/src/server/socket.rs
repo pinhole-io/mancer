@@ -5,7 +5,7 @@ use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mancer_acp::PermissionAsk;
@@ -198,8 +198,6 @@ async fn listen(
     let terminals = Arc::new(TerminalHost::new(Arc::clone(&hub)));
     let sessions = Arc::new(McpSessions {
         roster: Arc::clone(&roster),
-        bots: Arc::clone(&bots),
-        chief: OnceLock::new(),
         hub: Arc::clone(&hub),
         lua: Arc::clone(&lua),
         memory: Arc::clone(&memory),
@@ -229,7 +227,6 @@ async fn listen(
             return Err(DaemonError::Message(error));
         }
     };
-    let _ = sessions.chief.set(Arc::clone(&chief));
 
     let mcp_path = mcp_socket_path(&settings.socket);
     let mcp_task = match crate::mcp::start(

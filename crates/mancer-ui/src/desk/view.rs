@@ -2,7 +2,9 @@
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, Context, Focusable as _, SharedString, StyleRefinement, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Focusable as _, SharedString, StyleRefinement, Window, div, prelude::*, px,
+};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::message_scroller::MessageScroller;
 use mancer_protocol::{PermissionRequest, TurnSource};
@@ -65,9 +67,10 @@ impl Desk {
 
         if let Some(bot_id) = &active_bot {
             let bot_summary = self.bots.iter().find(|bot| &bot.config.id == bot_id);
-            let running_turn = self.runs.keys().any(
-                |target| matches!(target, TurnSource::Bot { bot_id: id, .. } if id == bot_id),
-            );
+            let running_turn = self
+                .runs
+                .keys()
+                .any(|target| matches!(target, TurnSource::Bot { bot_id: id, .. } if id == bot_id));
             main = main.child(bot_header_bar(
                 cx,
                 bot_id,
@@ -111,9 +114,12 @@ impl Desk {
                     let Some(row) = rows.get(index) else {
                         return div().into_any_element();
                     };
-                    center_row(
-                        thread_column().child(render_transcript_row(row, index, &desk_handle, cx)),
-                    )
+                    center_row(thread_column().child(render_transcript_row(
+                        row,
+                        index,
+                        &desk_handle,
+                        cx,
+                    )))
                     .into_any_element()
                 },
             )

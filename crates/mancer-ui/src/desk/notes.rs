@@ -252,7 +252,7 @@ impl Desk {
 
     pub(super) fn notice(&mut self, notice: ServerNotice, cx: &mut Context<Self>) {
         match notice {
-            ServerNotice::TurnStarted { source } => self.on_turn_started(source),
+            ServerNotice::TurnStarted { source, text } => self.on_turn_started(source, &text),
             ServerNotice::Assistant { source, text } => self.on_assistant_chunk(source, &text),
             ServerNotice::Thinking { source, text } => self.on_thinking_chunk(source, &text),
             ServerNotice::Tool {
@@ -357,8 +357,8 @@ impl Desk {
         }
     }
 
-    fn on_turn_started(&mut self, source: TurnSource) {
-        self.turn_router().on_turn_started(source);
+    fn on_turn_started(&mut self, source: TurnSource, text: &str) {
+        self.turn_router().on_turn_started(source, text);
     }
 
     fn on_assistant_chunk(&mut self, source: TurnSource, text: &str) {
@@ -557,34 +557,36 @@ impl Desk {
             &self.bots,
         );
         let updated_at = opened.updated_at;
-        if let Some(prev) = previous.as_ref()
-            && let Some(row) = self
+        if matches!(target, TurnSource::Agent { .. }) {
+            if let Some(prev) = previous.as_ref()
+                && let Some(row) = self
+                    .thread
+                    .threads
+                    .iter_mut()
+                    .find(|row| &row.target == prev)
+            {
+                row.target = target.clone();
+                row.updated_at = updated_at;
+                row.folder = self.thread.folder.clone();
+            } else if let Some(row) = self
                 .thread
                 .threads
                 .iter_mut()
-                .find(|row| &row.target == prev)
-        {
-            row.target = target.clone();
-            row.updated_at = updated_at;
-            row.folder = self.thread.folder.clone();
-        } else if let Some(row) = self
-            .thread
-            .threads
-            .iter_mut()
-            .find(|row| row.target == target)
-        {
-            row.updated_at = updated_at;
-            row.folder = self.thread.folder.clone();
-        } else {
-            self.thread.threads.insert(
-                0,
-                ThreadRow {
-                    target: target.clone(),
-                    title: self.preview.clone(),
-                    updated_at,
-                    folder: self.thread.folder.clone(),
-                },
-            );
+                .find(|row| row.target == target)
+            {
+                row.updated_at = updated_at;
+                row.folder = self.thread.folder.clone();
+            } else {
+                self.thread.threads.insert(
+                    0,
+                    ThreadRow {
+                        target: target.clone(),
+                        title: self.preview.clone(),
+                        updated_at,
+                        folder: self.thread.folder.clone(),
+                    },
+                );
+            }
         }
         if let Some(retire_target) = retire
             && retire_target != target
@@ -671,25 +673,27 @@ impl Desk {
         }
 
         let updated_at = opened.updated_at;
-        if let Some(row) = self
-            .thread
-            .threads
-            .iter_mut()
-            .find(|row| row.target == target)
-        {
-            row.title = self.preview.clone();
-            row.updated_at = updated_at;
-            row.folder = self.thread.folder.clone();
-        } else {
-            self.thread.threads.insert(
-                0,
-                ThreadRow {
-                    target: target.clone(),
-                    title: self.preview.clone(),
-                    updated_at,
-                    folder: self.thread.folder.clone(),
-                },
-            );
+        if matches!(target, TurnSource::Agent { .. }) {
+            if let Some(row) = self
+                .thread
+                .threads
+                .iter_mut()
+                .find(|row| row.target == target)
+            {
+                row.title = self.preview.clone();
+                row.updated_at = updated_at;
+                row.folder = self.thread.folder.clone();
+            } else {
+                self.thread.threads.insert(
+                    0,
+                    ThreadRow {
+                        target: target.clone(),
+                        title: self.preview.clone(),
+                        updated_at,
+                        folder: self.thread.folder.clone(),
+                    },
+                );
+            }
         }
 
         let keep = self.thread.keep_choice;
@@ -887,12 +891,23 @@ impl TurnRouter<'_> {
         true
     }
 
-    fn on_turn_started(&mut self, source: TurnSource) {
+    fn on_turn_started(&mut self, source: TurnSource, text: &str) {
         let active_view = self.thread.target.as_ref() == Some(&source);
         if active_view {
             self.thread.chosen = true;
         }
         let _ = self.ensure_active_run_entry(&source, active_view);
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if active_view {
+            push_delegated_prompt(self.lines, text);
+            self.trim_active();
+        } else if let Some(run) = self.runs.get_mut(&source) {
+            push_delegated_prompt(&mut run.lines, text);
+            trim_entry_vec(&mut run.lines, &mut run.tools);
+        }
     }
 
     fn on_assistant_chunk(&mut self, source: TurnSource, text: &str) {
@@ -1091,6 +1106,19 @@ fn save_finished_run(thread: &mut ThreadPane, source: &TurnSource, run: ActiveRu
             lines: capped_lines(&run.lines),
         },
     );
+}
+
+fn push_delegated_prompt(lines: &mut Vec<Entry>, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if let Some(Entry::User(existing)) = lines.last()
+        && existing == text
+    {
+        return;
+    }
+    lines.push(Entry::User(text.to_string()));
 }
 
 fn trim_active_lines(
@@ -1296,6 +1324,7 @@ pub(super) fn record_takeover_requested(
 fn keep_titles(current: &[ThreadRow], incoming: Vec<ThreadRow>) -> Vec<ThreadRow> {
     let rows: Vec<ThreadRow> = incoming
         .into_iter()
+        .filter(|row| matches!(row.target, TurnSource::Agent { .. }))
         .map(|mut row| {
             if !real_title(&row.title)
                 && let Some(old) = current.iter().find(|old| old.target == row.target)
@@ -1317,7 +1346,9 @@ fn keep_titles(current: &[ThreadRow], incoming: Vec<ThreadRow>) -> Vec<ThreadRow
         .collect();
     let mut held = Vec::new();
     for old in current {
-        if rows.iter().any(|row| row.target == old.target) {
+        if !matches!(old.target, TurnSource::Agent { .. })
+            || rows.iter().any(|row| row.target == old.target)
+        {
             continue;
         }
         if old.updated_at.is_empty() {
@@ -1385,6 +1416,20 @@ mod tests {
     use super::*;
     use crate::session::{Command, Link};
     use mancer_protocol::{BotConfig, BotVmMode};
+
+    #[test]
+    fn a_delegated_prompt_is_shown_once() {
+        let mut lines = vec![Entry::User("hi harn".to_string())];
+        push_delegated_prompt(&mut lines, "hi harn");
+        assert_eq!(lines.len(), 1);
+        push_delegated_prompt(&mut lines, "  tell me one fact  ");
+        assert!(matches!(lines.last(), Some(Entry::User(text)) if text == "tell me one fact"));
+        lines.push(Entry::Reply("Octopuses have three hearts.".to_string()));
+        push_delegated_prompt(&mut lines, "tell me one fact");
+        assert_eq!(lines.len(), 4);
+        push_delegated_prompt(&mut lines, "   ");
+        assert_eq!(lines.len(), 4);
+    }
 
     #[test]
     fn a_service_notice_reloads_the_list_for_an_existing_row() {

@@ -108,7 +108,7 @@ pub(super) async fn run_desk_call(
     wait_boot_async(roster).await;
 
     match call {
-        DeskCall::Threads => merged_threads_async(roster, &hub.titles, bots, chief).await,
+        DeskCall::Threads => merged_threads_async(roster, &hub.titles),
         DeskCall::Open { target, folder } => match target {
             OpenTarget::Agent { agent, thread_id } => {
                 let (name, id, folder_path, mut value) = open_agent_thread_async(
@@ -213,11 +213,9 @@ pub(super) async fn wait_boot_async(roster: &Arc<Mutex<Roster>>) {
     let _ = tokio::task::spawn_blocking(move || agents::wait_boot(&r)).await;
 }
 
-pub(super) async fn merged_threads_async(
+pub(super) fn merged_threads_async(
     roster: &Mutex<Roster>,
     titles: &crate::titles::Titles,
-    bots: &BotHost,
-    chief: &ChiefHost,
 ) -> Result<serde_json::Value, String> {
     let mut rows = Vec::new();
     for listed in lock(roster).thread_rows() {
@@ -234,8 +232,6 @@ pub(super) async fn merged_threads_async(
             folder: (!listed.folder.is_empty()).then_some(listed.folder),
         });
     }
-    rows.extend(bots.thread_rows().await);
-    rows.extend(chief.thread_rows());
     rows.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
     let list = ThreadList { threads: rows };
     serde_json::to_value(&list).map_err(|error| error.to_string())

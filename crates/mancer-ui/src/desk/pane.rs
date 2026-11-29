@@ -22,7 +22,7 @@ use super::*;
 const THREAD_COLUMN_WIDTH: f32 = 560.;
 const BAR_HEIGHT: f32 = 36.;
 
-/// Thread title and the new-thread control. The settings gear sits at the right edge.
+/// Thread header bar with the active title and right-aligned actions.
 pub(super) fn thread_head(
     cx: &mut Context<Desk>,
     title: SharedString,
@@ -33,108 +33,118 @@ pub(super) fn thread_head(
     term_on: bool,
 ) -> Div {
     let settings_on = pane == Pane::Settings;
-    let code_button = Button::new("code-pane")
-        .icon(Icon::from(AssetIcon::Code))
-        .xsmall()
-        .ghost()
-        .selected(code_on)
-        .disabled(!has_folder)
-        .on_click(cx.listener(|desk, _, window, cx| {
-            desk.toggle_code(&super::ToggleCode, window, cx);
-        }));
-
-    let term_button = Button::new("term-pane")
-        .icon(IconName::SquareTerminal)
-        .xsmall()
-        .ghost()
-        .selected(term_on)
-        .disabled(!has_folder)
-        .on_click(cx.listener(|desk, _, window, cx| {
-            desk.toggle_terminal(&super::ToggleTerminal, window, cx);
-        }));
-
     let desk_handle = cx.entity();
-    let new_chat_btn = Button::new("new-chat")
-        .icon(IconName::Plus)
-        .xsmall()
-        .ghost()
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-            if choices.is_empty() {
-                menu = menu.item(PopupMenuItem::new("No targets saved").disabled(true));
-            } else {
-                for choice in choices.clone() {
-                    let desk = desk_handle.clone();
-                    let label: SharedString = choice.menu_label().into();
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                        desk.update(cx, |desk, cx| {
-                            desk.choose_new_chat(choice.clone());
-                            desk.composer.focus_handle(cx).focus(window, cx);
-                            cx.notify();
-                        });
-                    }));
-                }
-            }
-            menu
-        });
 
-    div()
-        .relative()
+    let mut actions = h_flex().flex_none().items_center().gap_1();
+    if settings_on {
+        actions = actions.child(
+            Button::new("settings")
+                .icon(IconName::ChevronLeft)
+                .label("Back to Chat")
+                .xsmall()
+                .outline()
+                .tooltip("Close Settings and return to chat")
+                .on_click(cx.listener(|desk, _, _, cx| {
+                    desk.pane = Pane::Chat;
+                    cx.emit(DeskEvent::CloseSettings);
+                    cx.notify();
+                })),
+        );
+    } else {
+        let new_chat_btn = Button::new("new-chat")
+            .icon(IconName::Plus)
+            .label("New")
+            .dropdown_caret(true)
+            .xsmall()
+            .outline()
+            .tooltip("Start a new thread")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                if choices.is_empty() {
+                    menu = menu.item(PopupMenuItem::new("No targets saved").disabled(true));
+                } else {
+                    for choice in choices.clone() {
+                        let desk = desk_handle.clone();
+                        let label: SharedString = choice.menu_label().into();
+                        menu =
+                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                desk.update(cx, |desk, cx| {
+                                    desk.choose_new_chat(choice.clone());
+                                    desk.composer.focus_handle(cx).focus(window, cx);
+                                    cx.notify();
+                                });
+                            }));
+                    }
+                }
+                menu
+            });
+
+        actions = actions.child(new_chat_btn);
+
+        if has_folder {
+            actions = actions
+                .child(
+                    Button::new("code-pane")
+                        .icon(Icon::from(AssetIcon::Code))
+                        .label("Code")
+                        .xsmall()
+                        .ghost()
+                        .selected(code_on)
+                        .tooltip_with_action("Toggle Code panel", &super::ToggleCode, None)
+                        .on_click(cx.listener(|desk, _, window, cx| {
+                            desk.toggle_code(&super::ToggleCode, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("term-pane")
+                        .icon(IconName::SquareTerminal)
+                        .label("Terminal")
+                        .xsmall()
+                        .ghost()
+                        .selected(term_on)
+                        .tooltip_with_action("Toggle Terminal panel", &super::ToggleTerminal, None)
+                        .on_click(cx.listener(|desk, _, window, cx| {
+                            desk.toggle_terminal(&super::ToggleTerminal, window, cx);
+                        })),
+                );
+        }
+
+        actions = actions.child(
+            Button::new("settings")
+                .icon(IconName::Settings)
+                .label("Settings")
+                .xsmall()
+                .ghost()
+                .tooltip("Open Settings")
+                .on_click(cx.listener(|desk, _, window, cx| {
+                    desk.open_settings(window, cx);
+                    cx.notify();
+                })),
+        );
+    }
+
+    h_flex()
         .h(px(BAR_HEIGHT))
         .min_h(px(BAR_HEIGHT))
         .max_h(px(BAR_HEIGHT))
         .w_full()
         .flex_shrink_0()
-        .flex()
+        .px_3()
         .items_center()
+        .justify_between()
+        .gap_3()
         .border_b_1()
         .border_color(cx.theme().border)
         .child(
-            div().w_full().px(px(40.)).flex().justify_center().child(
-                thread_column()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_sm()
-                            .text_color(cx.theme().foreground)
-                            .child(title),
-                    )
-                    .child(new_chat_btn),
-            ),
-        )
-        .child(
             div()
-                .absolute()
-                .right(px(6.))
-                .top(px(0.))
-                .h_full()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(code_button)
-                .child(term_button)
-                .child(
-                    Button::new("settings")
-                        .icon(IconName::Settings)
-                        .xsmall()
-                        .ghost()
-                        .selected(settings_on)
-                        .on_click(cx.listener(|desk, _, window, cx| {
-                            if desk.pane == Pane::Settings {
-                                desk.pane = Pane::Chat;
-                                cx.emit(DeskEvent::CloseSettings);
-                            } else {
-                                desk.open_settings(window, cx);
-                            }
-                            cx.notify();
-                        })),
-                ),
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_sm()
+                .font_medium()
+                .text_color(cx.theme().foreground)
+                .child(title),
         )
+        .child(actions)
 }
 
 /// Row that centers the thread column in the pane.
@@ -418,19 +428,13 @@ pub(super) fn input_panel(
         )
         .child(toolbar);
 
-    div()
-        .w_full()
-        .pt_2()
-        .pb_3()
-        .flex()
-        .justify_center()
-        .child(
-            thread_column()
-                .flex()
-                .flex_col()
-                .child(mention_anchor)
-                .child(card),
-        )
+    div().w_full().pt_2().pb_3().flex().justify_center().child(
+        thread_column()
+            .flex()
+            .flex_col()
+            .child(mention_anchor)
+            .child(card),
+    )
 }
 
 #[derive(IntoElement)]

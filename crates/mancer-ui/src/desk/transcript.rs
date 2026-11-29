@@ -514,7 +514,11 @@ pub(super) fn render_transcript_row(
                     Bubble::new()
                         .alignment(MessageAlignment::End)
                         .with_variant(BubbleVariant::Secondary)
-                        .children(tool_text_lines(text).into_iter().map(|line| div().child(line))),
+                        .children(
+                            tool_text_lines(text)
+                                .into_iter()
+                                .map(|line| div().child(line)),
+                        ),
                 ),
             )
             .into_any_element(),
@@ -693,19 +697,9 @@ fn render_tool_menu(
             });
         })
         .child(Icon::new(chevron).xsmall())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .whitespace_normal()
-                .child(summary),
-        );
+        .child(div().flex_1().min_w_0().whitespace_normal().child(summary));
     if items.len() > 1 {
-        trigger = trigger.child(
-            Tag::secondary()
-                .xsmall()
-                .child(format!("{}", items.len())),
-        );
+        trigger = trigger.child(Tag::secondary().xsmall().child(format!("{}", items.len())));
     }
 
     let body = v_flex()
@@ -771,7 +765,11 @@ fn render_agent_board(
                     cx.notify();
                 });
             })
-            .child(Icon::new(chevron).xsmall().text_color(cx.theme().muted_foreground))
+            .child(
+                Icon::new(chevron)
+                    .xsmall()
+                    .text_color(cx.theme().muted_foreground),
+            )
             .child(
                 div()
                     .flex_shrink_0()
@@ -789,7 +787,11 @@ fn render_agent_board(
                     .child(summary),
             )
             .when(!agent.tools.is_empty(), |row| {
-                row.child(Tag::secondary().xsmall().child(format!("{}", agent.tools.len())))
+                row.child(
+                    Tag::secondary()
+                        .xsmall()
+                        .child(format!("{}", agent.tools.len())),
+                )
             });
 
         let mut list = v_flex()
@@ -866,17 +868,17 @@ fn render_tool_card(
         .when(active, |row| {
             row.child(Spinner::new().xsmall().color(cx.theme().ring))
         })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .whitespace_normal()
-                .child(label),
-        );
+        .child(div().flex_1().min_w_0().whitespace_normal().child(label));
 
     let body = v_flex()
         .gap_2()
-        .child(tool_section(&card.id, "input", "Raw Input", &card.input, cx))
+        .child(tool_section(
+            &card.id,
+            "input",
+            "Raw Input",
+            &card.input,
+            cx,
+        ))
         .child(tool_section(&card.id, "output", "Output", &card.output, cx));
 
     let mut shell = Collapsible::new()
@@ -902,11 +904,16 @@ fn tool_card_label(card: &ToolCard, open: bool) -> String {
     if open {
         return card.title.clone();
     }
-    let args = compact_tool_preview(&card.input, 96);
-    if args.is_empty() {
+    let preview_source = if card.output.is_empty() {
+        card.input.as_str()
+    } else {
+        card.output.as_str()
+    };
+    let preview = compact_tool_preview(preview_source, 96);
+    if preview.is_empty() {
         card.title.clone()
     } else {
-        format!("{}  {args}", card.title)
+        format!("{}  {preview}", card.title)
     }
 }
 
@@ -1063,8 +1070,22 @@ mod tests {
     use super::{
         Block, Entry, ToolCard, ToolFace, agent_rows, append_reply, append_thinking,
         awaiting_model, describe, has_conversation, memory_mark, plain_tool, safe_text_view_link,
-        tool_text_lines, transcript_blocks,
+        tool_card_label, tool_text_lines, transcript_blocks,
     };
+
+    #[test]
+    fn a_finished_tool_card_shows_the_result() {
+        let card = ToolCard {
+            id: "call-1".to_string(),
+            title: "sessions_delegate".to_string(),
+            input: r#"{"prompt":"tell me a fact"}"#.to_string(),
+            output: r#"{"text":"Octopuses have three hearts."}"#.to_string(),
+        };
+        let closed = tool_card_label(&card, false);
+        assert!(closed.contains("three hearts"), "{closed}");
+        assert!(!closed.contains("tell me a fact"), "{closed}");
+        assert_eq!(tool_card_label(&card, true), "sessions_delegate");
+    }
 
     #[test]
     fn a_note_does_not_count_as_a_session() {

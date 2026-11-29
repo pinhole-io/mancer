@@ -205,7 +205,14 @@ pub(super) fn view(
                         .w_full()
                         .justify_between()
                         .gap_1()
-                        .child(div().flex_1().min_w(px(0.)).text_xs().truncate().child(label))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_xs()
+                                .truncate()
+                                .child(label),
+                        )
                         .child(
                             div()
                                 .text_xs()
@@ -280,15 +287,12 @@ pub(super) fn view(
                 .label("VM mode")
                 .child(vm_mode_selector(cx, builder.vm_mode)),
         )
-        .child(
-            Field::new()
-                .col_span(2)
-                .label("Role prompt")
-                .child(crate::clipboard::primary_input(
-                    builder.fields.role_prompt.clone(),
-                    Textarea::new(&builder.fields.role_prompt).small(),
-                )),
-        )
+        .child(Field::new().col_span(2).label("Role prompt").child(
+            crate::clipboard::primary_input(
+                builder.fields.role_prompt.clone(),
+                Textarea::new(&builder.fields.role_prompt).small(),
+            ),
+        ))
         .child(
             Field::new().label("Model").child(
                 Combobox::new(&builder.fields.model_combo)
@@ -521,13 +525,10 @@ impl Desk {
                 "",
             ));
             let selected_model = self.bot_builder.model.clone();
-            self.bot_builder
-                .fields
-                .model_combo
-                .update(cx, |combo, cx| {
-                    combo.set_items(model_items, window, cx);
-                    combo.set_selected_values(&[selected_model], window, cx);
-                });
+            self.bot_builder.fields.model_combo.update(cx, |combo, cx| {
+                combo.set_items(model_items, window, cx);
+                combo.set_selected_values(&[selected_model], window, cx);
+            });
 
             let levels = thinking_levels(&self.bot_builder);
             let thinking_items = choice_vec(thinking_choices(&levels, &self.bot_builder.thinking));
@@ -634,18 +635,16 @@ impl Desk {
         self.bot_builder.saved_note.clear();
         self.bot_builder.fields_dirty = false;
         self.bot_builder.pickers_dirty = true;
-        self.bot_builder
-            .fields
-            .id
-            .update(cx, |s, cx| s.set_value(config.id.as_str().to_string(), window, cx));
+        self.bot_builder.fields.id.update(cx, |s, cx| {
+            s.set_value(config.id.as_str().to_string(), window, cx)
+        });
         self.bot_builder
             .fields
             .name
             .update(cx, |s, cx| s.set_value(config.name.clone(), window, cx));
-        self.bot_builder
-            .fields
-            .role_prompt
-            .update(cx, |s, cx| s.set_value(config.role_prompt.clone(), window, cx));
+        self.bot_builder.fields.role_prompt.update(cx, |s, cx| {
+            s.set_value(config.role_prompt.clone(), window, cx)
+        });
         self.bot_builder.fields.profile_id.update(cx, |s, cx| {
             s.set_value(config.profile_id.clone().unwrap_or_default(), window, cx)
         });

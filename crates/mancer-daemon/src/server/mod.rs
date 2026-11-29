@@ -14,7 +14,7 @@ pub(crate) use socket::serve;
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use super::approvals::{
@@ -37,9 +37,7 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
-    use crate::Settings;
     use crate::agents::Roster;
-    use crate::bots::BotHost;
     use crate::jobs::JobHost;
     use crate::mcp::SessionDesk;
 
@@ -400,15 +398,6 @@ mod tests {
             tmp.path().to_path_buf(),
             Arc::new(crate::titles::Titles::open(None)),
         ));
-        let settings = Settings::new(tmp.path().to_path_buf(), tmp.path().join("mancerd.sock"))
-            .with_config_dir(Some(tmp.path().to_path_buf()));
-        let bots = rt.block_on(BotHost::open(
-            &settings,
-            Arc::clone(&lua),
-            Arc::clone(&hub),
-            None,
-            CancellationToken::new(),
-        ))?;
         let desk = McpSessions {
             roster: Arc::new(Mutex::new(Roster::pending(
                 Vec::new(),
@@ -418,8 +407,6 @@ mod tests {
                 Arc::new(|_, _, _, _| Decision::Deny),
                 None,
             ))),
-            bots,
-            chief: OnceLock::new(),
             hub,
             lua,
             memory: Arc::new(InMemoryStore::default()),

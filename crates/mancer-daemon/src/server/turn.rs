@@ -180,6 +180,12 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
     } = job;
 
     let mut guard = TurnSourceGuard::new(&hub, source.clone());
+    if live && !text.is_empty() {
+        hub.send_event(ServerNotice::TurnStarted {
+            source: source.clone(),
+            text: text.chars().take(8_000).collect(),
+        });
+    }
     let turn_seq = hub.next_turn_id();
     let turn_key = format!("{}:{turn_seq}", crate::porque::source_key(&source));
     let native = !matches!(source, TurnSource::Agent { .. });

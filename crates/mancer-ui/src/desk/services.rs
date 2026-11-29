@@ -36,7 +36,10 @@ pub(super) fn status_kind(state: &str) -> StatusKind {
 
 pub(super) fn status_mark(state: &str, cx: &App) -> AnyElement {
     let inner: AnyElement = match status_kind(state) {
-        StatusKind::Running => Badge::new().dot().color(cx.theme().green).into_any_element(),
+        StatusKind::Running => Badge::new()
+            .dot()
+            .color(cx.theme().green)
+            .into_any_element(),
         StatusKind::Starting => Spinner::new()
             .xsmall()
             .color(cx.theme().ring)
@@ -278,7 +281,10 @@ pub(super) fn fault_row(cx: &mut Context<Desk>, id: &str, logs: &str, open: bool
             .text_xs()
             .text_color(cx.theme().muted_foreground)
             .cursor_pointer()
-            .hover(|row| row.bg(cx.theme().list_hover).text_color(cx.theme().foreground))
+            .hover(|row| {
+                row.bg(cx.theme().list_hover)
+                    .text_color(cx.theme().foreground)
+            })
             .child(Icon::new(chevron).xsmall())
             .child("Trace")
             .on_mouse_down(

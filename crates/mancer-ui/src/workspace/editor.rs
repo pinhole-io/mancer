@@ -507,7 +507,9 @@ mod tests {
     use gpui_kit::base::Root;
     use gpui_kit::{AppContext as _, Entity, px, size};
 
-    use super::{CodeEditor, EditorEvent, FileTab, TabCut, close_tabs, language_from_path, tab_name};
+    use super::{
+        CodeEditor, EditorEvent, FileTab, TabCut, close_tabs, language_from_path, tab_name,
+    };
 
     #[gpui_kit::test]
     fn editor_tab_open_edit_save_and_conflict_flow(cx: &mut TestAppContext) {
@@ -581,7 +583,10 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             saved.borrow().as_slice(),
-            [("src/main.rs".to_string(), "// edited\nfn main() {}\n".to_string())]
+            [(
+                "src/main.rs".to_string(),
+                "// edited\nfn main() {}\n".to_string()
+            )]
         );
 
         // External update while dirty triggers conflict banner; forced reload clears it.

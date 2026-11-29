@@ -77,7 +77,9 @@ impl SearchableListItem for ChoiceItem {
     }
 }
 
-pub(super) fn choice_vec(pairs: impl IntoIterator<Item = (String, String)>) -> SearchableVec<ChoiceItem> {
+pub(super) fn choice_vec(
+    pairs: impl IntoIterator<Item = (String, String)>,
+) -> SearchableVec<ChoiceItem> {
     SearchableVec::new(
         pairs
             .into_iter()
@@ -156,7 +158,7 @@ enum NewChatChoice {
 impl NewChatChoice {
     pub(super) fn menu_label(&self) -> String {
         match self {
-            Self::Chief => "+ Chief".to_string(),
+            Self::Chief => "Chief".to_string(),
             Self::Bot { bot_id, name } => {
                 if name.is_empty() || name == bot_id.as_str() {
                     format!("bot:{bot_id}")
@@ -192,10 +194,12 @@ impl NewChatChoice {
 
     pub(super) fn to_open_target(&self) -> OpenTarget {
         match self {
-            Self::Chief => OpenTarget::Chief { thread_id: None },
+            Self::Chief => OpenTarget::Chief {
+                thread_id: Some(bots::MAIN_THREAD_ID.to_string()),
+            },
             Self::Bot { bot_id, .. } => OpenTarget::Bot {
                 bot_id: bot_id.clone(),
-                thread_id: None,
+                thread_id: Some(bots::MAIN_THREAD_ID.to_string()),
             },
             Self::Agent(name) => OpenTarget::Agent {
                 agent: Some(name.clone()),
@@ -474,12 +478,16 @@ pub(crate) fn launch() {
                     .detach();
 
                     let search = desk.search.clone();
-                    cx.subscribe_in(&search, window, |desk, search, event: &InputEvent, _, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            desk.filter = search.read(cx).value().to_string();
-                            cx.notify();
-                        }
-                    })
+                    cx.subscribe_in(
+                        &search,
+                        window,
+                        |desk, search, event: &InputEvent, _, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                desk.filter = search.read(cx).value().to_string();
+                                cx.notify();
+                            }
+                        },
+                    )
                     .detach();
 
                     let model_combo = desk.model_combo.clone();

@@ -116,7 +116,8 @@ pause stops every job and delegated prompt. resume starts them again.",
     CatalogTool {
         name: "sessions",
         description: "Run one thread action. list takes no other fields. open needs id. \
-prompt needs text. delegate needs prompt. delegate may set worktree.",
+prompt needs text. delegate needs prompt. delegate may set thread_id to continue that thread. \
+delegate may set worktree only when thread_id is omitted.",
         actions: &["list", "open", "prompt", "delegate"],
         fields: &[
             ToolField {
@@ -129,6 +130,10 @@ prompt needs text. delegate needs prompt. delegate may set worktree.",
             },
             ToolField {
                 name: "prompt",
+                kind: TEXT,
+            },
+            ToolField {
+                name: "thread_id",
                 kind: TEXT,
             },
             ToolField {
@@ -160,6 +165,7 @@ pub(crate) trait SessionDesk: Send + Sync {
         text: &'a str,
         fresh: bool,
         worktree: bool,
+        thread_id: Option<&'a str>,
     ) -> BoxDeskFuture<'a, Result<Value, String>>;
     fn notify_review(&self, id: &str);
     fn ask_permission(&self, ask: PermissionAsk) -> BoxDeskFuture<'_, Decision>;
@@ -571,7 +577,7 @@ async fn session_action(parts: &McpParts, args: &Value) -> Result<Value, String>
             .await?;
             let out = parts
                 .sessions
-                .prompt(&body(args, "text")?, false, false)
+                .prompt(&body(args, "text")?, false, false, None)
                 .await;
             noted(parts, "sessions.prompt", out)
         }
@@ -585,9 +591,19 @@ async fn session_action(parts: &McpParts, args: &Value) -> Result<Value, String>
                 &[],
             )
             .await?;
+            let thread_id = optional_text(args, "thread_id")?;
+            let worktree = flag(args, "worktree")?;
+            if thread_id.is_some() && worktree {
+                return Err("worktree applies only to a new thread".to_string());
+            }
             let out = parts
                 .sessions
-                .prompt(&body(args, "prompt")?, true, flag(args, "worktree")?)
+                .prompt(
+                    &body(args, "prompt")?,
+                    thread_id.is_none(),
+                    worktree,
+                    thread_id.as_deref(),
+                )
                 .await;
             noted(parts, "sessions.delegate", out)
         }
@@ -658,6 +674,20 @@ fn text(args: &Value, key: &str) -> Result<String, String> {
         return Err(format!("invalid {key}"));
     }
     Ok(value.to_string())
+}
+
+fn optional_text(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.contains(['\n', '\r', '\0']) {
+                return Err(format!("invalid {key}"));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(_) => Err(format!("invalid {key}")),
+    }
 }
 
 fn body(args: &Value, key: &str) -> Result<String, String> {
@@ -960,6 +990,33 @@ mod tests {
             }),
         ))?;
         assert!(recall.worktree.load(Ordering::SeqCst));
+        rt.block_on(session_action(
+            &parts,
+            &serde_json::json!({
+                "action": "delegate",
+                "prompt": "status",
+                "thread_id": "18ec87abab4ea211"
+            }),
+        ))?;
+        assert!(!recall.fresh.load(Ordering::SeqCst));
+        assert_eq!(
+            recall
+                .thread_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_str(),
+            "18ec87abab4ea211"
+        );
+        let mixed = rt.block_on(session_action(
+            &parts,
+            &serde_json::json!({
+                "action": "delegate",
+                "prompt": "status",
+                "thread_id": "18ec87abab4ea211",
+                "worktree": true
+            }),
+        ));
+        assert!(mixed.is_err());
         let bad = rt.block_on(session_action(
             &parts,
             &serde_json::json!({
@@ -1067,6 +1124,7 @@ mod tests {
             _text: &'a str,
             _fresh: bool,
             _worktree: bool,
+            _thread_id: Option<&'a str>,
         ) -> BoxDeskFuture<'a, Result<Value, String>> {
             Box::pin(async { Ok(serde_json::json!({})) })
         }
@@ -1119,6 +1177,7 @@ mod tests {
             _text: &'a str,
             _fresh: bool,
             _worktree: bool,
+            _thread_id: Option<&'a str>,
         ) -> BoxDeskFuture<'a, Result<Value, String>> {
             Box::pin(async { Err("unused".to_string()) })
         }
@@ -1133,6 +1192,7 @@ mod tests {
     struct Recall {
         worktree: AtomicBool,
         fresh: AtomicBool,
+        thread_id: Mutex<String>,
         review: Mutex<String>,
     }
 
@@ -1150,9 +1210,12 @@ mod tests {
             _text: &'a str,
             fresh: bool,
             worktree: bool,
+            thread_id: Option<&'a str>,
         ) -> BoxDeskFuture<'a, Result<Value, String>> {
             self.fresh.store(fresh, Ordering::SeqCst);
             self.worktree.store(worktree, Ordering::SeqCst);
+            *self.thread_id.lock().unwrap_or_else(|p| p.into_inner()) =
+                thread_id.unwrap_or_default().to_string();
             Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
         }
 
@@ -1185,6 +1248,7 @@ mod tests {
         let recall = Arc::new(Recall {
             worktree: AtomicBool::new(false),
             fresh: AtomicBool::new(false),
+            thread_id: Mutex::new(String::new()),
             review: Mutex::new(String::new()),
         });
         let services = rt.block_on(async { ServiceHost::new(Supervisor::attach(), None) });

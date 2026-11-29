@@ -17,8 +17,8 @@ use gpui_kit::{
     App, Bounds, ClipboardItem, Context, Element, ElementId, Entity, EventEmitter, FocusHandle,
     Focusable, GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, PaintQuad, Pixels, Point as UiPoint, Rgba,
-    ScrollDelta, ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun, Window,
-    actions, div, fill, point, prelude::*, px, relative, size,
+    ScrollDelta, ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun, Window, actions,
+    div, fill, point, prelude::*, px, relative, size,
 };
 
 use crate::theme::{ansi16, ansi256};
@@ -398,13 +398,11 @@ impl Render for TerminalView {
                         h_flex()
                             .items_center()
                             .gap_1p5()
-                            .child(
-                                Badge::new().dot().color(if live {
-                                    cx.theme().green
-                                } else {
-                                    cx.theme().muted_foreground
-                                }),
-                            )
+                            .child(Badge::new().dot().color(if live {
+                                cx.theme().green
+                            } else {
+                                cx.theme().muted_foreground
+                            }))
                             .child(
                                 div()
                                     .text_xs()
@@ -453,11 +451,11 @@ impl Render for TerminalView {
                                 }),
                         )
                         .item(
-                            PopupMenuItem::new("Paste")
-                                .disabled(!can_paste)
-                                .on_click(move |_, _, cx| {
+                            PopupMenuItem::new("Paste").disabled(!can_paste).on_click(
+                                move |_, _, cx| {
                                     paste_view.update(cx, |term, cx| term.paste_clipboard(cx));
-                                }),
+                                },
+                            ),
                         )
                     })
                     .child(TerminalElement { view: cx.entity() }),
@@ -573,7 +571,14 @@ impl Element for TerminalElement {
         let mut shaped = Vec::new();
         for (row_index, cells) in lines.iter().enumerate() {
             let top = bounds.top() + cell_h * row_index;
-            backs.extend(back_quads(cells, bounds.left(), top, cell_w, cell_h, palette.bg));
+            backs.extend(back_quads(
+                cells,
+                bounds.left(),
+                top,
+                cell_w,
+                cell_h,
+                palette.bg,
+            ));
             shaped.push(shape_cells(window, cells, font_size, palette.fg));
         }
         TerminalPaint {

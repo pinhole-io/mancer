@@ -1,8 +1,6 @@
 //! Linux primary-selection and clipboard helpers for text inputs.
 
-use gpui::{
-    App, ClipboardItem, Div, IntoElement, MouseButton, Window, div, prelude::*,
-};
+use gpui::{App, ClipboardItem, Div, IntoElement, MouseButton, Window, div, prelude::*};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::AnyInputState;
 
@@ -63,11 +61,7 @@ pub(crate) fn paste_primary_to_focused_input(window: &mut Window, cx: &mut App) 
 /// Focus `state` when editable and replace its selection with the primary
 /// selection text. Returns `true` when the input is editable (whether or not
 /// the clipboard held text) so outer handlers do not double-handle the click.
-pub(crate) fn paste_primary_to(
-    state: &AnyInputState,
-    window: &mut Window,
-    cx: &mut App,
-) -> bool {
+pub(crate) fn paste_primary_to(state: &AnyInputState, window: &mut Window, cx: &mut App) -> bool {
     let editable = match state {
         AnyInputState::Input(entity) => entity.read(cx).is_editable(),
         AnyInputState::Textarea(entity) => entity.read(cx).is_editable(),
@@ -150,8 +144,7 @@ mod tests {
         Textarea, TextareaState,
     };
     use gpui_kit::{
-        AppContext as _, ClipboardItem, Context, Entity, Render, Window, div, prelude::*, px,
-        size,
+        AppContext as _, ClipboardItem, Context, Entity, Render, Window, div, prelude::*, px, size,
     };
 
     use super::{copy_primary_from, paste_primary_to_focused_input, primary_input};
@@ -175,7 +168,10 @@ mod tests {
                     self.textarea.clone(),
                     Textarea::new(&self.textarea),
                 ))
-                .child(primary_input(self.editor.clone(), Editor::new(&self.editor)))
+                .child(primary_input(
+                    self.editor.clone(),
+                    Editor::new(&self.editor),
+                ))
         }
     }
 
