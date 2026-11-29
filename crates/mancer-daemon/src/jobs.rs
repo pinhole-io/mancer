@@ -47,6 +47,7 @@ pub struct JobHost {
     asks: Mutex<VecDeque<JobAsk>>,
     config_dir: Option<PathBuf>,
     paused_all: AtomicBool,
+    jobs_off: AtomicBool,
 }
 
 pub struct AgentDraft {
@@ -99,6 +100,7 @@ impl JobHost {
             asks: Mutex::new(asks),
             config_dir,
             paused_all: AtomicBool::new(false),
+            jobs_off: AtomicBool::new(false),
         };
         host.store()?;
         Ok(host)
@@ -160,7 +162,7 @@ impl JobHost {
     }
 
     pub fn tick(&self, lua: &Runtime) -> Result<Vec<String>, String> {
-        if self.paused_all() {
+        if !self.jobs_enabled() || self.paused_all() {
             return Ok(Vec::new());
         }
         let specs = lua.jobs().map_err(|error| error.to_string())?;
@@ -233,6 +235,9 @@ impl JobHost {
     }
 
     fn launch(&self, lua: &Runtime, call: Launch<'_>, budget: &mut u32) -> Result<(), String> {
+        if !self.jobs_enabled() {
+            return Err("jobs are off".to_string());
+        }
         if self.paused_all() {
             return Err("everything is paused".to_string());
         }
@@ -349,6 +354,9 @@ impl JobHost {
     }
 
     fn save(&self, lua: &Runtime, draft: &JobDraft) -> Result<(), String> {
+        if !self.jobs_enabled() {
+            return Err("jobs are off".to_string());
+        }
         let Some(dir) = self.config_dir.as_deref() else {
             return Err("job files need a config directory".to_string());
         };
@@ -424,6 +432,9 @@ impl JobHost {
     }
 
     pub fn take_ask(&self) -> Option<JobAsk> {
+        if !self.jobs_enabled() {
+            return None;
+        }
         self.asks
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -519,6 +530,19 @@ impl JobHost {
 
     pub fn paused_all(&self) -> bool {
         self.paused_all.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_jobs_enabled(&self, on: bool) {
+        self.jobs_off.store(!on, Ordering::Relaxed);
+        if on {
+            self.resume_all();
+        } else {
+            self.pause_all();
+        }
+    }
+
+    pub(crate) fn jobs_enabled(&self) -> bool {
+        !self.jobs_off.load(Ordering::Relaxed)
     }
 
     pub fn save_agent(&self, lua: &Runtime, draft: &AgentDraft) -> Result<(), String> {
@@ -1188,6 +1212,36 @@ mod tests {
         let listed = host.run(&lua, JobOp::List)?;
         assert!(listed.get("jobs").is_some());
         assert!(listed.get("runs").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_off_skips_the_tick_and_refuses_run_and_save() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("mancer-jobs-off-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let lua = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
+            .map_err(|error| error.to_string())?;
+        let host = JobHost::open(&lua, Some(dir.clone()))?;
+        host.set_jobs_enabled(false);
+        assert!(
+            host.tick(&lua)
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        assert!(host.run(&lua, JobOp::Run("watch".to_string())).is_err());
+        let saved = host.run(&lua, JobOp::Save(draft("watch", "")));
+        assert!(saved.is_err());
+        let again = JobHost::open(&lua, Some(dir.clone()))?;
+        assert!(again.jobs_enabled());
+        again.set_jobs_enabled(false);
+        assert!(
+            again
+                .tick(&lua)
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

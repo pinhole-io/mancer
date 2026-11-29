@@ -6,8 +6,11 @@ mod clipboard;
 mod desk;
 mod guide;
 mod mention;
+mod prefs;
 mod session;
 mod theme;
+mod vscode_colors;
+mod vscode_theme;
 mod workspace;
 
 fn main() {

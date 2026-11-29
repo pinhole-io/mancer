@@ -7,10 +7,10 @@ use std::thread;
 use std::time::Duration;
 
 use mancer_protocol::{
-    AgentConfig, AgentSection, BotConfig, BotId, BotSummary, Client, Decision, FsEntry, FsFile,
-    FsWritten, JobList, JobSave, LiveViewOpened, ModelList, OpenTarget, OpenedThread,
-    PermissionRequest, RequestId, ReviewRow, ServerNotice, ServiceStatus, SessionId, ThreadRow,
-    TurnSource, valid_host_folder,
+    AgentConfig, AgentSection, BotConfig, BotId, BotSummary, Client, Decision, FeatureFlags,
+    FsEntry, FsFile, FsWritten, JobList, JobSave, LiveViewOpened, ModelList, OpenTarget,
+    OpenedThread, PermissionRequest, RequestId, ReviewRow, ServerNotice, ServiceStatus, SessionId,
+    ThreadRow, TurnSource, valid_host_folder,
 };
 
 pub(crate) struct Loaded {
@@ -112,6 +112,8 @@ pub(crate) enum Note {
         cwd: String,
     },
     TerminalFailed(String),
+    Features(FeatureFlags),
+    FeaturesFailed(String),
 }
 
 #[derive(Clone)]
@@ -164,6 +166,8 @@ pub(crate) enum Command {
     },
     ConfigGet,
     ConfigSet(Vec<AgentConfig>),
+    FeaturesGet,
+    FeaturesSet(FeatureFlags),
     BotList,
     BotSave(BotConfig),
     BotDelete(BotId),
@@ -305,6 +309,14 @@ impl Link {
 
     pub(crate) fn config_get(&self) {
         let _ = self.commands.send(Command::ConfigGet);
+    }
+
+    pub(crate) fn features(&self) {
+        let _ = self.commands.send(Command::FeaturesGet);
+    }
+
+    pub(crate) fn features_set(&self, flags: FeatureFlags) {
+        let _ = self.commands.send(Command::FeaturesSet(flags));
     }
 
     pub(crate) fn config_set(&self, agents: Vec<AgentConfig>) {
@@ -579,6 +591,14 @@ pub(crate) fn load_initial_session(
             let _ = notes.send(Note::CallFailed(error.to_string()));
         }
     }
+    match client.features_get(session) {
+        Ok(flags) => {
+            let _ = notes.send(Note::Features(flags));
+        }
+        Err(error) => {
+            let _ = notes.send(Note::FeaturesFailed(error.to_string()));
+        }
+    }
     match client.jobs(session) {
         Ok(jobs) => {
             let _ = notes.send(Note::Jobs(jobs));
@@ -717,6 +737,14 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
         Command::ConfigSet(agents) => match client.config_set(&session, &agents) {
             Ok(section) => Note::Agents(section),
             Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::FeaturesGet => match client.features_get(&session) {
+            Ok(flags) => Note::Features(flags),
+            Err(error) => Note::FeaturesFailed(error.to_string()),
+        },
+        Command::FeaturesSet(flags) => match client.features_set(&session, flags) {
+            Ok(flags) => Note::Features(flags),
+            Err(error) => Note::FeaturesFailed(error.to_string()),
         },
         Command::BotList => match client.bots(&session) {
             Ok(rows) => Note::Bots(rows),

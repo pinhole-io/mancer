@@ -171,7 +171,7 @@ impl Desk {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx));
         let tree = FileTree::new(cx);
-        Self {
+        let desk = Self {
             composer,
             search,
             model_combo,
@@ -255,8 +255,10 @@ impl Desk {
             section: if std::env::var_os("MANCER_STYLEGUIDE").is_some() {
                 Section::Style
             } else {
-                Section::Agents
+                Section::Appearance
             },
+            settings_epoch: 0,
+            features: mancer_protocol::FeatureFlags::default(),
             pane: if std::env::var_os("MANCER_STYLEGUIDE").is_some() {
                 Pane::Settings
             } else {
@@ -268,7 +270,8 @@ impl Desk {
             editor,
             terminal,
             guide: None,
-        }
+        };
+        desk
     }
 
     pub(super) fn sync_ui_states(&mut self, window: &mut Window, cx: &mut Context<Self>) {

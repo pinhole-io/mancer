@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -57,6 +58,7 @@ pub(crate) struct BotHost {
     hub: Arc<Hub>,
     porque: Option<Arc<porque::AppState>>,
     cancel: CancellationToken,
+    wakes: AtomicBool,
 }
 
 impl BotHost {
@@ -95,6 +97,7 @@ impl BotHost {
             hub,
             porque,
             cancel,
+            wakes: AtomicBool::new(true),
         });
 
         // Try connecting eagerly when `kevin_client` or `kevin_socket` is configured so wake timers run immediately.
@@ -236,11 +239,18 @@ impl BotHost {
         Ok(())
     }
 
+    pub(crate) fn set_wakes(&self, on: bool) {
+        self.wakes.store(on, Ordering::Relaxed);
+    }
+
     pub(crate) async fn wake_bot(
         self: &Arc<Self>,
         bot_id: &BotId,
         prompt: Option<String>,
     ) -> Result<BotSummary, String> {
+        if !self.wakes.load(Ordering::Relaxed) {
+            return Err("bots are off".to_string());
+        }
         let coven_id = to_coven_id(bot_id)?;
         let existing = self
             .store

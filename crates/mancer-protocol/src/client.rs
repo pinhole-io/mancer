@@ -14,20 +14,20 @@ use crate::codec::{ServerLine, decode_server_line, encode_request, read_frame, w
 use crate::error::ProtocolError;
 use crate::message::{
     AgentConfig, AgentSection, ApprovalList, BotConfig, BotId, BotList, BotSummary, Decision,
-    DeletedThread, FsFile, FsListing, FsWritten, JobList, JobSave, LiveViewOpened,
+    DeletedThread, FeatureFlags, FsFile, FsListing, FsWritten, JobList, JobSave, LiveViewOpened,
     METHOD_APPROVAL_LIST, METHOD_BOT_DELETE, METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW,
     METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL,
-    METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_FS_LIST,
-    METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE,
-    METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
-    METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
-    METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
-    METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
-    METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE,
-    METHOD_THINKING, METHOD_THREADS, ModelList, OpenTarget, OpenedThread, PathList,
-    PermissionRequest, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList,
-    ServiceLogs, ServiceStatus, SessionId, SessionStarted, TerminalOpened, ThreadList, ThreadRow,
-    TurnSource,
+    METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_FEATURES_GET,
+    METHOD_FEATURES_SET, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_LIST,
+    METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE,
+    METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
+    METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST,
+    METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
+    METHOD_SERVICE_STOP, METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN,
+    METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREADS, ModelList,
+    OpenTarget, OpenedThread, PathList, PermissionRequest, RequestId, ReviewDiff, ReviewList,
+    ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId, SessionStarted,
+    TerminalOpened, ThreadList, ThreadRow, TurnSource,
 };
 
 enum Pending {
@@ -251,6 +251,32 @@ impl Client {
                 "session_id": session.as_str(),
                 "section": "agents",
                 "agents": rows,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn features_get(&self, session: &SessionId) -> Result<FeatureFlags, ProtocolError> {
+        let value = self.call(
+            METHOD_FEATURES_GET,
+            json!({ "session_id": session.as_str() }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn features_set(
+        &self,
+        session: &SessionId,
+        flags: FeatureFlags,
+    ) -> Result<FeatureFlags, ProtocolError> {
+        let value = self.call(
+            METHOD_FEATURES_SET,
+            json!({
+                "session_id": session.as_str(),
+                "services": flags.services,
+                "reviews": flags.reviews,
+                "jobs": flags.jobs,
+                "bots": flags.bots,
             }),
         )?;
         serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
@@ -998,6 +1024,8 @@ mod tests {
             | ClientFrame::BotReleaseTakeover { id, .. }
             | ClientFrame::ConfigGet { id, .. }
             | ClientFrame::ConfigSet { id, .. }
+            | ClientFrame::FeaturesGet { id, .. }
+            | ClientFrame::FeaturesSet { id, .. }
             | ClientFrame::FsList { id, .. }
             | ClientFrame::FsRead { id, .. }
             | ClientFrame::FsWrite { id, .. }

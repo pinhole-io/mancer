@@ -5,13 +5,14 @@ use serde_json::{Value, json};
 
 use crate::error::{CODE_INVALID, CODE_METHOD, CODE_PARAMS, CODE_PARSE, ProtocolError};
 use crate::message::{
-    AgentConfig, BotConfig, BotId, Decision, JobSave, MAX_AGENT_ARGS, MAX_AGENTS, MAX_FS_BYTES,
-    MAX_HOST_FOLDER, MAX_TERMINAL_WRITE, METHOD_APPROVAL_LIST, METHOD_BOT_DELETE, METHOD_BOT_LIST,
-    METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE,
-    METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE,
-    METHOD_DELETE, METHOD_EVENT, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_LIST,
-    METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE,
-    METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
+    AgentConfig, BotConfig, BotId, Decision, FeatureFlags, JobSave, MAX_AGENT_ARGS, MAX_AGENTS,
+    MAX_FS_BYTES, MAX_HOST_FOLDER, MAX_TERMINAL_WRITE, METHOD_APPROVAL_LIST, METHOD_BOT_DELETE,
+    METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER,
+    METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
+    METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_FEATURES_GET, METHOD_FEATURES_SET,
+    METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_LIST, METHOD_JOB_PAUSE,
+    METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL,
+    METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
     METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST,
     METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
     METHOD_SERVICE_STOP, METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN,
@@ -215,6 +216,15 @@ pub enum ClientFrame {
         session_id: SessionId,
         section: String,
         agents: Vec<AgentConfig>,
+    },
+    FeaturesGet {
+        id: u64,
+        session_id: SessionId,
+    },
+    FeaturesSet {
+        id: u64,
+        session_id: SessionId,
+        flags: FeatureFlags,
     },
     FsList {
         id: u64,
@@ -696,6 +706,18 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
             },
             Err(message) => reject_params(id, message),
         },
+        METHOD_FEATURES_GET => match session_params(&params) {
+            Ok(session_id) => ClientFrame::FeaturesGet { id, session_id },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_FEATURES_SET => match features_params(&params) {
+            Ok((session_id, flags)) => ClientFrame::FeaturesSet {
+                id,
+                session_id,
+                flags,
+            },
+            Err(message) => reject_params(id, message),
+        },
         METHOD_FS_LIST => match fs_path_params(&params) {
             Ok((session_id, folder, path)) => ClientFrame::FsList {
                 id,
@@ -898,6 +920,19 @@ fn thinking_params(params: &Value) -> Result<(SessionId, TurnSource, String), St
         return Err("invalid thinking level".to_string());
     }
     Ok((session_id, target, level))
+}
+
+fn features_params(params: &Value) -> Result<(SessionId, FeatureFlags), String> {
+    let session_id = session_params(params)?;
+    Ok((
+        session_id,
+        FeatureFlags {
+            services: required_bool(params, "services")?,
+            reviews: required_bool(params, "reviews")?,
+            jobs: required_bool(params, "jobs")?,
+            bots: required_bool(params, "bots")?,
+        },
+    ))
 }
 
 fn config_get_params(params: &Value) -> Result<(SessionId, String), String> {

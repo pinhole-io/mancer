@@ -227,6 +227,12 @@ impl MancerWorkspace {
             DeskEvent::SyncDocks => {
                 self.sync_docks_from_desk(window, cx);
             }
+            DeskEvent::SyncFeatures => {
+                let desk = self.desk.clone();
+                self.dock_area.update(cx, |area, cx| {
+                    sync_feature_panels(area, &desk, window, cx);
+                });
+            }
             DeskEvent::OpenSettings => {
                 let desk = self.desk.clone();
                 self.dock_area.update(cx, |area, cx| {
@@ -586,6 +592,57 @@ fn build_default_layout(
     area.set_dock_size(DockPlacement::Bottom, px(BOTTOM_DOCK_HEIGHT), window, cx);
     area.set_dock_collapsible(DockPlacement::Bottom, true, window, cx);
     set_dock_open(area, DockPlacement::Bottom, false, window, cx);
+}
+
+fn sync_feature_panels(
+    area: &mut DockArea,
+    desk: &Entity<Desk>,
+    window: &mut Window,
+    cx: &mut Context<DockArea>,
+) {
+    let flags = desk.read(cx).features;
+    let present = |name: &str| find_panel_by_name(area, name, cx).is_some();
+    let reviews_match = present(ReviewsPanel::NAME) == flags.reviews;
+    let jobs_match = present(JobsPanel::NAME) == flags.jobs;
+    let services_match = present(ServicesPanel::NAME) == flags.services;
+    if reviews_match && jobs_match && services_match {
+        return;
+    }
+    let open = area.is_dock_open(DockPlacement::Left);
+    let size = area.dock_size(DockPlacement::Left);
+    let threads_panel = cx.new(|cx| ThreadsPanel::new(desk.clone(), cx));
+    let mut ops = DockLayout::tabs();
+    if flags.reviews {
+        let panel = cx.new(|cx| ReviewsPanel::new(desk.clone(), cx));
+        ops = ops.panel_view(panel_handle(panel), cx);
+    }
+    if flags.jobs {
+        let panel = cx.new(|cx| JobsPanel::new(desk.clone(), cx));
+        ops = ops.panel_view(panel_handle(panel), cx);
+    }
+    if flags.services {
+        let panel = cx.new(|cx| ServicesPanel::new(desk.clone(), cx));
+        ops = ops.panel_view(panel_handle(panel), cx);
+    }
+    let left = if flags.reviews || flags.jobs || flags.services {
+        DockLayout::v_split()
+            .child(
+                DockLayout::tabs().panel_view(panel_handle(threads_panel), cx),
+                Some(px(THREADS_SPLIT_HEIGHT)),
+            )
+            .child(ops, Some(px(OPS_SPLIT_HEIGHT)))
+    } else {
+        DockLayout::tabs().panel_view(panel_handle(threads_panel), cx)
+    };
+    area.set_dock(DockPlacement::Left, left, window, cx);
+    if let Some(size) = size {
+        area.set_dock_size(DockPlacement::Left, size, window, cx);
+    }
+    set_dock_open(area, DockPlacement::Left, open, window, cx);
+}
+
+fn feature_off(sentence: &'static str) -> AnyElement {
+    div().p_3().text_sm().child(sentence).into_any_element()
 }
 
 fn set_dock_open(
@@ -1288,6 +1345,9 @@ impl Panel for ReviewsPanel {
 impl Render for ReviewsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.desk.update(cx, |desk, cx| {
+            if !desk.features.reviews {
+                return feature_off("Reviews are off.");
+            }
             review_pane_body(
                 cx,
                 ReviewView {
@@ -1327,6 +1387,9 @@ impl Panel for JobsPanel {
 impl Render for JobsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.desk.update(cx, |desk, cx| {
+            if !desk.features.jobs {
+                return feature_off("Jobs are off.");
+            }
             job_pane_body(
                 cx,
                 JobView {
@@ -1363,6 +1426,9 @@ impl Panel for ServicesPanel {
 impl Render for ServicesPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.desk.update(cx, |desk, cx| {
+            if !desk.features.services {
+                return feature_off("Services are off.");
+            }
             service_pane_body(
                 cx,
                 ServiceView {
@@ -1510,13 +1576,8 @@ impl Render for SettingsPanel {
                 .child(settings::view(
                     cx,
                     settings::SettingsState {
-                        drafts: &desk.drafts,
-                        from_cli: desk.settings_from_cli,
-                        error: &desk.settings_error,
-                        bots: &desk.bots,
-                        bot_builder: &desk.bot_builder,
                         section: desk.section,
-                        guide: desk.guide.as_ref(),
+                        epoch: desk.settings_epoch,
                     },
                 ))
                 .into_any_element()

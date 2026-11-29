@@ -631,8 +631,16 @@ fn wrote(
 async fn review_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
     match text(args, "action")?.as_str() {
         "list" => review::run(&parts.project, ReviewOp::List),
-        "diff" => review::run(&parts.project, ReviewOp::Diff(text(args, "id")?)),
+        "diff" => {
+            if !parts.services.reviews_enabled() {
+                return Err("reviews are off".to_string());
+            }
+            review::run(&parts.project, ReviewOp::Diff(text(args, "id")?))
+        }
         "open" => {
+            if !parts.services.reviews_enabled() {
+                return Err("reviews are off".to_string());
+            }
             require_allow(
                 parts.sessions.as_ref(),
                 &parts.lua,

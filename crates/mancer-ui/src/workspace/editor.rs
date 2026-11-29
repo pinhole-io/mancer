@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, TabSize};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -35,6 +35,31 @@ pub(crate) struct CodeEditor {
     status: String,
     force: Vec<String>,
     wants_focus: bool,
+    applied: Option<EditorOptions>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EditorOptions {
+    line_numbers: bool,
+    soft_wrap: bool,
+    folding: bool,
+    tab_size: u8,
+    auto_close: bool,
+    smart_indent: bool,
+}
+
+impl EditorOptions {
+    fn current() -> Self {
+        let prefs = crate::prefs::current();
+        Self {
+            line_numbers: prefs.line_numbers,
+            soft_wrap: prefs.soft_wrap,
+            folding: prefs.folding,
+            tab_size: prefs.tab_size,
+            auto_close: prefs.auto_close,
+            smart_indent: prefs.smart_indent,
+        }
+    }
 }
 
 struct FileTab {
@@ -92,6 +117,7 @@ impl CodeEditor {
             status: String::new(),
             force: Vec::new(),
             wants_focus: false,
+            applied: None,
         }
     }
 
@@ -163,6 +189,7 @@ impl CodeEditor {
     }
 
     fn sync_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = EditorOptions::current();
         for index in 0..self.tabs.len() {
             let needs_create = self.tabs[index].state.is_none();
             if needs_create {
@@ -172,8 +199,15 @@ impl CodeEditor {
                 let state = cx.new(|cx| {
                     EditorState::new(window, cx)
                         .language(lang)
-                        .line_number(true)
-                        .folding(true)
+                        .line_number(options.line_numbers)
+                        .soft_wrap(options.soft_wrap)
+                        .folding(options.folding)
+                        .tab_size(TabSize {
+                            tab_size: usize::from(options.tab_size),
+                            hard_tabs: false,
+                        })
+                        .auto_close(options.auto_close)
+                        .smart_indent(options.smart_indent)
                         .active_line_only_when_focused(true)
                         .default_value(&initial)
                 });
@@ -205,6 +239,27 @@ impl CodeEditor {
                 state.read(cx).focus_handle(cx).focus(window, cx);
             }
             self.wants_focus = false;
+        }
+        if self.applied != Some(options) {
+            self.applied = Some(options);
+            self.apply_options(options, window, cx);
+        }
+    }
+
+    fn apply_options(&self, options: EditorOptions, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = TabSize {
+            tab_size: usize::from(options.tab_size),
+            hard_tabs: false,
+        };
+        for tab_state in self.tabs.iter().filter_map(|tab| tab.state.clone()) {
+            tab_state.update(cx, |state, cx| {
+                state.set_line_number(options.line_numbers, window, cx);
+                state.set_soft_wrap(options.soft_wrap, window, cx);
+                state.set_folding(options.folding, window, cx);
+                state.set_tab_size(tab, cx);
+                state.set_auto_close(options.auto_close, window, cx);
+                state.set_smart_indent(options.smart_indent, window, cx);
+            });
         }
     }
 

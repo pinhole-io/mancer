@@ -568,6 +568,43 @@ Result: the updated `AgentSection` object.
 
 An agent `name` has 1 to 32 characters from `a-z`, `0-9`, and `-`. `argv` holds 1 to 32 strings of at most 256 bytes each. `mancerd` executes the program directly without a shell.
 
+## Feature methods
+
+A missing file means every flag is on. The daemon stores the flags in `features.json` next to the other state files. The file mode is `0600`.
+
+Who can reach this: the one local Unix socket client. The worst input is four bools. A failure returns an error string and does not leak a secret.
+
+### `features/get`
+
+Params:
+
+```json
+{ "session_id": "..." }
+```
+
+Result:
+
+```json
+{ "services": true, "reviews": true, "jobs": true, "bots": true }
+```
+
+### `features/set`
+
+Params:
+
+```json
+{ "session_id": "...", "services": true, "reviews": true, "jobs": false, "bots": true }
+```
+
+Result: the stored flags.
+
+A false flag stops that subsystem. It does not only hide a panel.
+
+- `jobs` false keeps the scheduler paused across a restart. `job/run` and `job/save` return an error.
+- `services` false stops running services. `service/start` and `service/restart` return an error.
+- `bots` false pauses each bot. `bot/wake` returns an error. Saved bots stay on disk.
+- `reviews` false refuses `review/accept`, `review/toss`, and `review/diff`. Worktrees stay on disk.
+
 ## Job methods
 
 ### `job/list`

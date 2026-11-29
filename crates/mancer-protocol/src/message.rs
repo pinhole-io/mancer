@@ -44,6 +44,8 @@ pub const METHOD_BOT_LIVE_VIEW: &str = "bot/live_view";
 pub const METHOD_BOT_RELEASE_TAKEOVER: &str = "bot/release_takeover";
 pub const METHOD_CONFIG_GET: &str = "config/get";
 pub const METHOD_CONFIG_SET: &str = "config/set";
+pub const METHOD_FEATURES_GET: &str = "features/get";
+pub const METHOD_FEATURES_SET: &str = "features/set";
 pub const METHOD_EVENT: &str = "session/event";
 pub const METHOD_FS_LIST: &str = "fs/list";
 pub const METHOD_FS_READ: &str = "fs/read";
@@ -558,6 +560,36 @@ pub struct AgentConfig {
     pub state: String,
     #[serde(default)]
     pub error: String,
+}
+
+fn default_feature_on() -> bool {
+    true
+}
+
+/// Which subsystems the daemon runs.
+///
+/// A missing field is on. The window and the daemon share this value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureFlags {
+    #[serde(default = "default_feature_on")]
+    pub services: bool,
+    #[serde(default = "default_feature_on")]
+    pub reviews: bool,
+    #[serde(default = "default_feature_on")]
+    pub jobs: bool,
+    #[serde(default = "default_feature_on")]
+    pub bots: bool,
+}
+
+impl Default for FeatureFlags {
+    fn default() -> Self {
+        Self {
+            services: true,
+            reviews: true,
+            jobs: true,
+            bots: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

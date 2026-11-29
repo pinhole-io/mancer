@@ -688,6 +688,9 @@ fn exec_reviews_list(ctx: &ChiefToolContext, args: &Value) -> Result<Value, Stri
 }
 
 fn exec_reviews_diff(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    if !ctx.services.reviews_enabled() {
+        return Err("reviews are off".to_string());
+    }
     let root = review_root(ctx, args)?;
     let id = req_str(args, "id", "non-empty review worktree ID string")?;
     review::run(&root, ReviewOp::Diff(id))
@@ -812,7 +815,7 @@ mod tests {
         )
         .await?;
         let jobs = Arc::new(JobHost::open(&lua, None)?);
-        let supervisor = open_services(&lua)?;
+        let supervisor = open_services(&lua, true)?;
         let services = ServiceHost::new(supervisor, None);
         Ok(ChiefToolContext {
             thread_id: "main".to_owned(),

@@ -3,6 +3,7 @@
 mod agents;
 mod bots;
 mod chief;
+mod features;
 mod fs;
 mod jobs;
 mod mcp;

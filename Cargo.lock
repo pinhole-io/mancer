@@ -5694,7 +5694,9 @@ dependencies = [
  "gpui-kit",
  "jiff 1.0.3",
  "mancer-protocol",
+ "serde",
  "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]

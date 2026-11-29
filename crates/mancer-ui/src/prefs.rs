@@ -1,0 +1,255 @@
+//! Window preferences.
+//!
+//! The file is `$XDG_CONFIG_HOME/mancer/config.toml`.
+//! When `XDG_CONFIG_HOME` is unset, the directory is `~/.config/mancer`.
+//! A missing file is the default. The file does not store feature flags or secrets.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_tab_size() -> u8 {
+    2
+}
+
+/// Body and editor text size. Medium matches the theme file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TextSize {
+    /// Two pixels below the theme file.
+    Small,
+    /// The size in the theme file.
+    #[default]
+    Medium,
+    /// Four pixels above the theme file. Mono grows by 3 px.
+    Large,
+}
+
+impl TextSize {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "small" => Self::Small,
+            "large" => Self::Large,
+            _ => Self::Medium,
+        }
+    }
+}
+
+/// Saved window preferences.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WindowPrefs {
+    /// Theme name. `dark` and `light` select the built-in pair.
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Body and editor text size.
+    #[serde(default)]
+    pub text_size: TextSize,
+    /// Show line numbers in the editor.
+    #[serde(default = "default_true")]
+    pub line_numbers: bool,
+    /// Wrap long lines in the editor.
+    #[serde(default = "default_true")]
+    pub soft_wrap: bool,
+    /// Show folding controls in the editor.
+    #[serde(default = "default_true")]
+    pub folding: bool,
+    /// Spaces per tab stop. The range is 1 to 8.
+    #[serde(default = "default_tab_size")]
+    pub tab_size: u8,
+    /// Close brackets and quotes as they are typed.
+    #[serde(default = "default_true")]
+    pub auto_close: bool,
+    /// Indent the next line from the line above.
+    #[serde(default = "default_true")]
+    pub smart_indent: bool,
+}
+
+impl Default for WindowPrefs {
+    fn default() -> Self {
+        Self {
+            theme: default_theme(),
+            text_size: TextSize::Medium,
+            line_numbers: true,
+            soft_wrap: true,
+            folding: true,
+            tab_size: default_tab_size(),
+            auto_close: true,
+            smart_indent: true,
+        }
+    }
+}
+
+impl WindowPrefs {
+    fn normalized(mut self) -> Self {
+        if self.theme.trim().is_empty() {
+            self.theme = default_theme();
+        }
+        self.tab_size = self.tab_size.clamp(1, 8);
+        self
+    }
+}
+
+/// Directory of user theme files.
+pub(crate) fn themes_dir() -> PathBuf {
+    config_home().join("mancer").join("themes")
+}
+
+/// Path of the user config file.
+pub(crate) fn config_path() -> PathBuf {
+    config_home().join("mancer").join("config.toml")
+}
+
+fn config_home() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".config"))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The preferences for this process.
+pub(crate) fn current() -> WindowPrefs {
+    lock().lock().unwrap_or_else(|err| err.into_inner()).clone()
+}
+
+/// Change the preferences and write the file.
+pub(crate) fn update(change: impl FnOnce(&mut WindowPrefs)) {
+    {
+        let mut prefs = lock().lock().unwrap_or_else(|err| err.into_inner());
+        change(&mut prefs);
+        *prefs = prefs.clone().normalized();
+    }
+    if let Err(error) = save_to(&config_path(), &current()) {
+        eprintln!("mancer: failed to save settings: {error}");
+    }
+}
+
+fn lock() -> &'static Mutex<WindowPrefs> {
+    static PREFS: OnceLock<Mutex<WindowPrefs>> = OnceLock::new();
+    PREFS.get_or_init(|| Mutex::new(load_from(&config_path())))
+}
+
+/// Load preferences from `path`. A missing file is the default.
+pub(crate) fn load_from(path: &Path) -> WindowPrefs {
+    let Ok(text) = fs::read_to_string(path) else {
+        return WindowPrefs::default();
+    };
+    match toml::from_str::<WindowPrefs>(&text) {
+        Ok(prefs) => prefs.normalized(),
+        Err(error) => {
+            eprintln!("mancer: ignored settings in {}: {error}", path.display());
+            WindowPrefs::default()
+        }
+    }
+}
+
+/// Write preferences to `path` with mode `0600`.
+pub(crate) fn save_to(path: &Path, prefs: &WindowPrefs) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    ensure_private_dir(parent)?;
+    let text = toml::to_string_pretty(prefs)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let tmp = path.with_extension("toml.tmp");
+    write_private_file(&tmp, text.as_bytes())?;
+    fs::rename(&tmp, path)
+}
+
+#[cfg(unix)]
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    if !dir.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    } else {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+#[cfg(unix)]
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    file.sync_all()
+}
+
+#[cfg(not(unix))]
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{WindowPrefs, load_from, save_to};
+
+    #[test]
+    fn config_toml_round_trips_and_a_missing_file_is_the_default() {
+        let dir = std::env::temp_dir().join(format!("mancer-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        assert_eq!(load_from(&path), WindowPrefs::default());
+        let prefs = WindowPrefs {
+            theme: "Dracula Theme".to_string(),
+            text_size: super::TextSize::Large,
+            line_numbers: false,
+            soft_wrap: false,
+            folding: false,
+            tab_size: 4,
+            auto_close: false,
+            smart_indent: false,
+        };
+        save_to(&path, &prefs).unwrap();
+        assert_eq!(load_from(&path), prefs);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

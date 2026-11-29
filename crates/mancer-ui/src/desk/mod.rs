@@ -34,7 +34,7 @@ use gpui_kit::{
     TitlebarOptions, WindowBounds, WindowOptions, actions, px, size,
 };
 use mancer_protocol::{
-    AgentConfig, BotId, BotSummary, JobRun, JobStatus, LiveViewOpened, OpenTarget,
+    AgentConfig, BotId, BotSummary, FeatureFlags, JobRun, JobStatus, LiveViewOpened, OpenTarget,
     PermissionRequest, RequestId, ReviewRow, ServiceStatus, ThreadRow, TurnSource,
     default_socket_path,
 };
@@ -234,6 +234,7 @@ pub(super) enum DeskEvent {
     SyncDocks,
     OpenSettings,
     CloseSettings,
+    SyncFeatures,
     OpenDiff,
     CloseDialog,
     NotifySuccess(SharedString),
@@ -367,6 +368,8 @@ pub(super) struct Desk {
     opening: bool,
     phase: u8,
     section: Section,
+    settings_epoch: u64,
+    features: FeatureFlags,
     pane: Pane,
     code_open: bool,
     terminal_open: bool,

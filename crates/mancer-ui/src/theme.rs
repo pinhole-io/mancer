@@ -1,204 +1,269 @@
-//! Mancer dark theme configuration for `gpui-kit`.
+//! The window theme.
+//!
+//! Built-in files are VS Code color themes. User files live in
+//! [`crate::prefs::themes_dir`]. A missing font family is left unset,
+//! so text layout does not panic on a missing name.
 
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 
 use gpui_kit::component::{Theme, ThemeConfig};
-use gpui_kit::{App, Rgba, rgb};
+use gpui_kit::{App, Rgba, px, rgb};
 
-const MANCER_THEME_JSON: &str = r##"{
-  "name": "Mancer Dark",
-  "mode": "dark",
-  "font.size": 14,
-  "mono_font.size": 13,
-  "radius": 8,
-  "radius.lg": 12,
-  "window.radius": 0,
-  "shadow": false,
-  "colors": {
-    "background": "#09090b",
-    "foreground": "#f4f4f5",
-    "border": "#2c2c34",
-    "input.border": "#2c2c34",
-    "ring": "#b4c0ff",
-    "caret": "#fafafa",
-    "muted.background": "#26262c",
-    "muted.foreground": "#a1a1aa",
-    "accent.background": "#1c1c21",
-    "accent.foreground": "#f4f4f5",
-    "primary.background": "#3a468f",
-    "primary.foreground": "#f4f4f5",
-    "primary.hover.background": "#4755a8",
-    "primary.active.background": "#2e3875",
-    "secondary.background": "#26262c",
-    "secondary.foreground": "#f4f4f5",
-    "secondary.hover.background": "#32323a",
-    "secondary.active.background": "#1e1e24",
-    "button.background": "#17171b",
-    "button.foreground": "#f4f4f5",
-    "button.hover.background": "#26262c",
-    "button.active.background": "#121215",
-    "button.primary.background": "#3a468f",
-    "button.primary.foreground": "#f4f4f5",
-    "button.primary.hover.background": "#4755a8",
-    "button.primary.active.background": "#2e3875",
-    "button.secondary.background": "#26262c",
-    "button.secondary.foreground": "#f4f4f5",
-    "button.secondary.hover.background": "#32323a",
-    "button.secondary.active.background": "#1e1e24",
-    "button.success.background": "#2c6e4e",
-    "button.success.foreground": "#f4f4f5",
-    "button.success.hover.background": "#387e5c",
-    "button.success.active.background": "#21543c",
-    "button.danger.background": "#7a3838",
-    "button.danger.foreground": "#f0b4b4",
-    "button.danger.hover.background": "#8e4848",
-    "button.danger.active.background": "#5e2c2c",
-    "success.background": "#2c6e4e",
-    "success.foreground": "#f4f4f5",
-    "success.hover.background": "#387e5c",
-    "success.active.background": "#21543c",
-    "danger.background": "#7a3838",
-    "danger.foreground": "#f0b4b4",
-    "danger.hover.background": "#8e4848",
-    "danger.active.background": "#5e2c2c",
-    "info.background": "#1b2433",
-    "info.foreground": "#b4c0ff",
-    "warning.background": "#4a3b18",
-    "warning.foreground": "#fcd34d",
-    "popover.background": "#17171b",
-    "popover.foreground": "#f4f4f5",
-    "group_box.background": "#17171b",
-    "group_box.foreground": "#f4f4f5",
-    "group_box.title.foreground": "#a1a1aa",
-    "sidebar.background": "#101012",
-    "sidebar.foreground": "#f4f4f5",
-    "sidebar.border": "#2c2c34",
-    "sidebar.accent.background": "#1c1c21",
-    "sidebar.accent.foreground": "#f4f4f5",
-    "sidebar.primary.background": "#3a468f",
-    "sidebar.primary.foreground": "#f4f4f5",
-    "list.background": "#101012",
-    "list.even.background": "#101012",
-    "list.head.background": "#101012",
-    "list.hover.background": "#1c1c21",
-    "list.active.background": "#4f82d633",
-    "list.active.border": "#b4c0ff",
-    "list.highlight.foreground": "#b4c0ff",
-    "tab_bar.background": "#101012",
-    "tab_bar.segmented.background": "#17171b",
-    "tab.background": "#10101200",
-    "tab.foreground": "#a1a1aa",
-    "tab.active.background": "#17171b",
-    "tab.active.foreground": "#f4f4f5",
-    "title_bar.background": "#09090b",
-    "title_bar.border": "#2c2c34",
-    "status_bar.background": "#09090b",
-    "status_bar.border": "#2c2c34",
-    "scrollbar.background": "#10101200",
-    "scrollbar.thumb.background": "#45454f88",
-    "scrollbar.thumb.hover.background": "#7e7e8acc",
-    "selection.background": "#3a468f4d",
-    "link": "#b4c0ff",
-    "link.hover": "#d4dcff",
-    "link.active": "#93c5fd",
-    "drag.border": "#b4c0ffa6",
-    "drop_target.background": "#3a468f33",
-    "overlay": "#00000099",
-    "window.border": "#2c2c34",
-    "base.red": "#f0b4b4",
-    "base.green": "#86efac",
-    "base.blue": "#93c5fd",
-    "base.yellow": "#fcd34d",
-    "base.magenta": "#c4b5fd",
-    "base.cyan": "#67e8f9"
-  },
-  "highlight": {
-    "editor.foreground": "#f4f4f5",
-    "editor.background": "#101012",
-    "editor.active_line.background": "#1c1c21",
-    "editor.line_number": "#7e7e8a",
-    "editor.active_line_number": "#f4f4f5",
-    "editor.invisible": "#45454f",
-    "conflict": "#fcd34d",
-    "conflict.background": "#4a3b1844",
-    "conflict.border": "#fcd34d66",
-    "created": "#86efac",
-    "created.background": "#2c6e4e33",
-    "created.border": "#2c6e4e88",
-    "deleted": "#f0b4b4",
-    "deleted.background": "#7a383833",
-    "deleted.border": "#7a383888",
-    "error": "#f0b4b4",
-    "error.background": "#3a2224",
-    "error.border": "#7a3838",
-    "info": "#93c5fd",
-    "modified": "#fcd34d",
-    "success": "#86efac",
-    "warning": "#fcd34d",
-    "syntax": {
-      "attribute": { "color": "#93c5fd" },
-      "boolean": { "color": "#fcd34d" },
-      "comment": { "color": "#71717a", "font_style": "italic" },
-      "comment.doc": { "color": "#71717a", "font_style": "italic" },
-      "constant": { "color": "#fcd34d" },
-      "constructor": { "color": "#67e8f9" },
-      "embedded": { "color": "#f4f4f5" },
-      "emphasis": { "color": "#b4c0ff", "font_style": "italic" },
-      "emphasis.strong": { "color": "#f4f4f5", "font_weight": 700 },
-      "enum": { "color": "#67e8f9" },
-      "function": { "color": "#93c5fd" },
-      "keyword": { "color": "#c4b5fd" },
-      "label": { "color": "#93c5fd" },
-      "link_text": { "color": "#b4c0ff" },
-      "link_uri": { "color": "#86efac" },
-      "namespace": { "color": "#67e8f9" },
-      "number": { "color": "#fcd34d" },
-      "operator": { "color": "#a1a1aa" },
-      "preproc": { "color": "#c4b5fd" },
-      "property": { "color": "#93c5fd" },
-      "punctuation": { "color": "#a1a1aa" },
-      "punctuation.bracket": { "color": "#a1a1aa" },
-      "punctuation.delimiter": { "color": "#a1a1aa" },
-      "punctuation.list_marker": { "color": "#b4c0ff" },
-      "punctuation.special": { "color": "#c4b5fd" },
-      "string": { "color": "#86efac" },
-      "string.escape": { "color": "#67e8f9" },
-      "string.regex": { "color": "#67e8f9" },
-      "string.special": { "color": "#fcd34d" },
-      "tag": { "color": "#c4b5fd" },
-      "text.literal": { "color": "#86efac" },
-      "title": { "color": "#f4f4f5", "font_weight": 700 },
-      "type": { "color": "#67e8f9" },
-      "variable": { "color": "#f4f4f5" },
-      "variant": { "color": "#67e8f9" }
+use crate::prefs::TextSize;
+use crate::vscode_colors::{DARK_ANSI, LIGHT_ANSI};
+use crate::vscode_theme::{self, LoadedTheme};
+
+const DARK_RAW: &str = include_str!("../../../themes/mancer-dark.json");
+const LIGHT_RAW: &str = include_str!("../../../themes/mancer-light.json");
+const RUNEBOOK_DARK_RAW: &str = include_str!("../../../themes/runebook-dark.json");
+const RUNEBOOK_LIGHT_RAW: &str = include_str!("../../../themes/runebook-light.json");
+const OBSIDIAN_DARK_RAW: &str = include_str!("../../../themes/obsidian-dark.json");
+const OBSIDIAN_LIGHT_RAW: &str = include_str!("../../../themes/obsidian-light.json");
+const BLUE_TOPAZ_DARK_RAW: &str = include_str!("../../../themes/blue-topaz-dark.json");
+const BLUE_TOPAZ_LIGHT_RAW: &str = include_str!("../../../themes/blue-topaz-light.json");
+
+/// Marketplace themes, in install order. `themes/NOTICE` names each source.
+const VENDORED: &[(&str, &str)] = &[
+    (
+        "github-dark-default.json",
+        include_str!("../../../themes/github-dark-default.json"),
+    ),
+    (
+        "one-dark-pro.json",
+        include_str!("../../../themes/one-dark-pro.json"),
+    ),
+    ("dracula.json", include_str!("../../../themes/dracula.json")),
+    (
+        "atom-one-dark.json",
+        include_str!("../../../themes/atom-one-dark.json"),
+    ),
+    (
+        "ayu-dark.json",
+        include_str!("../../../themes/ayu-dark.json"),
+    ),
+    (
+        "winter-is-coming.json",
+        include_str!("../../../themes/winter-is-coming.json"),
+    ),
+    (
+        "night-owl.json",
+        include_str!("../../../themes/night-owl.json"),
+    ),
+    (
+        "tokyo-night.json",
+        include_str!("../../../themes/tokyo-night.json"),
+    ),
+    (
+        "one-monokai.json",
+        include_str!("../../../themes/one-monokai.json"),
+    ),
+    (
+        "palenight.json",
+        include_str!("../../../themes/palenight.json"),
+    ),
+    (
+        "synthwave-84.json",
+        include_str!("../../../themes/synthwave-84.json"),
+    ),
+    (
+        "shades-of-purple.json",
+        include_str!("../../../themes/shades-of-purple.json"),
+    ),
+    ("cobalt2.json", include_str!("../../../themes/cobalt2.json")),
+    (
+        "andromeda.json",
+        include_str!("../../../themes/andromeda.json"),
+    ),
+    ("theme.json", include_str!("../../../themes/theme.json")),
+];
+
+/// Name of the built-in dark theme.
+pub(crate) const DARK_NAME: &str = "Mancer Dark";
+/// Name of the built-in light theme.
+pub(crate) const LIGHT_NAME: &str = "Mancer Light";
+
+const DEFAULT_BODY: f32 = 14.;
+const DEFAULT_MONO: f32 = 13.;
+
+struct ActiveLook {
+    body: f32,
+    mono: f32,
+}
+
+const DEFAULT_LOOK: ActiveLook = ActiveLook {
+    body: DEFAULT_BODY,
+    mono: DEFAULT_MONO,
+};
+
+static ACTIVE: Mutex<ActiveLook> = Mutex::new(DEFAULT_LOOK);
+static ANSI: Mutex<Option<[u32; 16]>> = Mutex::new(None);
+
+/// Built-in themes, then user themes. A user file replaces a built-in name.
+pub(crate) struct Catalog {
+    themes: Vec<LoadedTheme>,
+}
+
+impl Catalog {
+    /// Load the built-in themes and every theme in `dir`.
+    pub(crate) fn load(dir: &Path) -> Self {
+        Self::assemble(builtin_themes(), vscode_theme::load_dir(dir))
     }
-  }
-}"##;
 
-/// Build Mancer's dark theme configuration for `gpui-kit`.
-pub(crate) fn mancer_theme_config() -> Rc<ThemeConfig> {
-    let config: ThemeConfig = serde_json::from_str(MANCER_THEME_JSON).unwrap_or_else(|error| {
-        eprintln!("mancer: invalid embedded theme config: {error}");
-        ThemeConfig::default()
-    });
-    Rc::new(config)
+    fn assemble(mut themes: Vec<LoadedTheme>, user: Vec<LoadedTheme>) -> Self {
+        let mut extras = Vec::new();
+        for theme in user {
+            if let Some(slot) = themes.iter_mut().find(|item| item.name == theme.name) {
+                *slot = theme;
+            } else {
+                extras.push(theme);
+            }
+        }
+        extras.sort_by(|left, right| left.name.cmp(&right.name));
+        themes.extend(extras);
+        Self { themes }
+    }
+
+    /// Theme names in Settings order.
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.themes.iter().map(|theme| theme.name.clone()).collect()
+    }
+
+    /// The theme for `saved`. `dark` and `light` select the built-in pair.
+    /// An unknown name uses Mancer Dark.
+    pub(crate) fn resolve(&self, saved: &str) -> &LoadedTheme {
+        let name = match saved {
+            "dark" => DARK_NAME,
+            "light" => LIGHT_NAME,
+            other => other,
+        };
+        self.themes
+            .iter()
+            .find(|theme| theme.name == name)
+            .or_else(|| self.themes.iter().find(|theme| theme.name == DARK_NAME))
+            .unwrap_or(&self.themes[0])
+    }
 }
 
-/// Apply Mancer's dark theme to the global `gpui-kit` `Theme`.
-pub(crate) fn apply_mancer_theme(cx: &mut App) {
-    let config = mancer_theme_config();
-    Theme::update(cx, |theme| {
-        theme.apply_config(&config);
-    });
+/// Themes loaded for this process.
+pub(crate) fn catalog() -> &'static Catalog {
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    CATALOG.get_or_init(|| Catalog::load(&crate::prefs::themes_dir()))
 }
 
-/// One of the 16 ANSI colors on the dark terminal surface.
-pub(crate) fn ansi16(index: u8) -> Rgba {
-    const COLORS: [u32; 16] = [
-        0x18181b, 0xf0b4b4, 0x86efac, 0xfcd34d, 0x93c5fd, 0xd8b4fe, 0x67e8f9, 0xe4e4e7, 0x71717a,
-        0xfca5a5, 0x4ade80, 0xfde68a, 0xbfdbfe, 0xe9d5ff, 0xa5f3fc, 0xfafafa,
+fn builtin_themes() -> Vec<LoadedTheme> {
+    let mut themes = vec![
+        vscode_theme::parse_named("mancer-dark.json", DARK_RAW, None)
+            .expect("themes/mancer-dark.json is a color theme"),
+        vscode_theme::parse_named("mancer-light.json", LIGHT_RAW, None)
+            .expect("themes/mancer-light.json is a color theme"),
+        vscode_theme::parse_named("runebook-dark.json", RUNEBOOK_DARK_RAW, None)
+            .expect("themes/runebook-dark.json is a color theme"),
+        vscode_theme::parse_named("runebook-light.json", RUNEBOOK_LIGHT_RAW, None)
+            .expect("themes/runebook-light.json is a color theme"),
+        vscode_theme::parse_named("obsidian-dark.json", OBSIDIAN_DARK_RAW, None)
+            .expect("themes/obsidian-dark.json is a color theme"),
+        vscode_theme::parse_named("obsidian-light.json", OBSIDIAN_LIGHT_RAW, None)
+            .expect("themes/obsidian-light.json is a color theme"),
+        vscode_theme::parse_named("blue-topaz-dark.json", BLUE_TOPAZ_DARK_RAW, None)
+            .expect("themes/blue-topaz-dark.json is a color theme"),
+        vscode_theme::parse_named("blue-topaz-light.json", BLUE_TOPAZ_LIGHT_RAW, None)
+            .expect("themes/blue-topaz-light.json is a color theme"),
     ];
-    rgb(COLORS[usize::from(index.min(15))])
+    for (file_name, raw) in VENDORED {
+        themes.push(
+            vscode_theme::parse_named(file_name, raw, None).unwrap_or_else(|err| panic!("{err}")),
+        );
+    }
+    themes
+}
+
+/// Body and mono sizes for `size`, in pixels.
+///
+/// Medium is the active theme. Small is 2 px smaller. Large is 4 px and 3 px larger.
+pub(crate) fn text_size_px(size: TextSize) -> (f32, f32) {
+    let (body, mono) = theme_font_px();
+    match size {
+        TextSize::Small => ((body - 2.).max(10.), (mono - 2.).max(10.)),
+        TextSize::Medium => (body, mono),
+        TextSize::Large => (body + 4., mono + 3.),
+    }
+}
+
+/// Apply `size` to the window theme.
+pub(crate) fn apply_text_size(size: TextSize, cx: &mut App) {
+    let (body, mono) = text_size_px(size);
+    Theme::update(cx, |theme| {
+        theme.font_size = px(body);
+        theme.mono_font_size = px(mono);
+    });
+}
+
+fn theme_font_px() -> (f32, f32) {
+    let look = ACTIVE.lock().unwrap_or_else(|err| err.into_inner());
+    (look.body, look.mono)
+}
+
+/// Clear a font family the machine does not have.
+pub(crate) fn drop_missing_fonts(config: &mut ThemeConfig, installed: &[String]) {
+    if config
+        .font_family
+        .as_ref()
+        .is_some_and(|family| !installed.iter().any(|name| name == family.as_ref()))
+    {
+        config.font_family = None;
+    }
+    if config
+        .mono_font_family
+        .as_ref()
+        .is_some_and(|family| !installed.iter().any(|name| name == family.as_ref()))
+    {
+        config.mono_font_family = None;
+    }
+}
+
+/// Install the saved theme and the saved text size.
+pub(crate) fn apply_mancer_theme(cx: &mut App) {
+    let prefs = crate::prefs::current();
+    let theme = catalog().resolve(&prefs.theme).clone();
+    apply_loaded(&theme, prefs.text_size, cx);
+}
+
+/// Install `theme` and then scale text to `size`.
+pub(crate) fn apply_loaded(theme: &LoadedTheme, size: TextSize, cx: &mut App) {
+    {
+        let mut look = ACTIVE.lock().unwrap_or_else(|err| err.into_inner());
+        *look = ActiveLook {
+            body: theme.config.font_size.unwrap_or(DEFAULT_BODY),
+            mono: theme.config.mono_font_size.unwrap_or(DEFAULT_MONO),
+        };
+    }
+    let palette = theme.ansi.or_else(|| {
+        if theme.config.mode.is_dark() {
+            None
+        } else {
+            Some(LIGHT_ANSI)
+        }
+    });
+    *ANSI.lock().unwrap_or_else(|err| err.into_inner()) = palette;
+    let installed = cx.text_system().all_font_names();
+    let mut config = theme.config.clone();
+    drop_missing_fonts(&mut config, &installed);
+    Theme::update(cx, |current| {
+        current.apply_config(&Rc::new(config));
+    });
+    apply_text_size(size, cx);
+}
+
+/// One of the 16 ANSI colors for the active theme.
+pub(crate) fn ansi16(index: u8) -> Rgba {
+    let index = usize::from(index.min(15));
+    let palette = ANSI.lock().unwrap_or_else(|err| err.into_inner());
+    let value = palette
+        .map(|colors| colors[index])
+        .unwrap_or(DARK_ANSI[index]);
+    rgb(value)
 }
 
 /// A 256-color index, including the ANSI cube and the gray ramp.
@@ -226,14 +291,93 @@ pub(crate) fn ansi256(index: u8) -> Rgba {
 
 #[cfg(test)]
 mod tests {
-    use super::mancer_theme_config;
-    use gpui_kit::component::ThemeMode;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{Catalog, DARK_NAME, LIGHT_NAME, builtin_themes, drop_missing_fonts, text_size_px};
+    use crate::prefs::TextSize;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "mancer-catalog-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
-    fn mancer_theme_config_parses_dark_mode() {
-        let cfg = mancer_theme_config();
-        assert_eq!(cfg.name.as_ref(), "Mancer Dark");
-        assert_eq!(cfg.mode, ThemeMode::Dark);
-        assert!(cfg.highlight.is_some());
+    fn dark_and_light_resolve_and_an_unknown_name_uses_mancer_dark() {
+        let themes = builtin_themes();
+        assert_eq!(themes[0].name, DARK_NAME);
+        assert_eq!(themes[1].name, LIGHT_NAME);
+        assert!(themes[0].config.mode.is_dark());
+        assert!(!themes[1].config.mode.is_dark());
+        assert_eq!(themes[0].config.colors.sidebar.as_deref(), Some("#101012"));
+        assert_eq!(
+            themes[0].config.colors.background.as_deref(),
+            Some("#101012")
+        );
+        assert!(themes[0].config.highlight.is_some());
+        assert!(themes[0].ansi.is_some());
+        assert!(themes.iter().all(|theme| theme.config.highlight.is_some()));
+
+        let dir = TempDir::new();
+        std::fs::write(
+            dir.0.join("z.json"),
+            r##"{"name":"Zulu","type":"dark","colors":{"sideBar.background":"#111111"}}"##,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.0.join("a.json"),
+            r##"{"name":"Alpha","type":"light","colors":{"sideBar.background":"#222222"}}"##,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.0.join("replace.json"),
+            r##"{"name":"Mancer Dark","type":"dark","colors":{"sideBar.background":"#333333"}}"##,
+        )
+        .unwrap();
+        let catalog = Catalog::load(&dir.0);
+        let names = catalog.names();
+        assert_eq!(names[0], DARK_NAME);
+        assert_eq!(names[1], LIGHT_NAME);
+        assert_eq!(names[names.len() - 2], "Alpha");
+        assert_eq!(names[names.len() - 1], "Zulu");
+        assert_eq!(names.len(), builtin_themes().len() + 2);
+        assert_eq!(
+            catalog.resolve("dark").config.colors.sidebar.as_deref(),
+            Some("#333333")
+        );
+        assert_eq!(catalog.resolve("light").name, LIGHT_NAME);
+        assert_eq!(catalog.resolve("missing").name, DARK_NAME);
+        assert_eq!(catalog.resolve("Alpha").name, "Alpha");
+    }
+
+    #[test]
+    fn text_size_scales_around_the_theme_file() {
+        let (body, mono) = text_size_px(TextSize::Medium);
+        assert_eq!((body, mono), (14., 13.));
+        assert_eq!(text_size_px(TextSize::Small), (12., 11.));
+        assert_eq!(text_size_px(TextSize::Large), (18., 16.));
+    }
+
+    #[test]
+    fn a_missing_family_is_left_unset() {
+        let mut config = builtin_themes()[0].config.clone();
+        drop_missing_fonts(&mut config, &["Other".to_string()]);
+        assert!(config.font_family.is_none());
+        assert!(config.mono_font_family.is_none());
     }
 }

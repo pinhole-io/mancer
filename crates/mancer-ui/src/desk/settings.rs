@@ -1,16 +1,20 @@
-//! Settings pane. Agents, Bots, and Style tabs.
+//! Settings pane. Appearance, editor, features, agents, and bots.
 
 use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::setting::{
+    NumberFieldOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _};
 use mancer_protocol::{
-    AgentConfig, BotSummary, MAX_AGENT_ARGS, MAX_AGENTS, valid_agent_name, valid_agent_word,
+    AgentConfig, FeatureFlags, MAX_AGENT_ARGS, MAX_AGENTS, valid_agent_name, valid_agent_word,
 };
 
-use super::bot_builder::{self, BotBuilderPane};
+use crate::prefs::{self, TextSize};
+
+use super::bot_builder;
 use super::{Desk, DeskEvent};
 
 /// Which surface fills the main pane.
@@ -20,10 +24,10 @@ pub(crate) enum Pane {
     Settings,
 }
 
-/// Which tab is open inside Settings.
+/// Which page is open inside Settings.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section {
-    Agents,
+    Appearance,
     Bots,
     Style,
 }
@@ -50,91 +54,319 @@ const PRESETS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("add-cursor", "Cursor", "cursor", "agent", &["acp"]),
 ];
 
-pub(super) struct SettingsState<'a> {
-    pub(super) drafts: &'a [AgentDraft],
-    pub(super) from_cli: bool,
-    pub(super) error: &'a str,
-    pub(super) bots: &'a [BotSummary],
-    pub(super) bot_builder: &'a BotBuilderPane,
+pub(super) struct SettingsState {
     pub(super) section: Section,
-    pub(super) guide: Option<&'a crate::guide::GuideShowcase>,
+    pub(super) epoch: u64,
 }
 
-/// The settings page. Top `TabBar` switches between Agents, Bots, and Style.
-pub(super) fn view(cx: &mut Context<Desk>, state: SettingsState<'_>) -> impl gpui::IntoElement {
-    let SettingsState {
-        drafts,
-        from_cli,
-        error,
-        bots,
-        bot_builder,
-        section,
-        guide,
-    } = state;
-    let names = drafts
-        .iter()
-        .map(|draft| draft.name.read(cx).value().trim().to_string())
-        .collect::<Vec<_>>();
-    let body = match section {
-        Section::Agents => agents(cx, drafts, &names, from_cli, error).into_any_element(),
-        Section::Bots => bot_builder::view(cx, bots, bot_builder).into_any_element(),
-        Section::Style => style_page(cx, guide).into_any_element(),
-    };
+/// The settings page. A sidebar lists Appearance, Editor, Features, Agents, and Bots.
+pub(super) fn view(cx: &mut Context<Desk>, state: SettingsState) -> impl gpui::IntoElement + use<> {
+    let desk = cx.entity();
+    let show_style = std::env::var_os("MANCER_STYLEGUIDE").is_some();
+    let mut pages = vec![
+        appearance_page(desk.clone()),
+        editor_page(desk.clone()),
+        features_page(desk.clone()),
+        agents_page(desk.clone()),
+        bots_page(desk.clone()),
+    ];
+    if show_style {
+        pages.push(style_settings_page(desk));
+    }
+    let index = page_index(state.section, show_style);
     div()
         .flex_1()
         .min_h(px(0.))
         .min_w(px(0.))
-        .w_full()
-        .flex()
-        .flex_col()
-        .child(section_tabs(cx, section))
-        .child(body)
+        .size_full()
+        .child(
+            Settings::new(SharedString::from(format!(
+                "mancer-settings-{}",
+                state.epoch
+            )))
+            .default_selected_index(SelectIndex {
+                page_ix: index,
+                group_ix: None,
+            })
+            .pages(pages),
+        )
 }
 
-fn section_tabs(cx: &mut Context<Desk>, current: Section) -> impl gpui::IntoElement {
-    let selected_index = match current {
-        Section::Agents => 0,
-        Section::Bots => 1,
-        Section::Style => 2,
-    };
-    div()
-        .w_full()
-        .h(px(36.))
-        .min_h(px(36.))
-        .max_h(px(36.))
-        .px_4()
-        .flex()
-        .items_center()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(
-            TabBar::new("settings-sections")
-                .segmented()
-                .small()
-                .selected_index(selected_index)
-                .on_click(cx.listener(|desk, index: &usize, _, cx| {
-                    let section = match *index {
-                        1 => Section::Bots,
-                        2 => Section::Style,
-                        _ => Section::Agents,
-                    };
-                    desk.section = section;
-                    if section == Section::Bots {
-                        desk.request_bot_catalog();
-                        desk.link.bots();
-                    }
-                    cx.notify();
-                }))
-                .child(Tab::new().label("Agents"))
-                .child(Tab::new().label("Bots"))
-                .child(Tab::new().label("Style")),
+fn page_index(section: Section, show_style: bool) -> usize {
+    match section {
+        Section::Appearance => 0,
+        Section::Bots => 4,
+        Section::Style => {
+            if show_style {
+                5
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn appearance_page(desk: Entity<Desk>) -> SettingPage {
+    let names = crate::theme::catalog()
+        .names()
+        .into_iter()
+        .map(|name| (SharedString::from(name.clone()), SharedString::from(name)))
+        .collect::<Vec<_>>();
+    let theme_desk = desk.clone();
+    let size_desk = desk;
+    SettingPage::new("Appearance").group(
+        SettingGroup::new()
+            .item(
+                SettingItem::new(
+                    "Theme",
+                    SettingField::scrollable_dropdown(
+                        names,
+                        |_| {
+                            let saved = prefs::current().theme;
+                            SharedString::from(crate::theme::catalog().resolve(&saved).name.clone())
+                        },
+                        move |value, app| {
+                            prefs::update(|prefs| prefs.theme = value.to_string());
+                            apply_window(app, &theme_desk);
+                        },
+                    )
+                    .default_value("Mancer Dark"),
+                )
+                .description("Colors and fonts come from the theme file."),
+            )
+            .item(
+                SettingItem::new(
+                    "Text size",
+                    SettingField::dropdown(
+                        vec![
+                            ("small".into(), "Small".into()),
+                            ("medium".into(), "Medium".into()),
+                            ("large".into(), "Large".into()),
+                        ],
+                        |_| SharedString::from(prefs::current().text_size.as_str()),
+                        move |value, app| {
+                            prefs::update(|prefs| {
+                                prefs.text_size = TextSize::parse(value.as_ref())
+                            });
+                            apply_window(app, &size_desk);
+                        },
+                    )
+                    .default_value("medium"),
+                )
+                .description("Medium matches the size in the theme file."),
+            ),
+    )
+}
+
+fn editor_page(desk: Entity<Desk>) -> SettingPage {
+    SettingPage::new("Editor").group(
+        SettingGroup::new()
+            .item(bool_item(
+                desk.clone(),
+                "Line numbers",
+                "Show a number on each line.",
+                |prefs| prefs.line_numbers,
+                |prefs, on| prefs.line_numbers = on,
+                true,
+            ))
+            .item(bool_item(
+                desk.clone(),
+                "Soft wrap",
+                "Wrap a long line onto the next row.",
+                |prefs| prefs.soft_wrap,
+                |prefs, on| prefs.soft_wrap = on,
+                true,
+            ))
+            .item(bool_item(
+                desk.clone(),
+                "Folding",
+                "Show a control that folds a block.",
+                |prefs| prefs.folding,
+                |prefs, on| prefs.folding = on,
+                true,
+            ))
+            .item(
+                SettingItem::new(
+                    "Tab size",
+                    SettingField::number_input(
+                        NumberFieldOptions {
+                            min: 1.0,
+                            max: 8.0,
+                            step: 1.0,
+                        },
+                        |_| f64::from(prefs::current().tab_size),
+                        {
+                            let desk = desk.clone();
+                            move |value, app| {
+                                let size = value.round().clamp(1.0, 8.0) as u8;
+                                prefs::update(|prefs| prefs.tab_size = size);
+                                apply_window(app, &desk);
+                            }
+                        },
+                    )
+                    .default_value(2.0),
+                )
+                .description("Spaces for one tab stop. The range is 1 to 8."),
+            )
+            .item(bool_item(
+                desk.clone(),
+                "Auto close",
+                "Close a bracket or a quote as you type it.",
+                |prefs| prefs.auto_close,
+                |prefs, on| prefs.auto_close = on,
+                true,
+            ))
+            .item(bool_item(
+                desk,
+                "Smart indent",
+                "Indent a new line from the line above.",
+                |prefs| prefs.smart_indent,
+                |prefs, on| prefs.smart_indent = on,
+                true,
+            )),
+    )
+}
+
+fn features_page(desk: Entity<Desk>) -> SettingPage {
+    SettingPage::new("Features").group(
+        SettingGroup::new()
+            .item(feature_item(
+                desk.clone(),
+                "Services",
+                "Run project services and allow start.",
+                |flags| flags.services,
+                |flags, on| flags.services = on,
+            ))
+            .item(feature_item(
+                desk.clone(),
+                "Reviews",
+                "Open, accept, and toss review diffs.",
+                |flags| flags.reviews,
+                |flags, on| flags.reviews = on,
+            ))
+            .item(feature_item(
+                desk.clone(),
+                "Jobs",
+                "Run the scheduler and allow a job save.",
+                |flags| flags.jobs,
+                |flags, on| flags.jobs = on,
+            ))
+            .item(feature_item(
+                desk,
+                "Bots",
+                "Wake a saved bot.",
+                |flags| flags.bots,
+                |flags, on| flags.bots = on,
+            )),
+    )
+}
+
+fn agents_page(desk: Entity<Desk>) -> SettingPage {
+    SettingPage::new("Agents").resettable(false).group(
+        SettingGroup::new().item(
+            SettingItem::render(move |_options, _window, app| {
+                desk.update(app, |desk, cx| {
+                    let names = desk
+                        .drafts
+                        .iter()
+                        .map(|draft| draft.name.read(cx).value().trim().to_string())
+                        .collect::<Vec<_>>();
+                    let error = desk.settings_error.clone();
+                    let from_cli = desk.settings_from_cli;
+                    agents(cx, &desk.drafts, &names, from_cli, &error)
+                })
+            })
+            .keywords(["agents", "roster"]),
+        ),
+    )
+}
+
+fn bots_page(desk: Entity<Desk>) -> SettingPage {
+    SettingPage::new("Bots").resettable(false).group(
+        SettingGroup::new().item(
+            SettingItem::render(move |_options, _window, app| {
+                desk.update(app, |desk, cx| {
+                    bot_builder::view(cx, &desk.bots, &desk.bot_builder)
+                })
+            })
+            .keywords(["bots"]),
+        ),
+    )
+}
+
+fn style_settings_page(desk: Entity<Desk>) -> SettingPage {
+    SettingPage::new("Style")
+        .resettable(false)
+        .group(
+            SettingGroup::new().item(SettingItem::render(move |_options, _window, app| {
+                desk.update(app, |desk, cx| style_page(cx, desk.guide.as_ref()))
+            })),
         )
+}
+
+fn bool_item(
+    desk: Entity<Desk>,
+    title: &'static str,
+    sentence: &'static str,
+    read: fn(&prefs::WindowPrefs) -> bool,
+    write: fn(&mut prefs::WindowPrefs, bool),
+    default_on: bool,
+) -> SettingItem {
+    SettingItem::new(
+        title,
+        SettingField::switch(
+            move |_| read(&prefs::current()),
+            move |on, app| {
+                prefs::update(|prefs| write(prefs, on));
+                apply_window(app, &desk);
+            },
+        )
+        .default_value(default_on),
+    )
+    .description(sentence)
+}
+
+fn feature_item(
+    desk: Entity<Desk>,
+    title: &'static str,
+    sentence: &'static str,
+    read: fn(&FeatureFlags) -> bool,
+    write: fn(&mut FeatureFlags, bool),
+) -> SettingItem {
+    SettingItem::new(
+        title,
+        SettingField::switch(
+            {
+                let desk = desk.clone();
+                move |app| read(&desk.read(app).features)
+            },
+            move |on, app| {
+                desk.update(app, |desk, cx| {
+                    write(&mut desk.features, on);
+                    let flags = desk.features;
+                    desk.link.features_set(flags);
+                    cx.emit(DeskEvent::SyncFeatures);
+                    cx.notify();
+                });
+            },
+        )
+        .default_value(true),
+    )
+    .description(sentence)
+}
+
+fn apply_window(app: &mut gpui::App, desk: &Entity<Desk>) {
+    crate::theme::apply_mancer_theme(app);
+    desk.update(app, |desk, cx| {
+        desk.editor.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    });
 }
 
 fn style_page(
     cx: &mut Context<Desk>,
     guide: Option<&crate::guide::GuideShowcase>,
-) -> impl gpui::IntoElement {
+) -> impl gpui::IntoElement + use<> {
     let content = match guide {
         Some(showcase) => crate::guide::view(cx, showcase).into_any_element(),
         None => div().into_any_element(),
@@ -155,7 +387,7 @@ fn agents(
     names: &[String],
     from_cli: bool,
     error: &str,
-) -> impl gpui::IntoElement {
+) -> impl gpui::IntoElement + use<> {
     let mut body = div()
         .id("settings-agents")
         .flex_1()
@@ -236,7 +468,7 @@ fn agents(
     body
 }
 
-fn preset_row(cx: &mut Context<Desk>, names: &[String]) -> impl gpui::IntoElement {
+fn preset_row(cx: &mut Context<Desk>, names: &[String]) -> impl gpui::IntoElement + use<> {
     let mut row = div().flex().flex_wrap().items_center().gap_2();
     for (id, label, name, program, args) in PRESETS {
         if names.iter().any(|current| current == name) {
@@ -279,7 +511,7 @@ fn agent_row(
     index: usize,
     draft: &AgentDraft,
     from_cli: bool,
-) -> impl gpui::IntoElement {
+) -> impl gpui::IntoElement + use<> {
     let mut line = div()
         .w_full()
         .min_w(px(0.))
@@ -372,6 +604,7 @@ impl Desk {
             self.fill_drafts(&roster, window, cx);
         }
         self.link.config_get();
+        self.link.features();
         self.link.bots();
         cx.emit(DeskEvent::OpenSettings);
     }

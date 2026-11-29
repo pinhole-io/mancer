@@ -52,6 +52,7 @@ pub(super) struct SharedParts {
     pub(super) jobs: Arc<JobHost>,
     pub(super) terminals: Arc<TerminalHost>,
     pub(super) turn_runtime: Handle,
+    pub(super) features: Arc<crate::features::FeatureGate>,
 }
 
 pub(crate) async fn serve(
@@ -158,7 +159,11 @@ async fn listen(
         agents::launch_pending(&launching).await;
     });
 
-    let supervisor = match services::open(&lua) {
+    let features = Arc::new(crate::features::FeatureGate::open(
+        settings.config_dir.as_deref(),
+    ));
+    let flags = features.get();
+    let supervisor = match services::open(&lua, flags.services) {
         Ok(supervisor) => supervisor,
         Err(error) => {
             let _ = std::fs::remove_file(&settings.socket);
@@ -167,6 +172,8 @@ async fn listen(
         }
     };
     let services = ServiceHost::new(supervisor, settings.config_dir.clone());
+    services.set_enabled(flags.services);
+    services.set_reviews(flags.reviews);
     let jobs = match JobHost::open(&lua, settings.config_dir.clone()) {
         Ok(host) => Arc::new(host),
         Err(error) => {
@@ -176,6 +183,9 @@ async fn listen(
             return Err(DaemonError::Message(error));
         }
     };
+    if !flags.jobs {
+        jobs.set_jobs_enabled(false);
+    }
 
     let bots = match BotHost::open(
         &settings,
@@ -194,6 +204,14 @@ async fn listen(
             return Err(DaemonError::Message(error));
         }
     };
+    bots.set_wakes(flags.bots);
+    if !flags.bots
+        && let Ok(list) = bots.list_bots().await
+    {
+        for bot in list.bots {
+            let _ = bots.pause_bot(&bot.config.id).await;
+        }
+    }
 
     let terminals = Arc::new(TerminalHost::new(Arc::clone(&hub)));
     let sessions = Arc::new(McpSessions {
@@ -265,6 +283,7 @@ async fn listen(
         jobs: Arc::clone(&jobs),
         terminals: Arc::clone(&terminals),
         turn_runtime,
+        features,
     };
 
     let ticker_parts = shared.clone();
@@ -519,7 +538,7 @@ async fn publish_services(parts: &SharedParts) {
     let hub = Arc::clone(&parts.hub);
 
     let pumped = tokio::task::spawn_blocking(move || {
-        let svc_res = services::pump(&lua, &services_host.supervisor);
+        let svc_res = services::pump(&services_host, &lua);
         if let Ok(notices) = &svc_res {
             for notice in notices {
                 if let ServerNotice::Service { name, state, .. } = notice

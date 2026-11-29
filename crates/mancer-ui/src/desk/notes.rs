@@ -140,6 +140,17 @@ impl Desk {
                 Note::CallFailed(message) => self.fail_call(message),
                 Note::Deleted { target, opened } => self.deleted(target, opened),
                 Note::Agents(section) => self.show_agents(section, cx),
+                Note::Features(flags) => {
+                    let changed = self.features != flags;
+                    self.features = flags;
+                    if changed {
+                        cx.emit(DeskEvent::SyncFeatures);
+                    }
+                    cx.notify();
+                }
+                Note::FeaturesFailed(message) => {
+                    cx.emit(DeskEvent::NotifyError(message.into()));
+                }
                 Note::Bots(rows) => {
                     if matches!(self.thread.target, Some(TurnSource::Bot { .. })) {
                         self.start_error.clear();

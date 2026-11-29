@@ -143,7 +143,7 @@ pub(super) fn view(
     cx: &mut Context<Desk>,
     bots: &[BotSummary],
     builder: &BotBuilderPane,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let mut roster = div()
         .id("settings-bots-list")
         .w(px(210.))
@@ -398,7 +398,7 @@ pub(super) fn view(
         .child(page)
 }
 
-fn vm_mode_selector(cx: &mut Context<Desk>, active: BotVmMode) -> impl IntoElement {
+fn vm_mode_selector(cx: &mut Context<Desk>, active: BotVmMode) -> impl IntoElement + use<> {
     ButtonGroup::new("bot-vm-mode")
         .small()
         .outline()
@@ -566,6 +566,7 @@ impl Desk {
     pub(super) fn open_bot_builder_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pane = Pane::Settings;
         self.section = Section::Bots;
+        self.settings_epoch = self.settings_epoch.wrapping_add(1);
         self.reset_bot_builder(window, cx);
         self.request_bot_catalog();
         self.link.bots();
@@ -580,6 +581,7 @@ impl Desk {
     ) {
         self.pane = Pane::Settings;
         self.section = Section::Bots;
+        self.settings_epoch = self.settings_epoch.wrapping_add(1);
         self.select_bot_in_builder(bot_id, window, cx);
         self.request_bot_catalog();
         self.link.bots();

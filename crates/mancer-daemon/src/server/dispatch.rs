@@ -415,6 +415,40 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
             &section,
             agents,
         ),
+        ClientFrame::FeaturesGet { id, session_id } => {
+            if let Err((code, message)) = hub.check_session(conn_id, &session_id) {
+                hub.send_error(conn_id, Some(id), code, message);
+                return;
+            }
+            let flags = parts.features.get();
+            let value = serde_json::to_value(flags).unwrap_or_else(|_| serde_json::json!({}));
+            hub.send_result(conn_id, id, &value);
+        }
+        ClientFrame::FeaturesSet {
+            id,
+            session_id,
+            flags,
+        } => {
+            if let Err((code, message)) = hub.check_session(conn_id, &session_id) {
+                hub.send_error(conn_id, Some(id), code, message);
+                return;
+            }
+            let features = Arc::clone(&parts.features);
+            let services = Arc::clone(&parts.services);
+            let jobs = Arc::clone(&parts.jobs);
+            let bots = Arc::clone(&parts.bots);
+            let lua = Arc::clone(&parts.lua);
+            let hub = Arc::clone(hub);
+            tokio::spawn(async move {
+                if let Err(message) = features.store(flags) {
+                    hub.send_error(conn_id, Some(id), CODE_INTERNAL, &message);
+                    return;
+                }
+                crate::features::apply(flags, &services, &jobs, &bots, &lua).await;
+                let value = serde_json::to_value(flags).unwrap_or_else(|_| serde_json::json!({}));
+                hub.send_result(conn_id, id, &value);
+            });
+        }
         ClientFrame::ServiceList { id, session_id } => service_call(
             hub,
             conn_id,
@@ -664,40 +698,58 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
             session_id,
             folder,
             review_id,
-        } => review_call(
-            hub,
-            conn_id,
-            id,
-            &session_id,
-            folder,
-            ReviewOp::Diff(review_id),
-        ),
+        } => {
+            if reviews_off(parts) {
+                hub.send_error(conn_id, Some(id), CODE_INTERNAL, "reviews are off");
+            } else {
+                review_call(
+                    hub,
+                    conn_id,
+                    id,
+                    &session_id,
+                    folder,
+                    ReviewOp::Diff(review_id),
+                );
+            }
+        }
         ClientFrame::ReviewAccept {
             id,
             session_id,
             folder,
             review_id,
-        } => review_call(
-            hub,
-            conn_id,
-            id,
-            &session_id,
-            folder,
-            ReviewOp::Accept(review_id),
-        ),
+        } => {
+            if reviews_off(parts) {
+                hub.send_error(conn_id, Some(id), CODE_INTERNAL, "reviews are off");
+            } else {
+                review_call(
+                    hub,
+                    conn_id,
+                    id,
+                    &session_id,
+                    folder,
+                    ReviewOp::Accept(review_id),
+                );
+            }
+        }
         ClientFrame::ReviewToss {
             id,
             session_id,
             folder,
             review_id,
-        } => review_call(
-            hub,
-            conn_id,
-            id,
-            &session_id,
-            folder,
-            ReviewOp::Toss(review_id),
-        ),
+        } => {
+            if reviews_off(parts) {
+                hub.send_error(conn_id, Some(id), CODE_INTERNAL, "reviews are off");
+            } else {
+                review_call(
+                    hub,
+                    conn_id,
+                    id,
+                    &session_id,
+                    folder,
+                    ReviewOp::Toss(review_id),
+                );
+            }
+        }
         ClientFrame::FsList {
             id,
             session_id,
@@ -1063,6 +1115,10 @@ fn job_call(
         Ok(value) => worker.send_result(conn_id, id, &value),
         Err(message) => worker.send_error(conn_id, Some(id), CODE_INTERNAL, &message),
     });
+}
+
+fn reviews_off(parts: &SharedParts) -> bool {
+    !parts.services.reviews_enabled()
 }
 
 fn review_call(

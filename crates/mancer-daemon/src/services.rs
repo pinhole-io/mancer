@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mancer_lua::{Reload, Runtime};
 use mancer_services::{Draft, Spec, Supervisor, lua_source};
@@ -15,6 +16,8 @@ use crate::DaemonError;
 pub struct ServiceHost {
     pub supervisor: Supervisor,
     pub config_dir: Option<PathBuf>,
+    enabled: AtomicBool,
+    reviews: AtomicBool,
 }
 
 pub enum ServiceOp {
@@ -31,14 +34,16 @@ pub enum ServiceOp {
     Persist(String),
 }
 
-pub fn open(lua: &Runtime) -> Result<Supervisor, DaemonError> {
+pub fn open(lua: &Runtime, start: bool) -> Result<Supervisor, DaemonError> {
     let supervisor = Supervisor::attach();
-    let specs = lua
-        .services()
-        .map_err(|error| DaemonError::Message(error.to_string()))?;
-    supervisor
-        .reconcile(specs)
-        .map_err(|error| DaemonError::Message(error.to_string()))?;
+    if start {
+        let specs = lua
+            .services()
+            .map_err(|error| DaemonError::Message(error.to_string()))?;
+        supervisor
+            .reconcile(specs)
+            .map_err(|error| DaemonError::Message(error.to_string()))?;
+    }
     Ok(supervisor)
 }
 
@@ -58,6 +63,9 @@ pub fn run(host: &ServiceHost, lua: &Runtime, op: ServiceOp) -> Result<serde_jso
             project,
             run,
         } => {
+            if !host.enabled() {
+                return Err("services are off".to_string());
+            }
             let mut draft = Draft::persistent(name, project, run);
             draft.session_id = Some(session_id);
             let spec = Spec::parse(draft).map_err(|error| error.to_string())?;
@@ -74,6 +82,9 @@ pub fn run(host: &ServiceHost, lua: &Runtime, op: ServiceOp) -> Result<serde_jso
             Ok(serde_json::json!({}))
         }
         ServiceOp::Restart(id) => {
+            if !host.enabled() {
+                return Err("services are off".to_string());
+            }
             host.supervisor
                 .restart(&id)
                 .map_err(|error| error.to_string())?;
@@ -86,11 +97,11 @@ pub fn run(host: &ServiceHost, lua: &Runtime, op: ServiceOp) -> Result<serde_jso
     }
 }
 
-pub fn refresh(lua: &Runtime, supervisor: &Supervisor) -> Result<Reload, String> {
+pub fn refresh(host: &ServiceHost, lua: &Runtime) -> Result<Reload, String> {
     let outcome = lua.reload_if_changed().map_err(|error| error.to_string())?;
-    if matches!(outcome, Reload::Applied) {
+    if host.enabled() && matches!(outcome, Reload::Applied) {
         let specs = lua.services().map_err(|error| error.to_string())?;
-        supervisor
+        host.supervisor
             .reconcile(specs)
             .map_err(|error| error.to_string())?;
     }
@@ -106,7 +117,7 @@ fn persist(host: &ServiceHost, lua: &Runtime, id: &str) -> Result<(), String> {
         .spec(id)
         .map_err(|error| error.to_string())?;
     write_spec(dir, &spec)?;
-    match refresh(lua, &host.supervisor)? {
+    match refresh(host, lua)? {
         Reload::Failed(message) => Err(message),
         Reload::Same | Reload::Applied => Ok(()),
     }
@@ -156,18 +167,18 @@ pub fn notice(notice: &mancer_services::Notice) -> mancer_protocol::ServerNotice
 }
 
 pub fn pump(
+    host: &ServiceHost,
     lua: &Runtime,
-    supervisor: &Supervisor,
 ) -> Result<Vec<mancer_protocol::ServerNotice>, String> {
     let mut notices = Vec::new();
-    match refresh(lua, supervisor)? {
+    match refresh(host, lua)? {
         Reload::Failed(message) => notices.push(mancer_protocol::ServerNotice::Error {
             source: None,
             message,
         }),
         Reload::Same | Reload::Applied => {}
     }
-    while let Some(item) = supervisor.poll_notice() {
+    while let Some(item) = host.supervisor.poll_notice() {
         notices.push(notice(&item));
     }
     Ok(notices)
@@ -178,7 +189,31 @@ impl ServiceHost {
         Arc::new(Self {
             supervisor,
             config_dir,
+            enabled: AtomicBool::new(true),
+            reviews: AtomicBool::new(true),
         })
+    }
+
+    pub(crate) fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Relaxed);
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_reviews(&self, on: bool) {
+        self.reviews.store(on, Ordering::Relaxed);
+    }
+
+    pub(crate) fn reviews_enabled(&self) -> bool {
+        self.reviews.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn stop_all(&self) {
+        for status in self.supervisor.list() {
+            let _ = self.supervisor.stop(&status.id);
+        }
     }
 
     pub fn stop_session(&self, session_id: &mancer_protocol::SessionId) {
@@ -211,10 +246,22 @@ mod tests {
             .build()
             .map_err(|error| error.to_string())?;
         runtime.block_on(async {
-            let supervisor = open(&lua).map_err(|error| error.to_string())?;
+            let supervisor = open(&lua, true).map_err(|error| error.to_string())?;
             let host = ServiceHost::new(supervisor, None);
             let listed = run(&host, &lua, ServiceOp::List)?;
             assert!(listed.get("services").is_some());
+            host.set_enabled(false);
+            let started = run(
+                &host,
+                &lua,
+                ServiceOp::Start {
+                    session_id: "desk".to_string(),
+                    name: "hello".to_string(),
+                    project: "/tmp".to_string(),
+                    run: "true".to_string(),
+                },
+            );
+            assert!(started.is_err());
             Ok(())
         })
     }
