@@ -19,7 +19,7 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::Brain;
+use crate::agents::{Brain, Roster};
 use crate::bots::BotHost;
 use crate::chief::ChiefHost;
 use crate::jobs::JobHost;
@@ -31,6 +31,7 @@ pub(super) const DYNAMIC_PROMPT_BYTES: usize = 64 * 1024;
 
 pub(super) enum TurnExec {
     Agent {
+        roster: Arc<Mutex<Roster>>,
         brain: Arc<Brain>,
         agent_name: String,
         thread_id: String,
@@ -266,13 +267,15 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
 
     let outcome = match exec {
         TurnExec::Agent {
+            roster,
             brain,
             agent_name,
             thread_id,
             folder,
         } => {
+            let record_acp = matches!(brain.as_ref(), Brain::Acp { .. });
             brain.set_thread_id(&thread_id);
-            run_agent_exec(
+            let res = run_agent_exec(
                 &hub,
                 &lua,
                 &turn_runtime,
@@ -287,7 +290,11 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
                 live,
                 cancel,
             )
-            .await
+            .await;
+            if record_acp && let Ok(body) = &res {
+                crate::agents::note_completed_turn(&roster, &agent_name, &thread_id, &text, body);
+            }
+            res
         }
         TurnExec::Bot {
             bots,

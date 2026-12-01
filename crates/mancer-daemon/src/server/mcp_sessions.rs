@@ -185,10 +185,11 @@ async fn run_mcp_prompt(
             job_run: None,
             job_name: None,
             jobs: Arc::clone(&desk.jobs),
-            live: targeted.is_some() || !fresh,
+            live: true,
             reply_tx: Some(reply_tx),
             cancel,
             exec: TurnExec::Agent {
+                roster: Arc::clone(&desk.roster),
                 brain,
                 agent_name,
                 thread_id,

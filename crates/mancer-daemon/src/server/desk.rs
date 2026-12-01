@@ -315,21 +315,91 @@ async fn delete_agent_thread_async(
 
 async fn resume_value_async(name: &str, live: &agents::LiveRef) -> serde_json::Value {
     let (model, thinking, models, levels) = model_fields_async(&live.brain).await;
-    let thread = OpenedThread {
+    let (preview, updated_at, lines) = transcript_for_resume(live).await;
+    serde_json::to_value(resume_opened(
+        name,
+        &live.id,
+        &live.folder,
+        &preview,
+        &updated_at,
+        &model,
+        &thinking,
+        &models,
+        &levels,
+        lines,
+    ))
+    .unwrap_or_else(|_| serde_json::json!({}))
+}
+
+async fn transcript_for_resume(
+    live: &agents::LiveRef,
+) -> (String, String, Vec<mancer_protocol::TranscriptLine>) {
+    match &live.brain {
+        Brain::Harn(session) => match session.open_thread(Some(&live.id)).await {
+            Ok(view) => {
+                let preview = if live.preview.is_empty() {
+                    view.preview
+                } else {
+                    live.preview.clone()
+                };
+                let updated_at = if live.updated_at.is_empty() {
+                    view.updated_at
+                } else {
+                    live.updated_at.clone()
+                };
+                (preview, updated_at, map_harn_lines(&view.lines))
+            }
+            Err(_) => (live.preview.clone(), live.updated_at.clone(), Vec::new()),
+        },
+        Brain::Acp { .. } => (
+            live.preview.clone(),
+            live.updated_at.clone(),
+            live.lines.clone(),
+        ),
+    }
+}
+
+fn map_harn_lines(lines: &[harn::runtime::ThreadLine]) -> Vec<mancer_protocol::TranscriptLine> {
+    lines
+        .iter()
+        .map(|line| mancer_protocol::TranscriptLine {
+            role: match line.kind {
+                harn::runtime::LineKind::User => mancer_protocol::LineRole::User,
+                harn::runtime::LineKind::Assistant => mancer_protocol::LineRole::Assistant,
+                harn::runtime::LineKind::Thinking => mancer_protocol::LineRole::Thinking,
+                harn::runtime::LineKind::Tool => mancer_protocol::LineRole::Tool,
+            },
+            text: line.text.clone(),
+        })
+        .collect()
+}
+
+fn resume_opened(
+    name: &str,
+    id: &str,
+    folder: &str,
+    preview: &str,
+    updated_at: &str,
+    model: &str,
+    thinking: &str,
+    models: &[String],
+    levels: &[String],
+    lines: Vec<mancer_protocol::TranscriptLine>,
+) -> OpenedThread {
+    OpenedThread {
         target: TurnSource::Agent {
             agent: name.to_string(),
-            thread_id: live.id.clone(),
+            thread_id: id.to_string(),
         },
-        folder: (!live.folder.is_empty()).then(|| live.folder.clone()),
-        title: shown_preview(&live.preview),
-        updated_at: live.updated_at.clone(),
-        model,
-        thinking,
-        levels,
-        models,
-        lines: Vec::new(),
-    };
-    serde_json::to_value(&thread).unwrap_or_else(|_| serde_json::json!({}))
+        folder: (!folder.is_empty()).then(|| folder.to_string()),
+        title: shown_preview(preview),
+        updated_at: updated_at.to_string(),
+        model: model.to_string(),
+        thinking: thinking.to_string(),
+        levels: levels.to_vec(),
+        models: models.to_vec(),
+        lines,
+    }
 }
 
 async fn create_value_async(
@@ -759,5 +829,85 @@ pub(super) fn shown_preview(preview: &str) -> String {
         "New thread".to_string()
     } else {
         preview
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harn::runtime::{LineKind, ThreadLine};
+    use mancer_protocol::{LineRole, TranscriptLine};
+
+    use super::*;
+
+    #[test]
+    fn resume_opened_keeps_harn_lines_from_a_delegated_turn() {
+        let lines = map_harn_lines(&[
+            ThreadLine {
+                kind: LineKind::User,
+                text: "Hi What can I help you with?".to_string(),
+            },
+            ThreadLine {
+                kind: LineKind::Thinking,
+                text: "Reply to the greeting.".to_string(),
+            },
+            ThreadLine {
+                kind: LineKind::Assistant,
+                text: "Hi! What can I help you with?".to_string(),
+            },
+            ThreadLine {
+                kind: LineKind::Tool,
+                text: "sessions_list".to_string(),
+            },
+        ]);
+        let opened = resume_opened(
+            "harn",
+            "18ed40ab850becdc4",
+            "/home/nick/Projects/root/projects",
+            "",
+            "2026-12-01T22:04:37Z",
+            "openai:gpt-6-luna",
+            "low",
+            &["openai:gpt-6-luna".to_string()],
+            &["low".to_string()],
+            lines,
+        );
+        assert_eq!(opened.title, "New thread");
+        assert_eq!(opened.lines.len(), 4);
+        assert_eq!(opened.lines[0].role, LineRole::User);
+        assert_eq!(opened.lines[0].text, "Hi What can I help you with?");
+        assert_eq!(opened.lines[1].role, LineRole::Thinking);
+        assert_eq!(opened.lines[2].role, LineRole::Assistant);
+        assert_eq!(opened.lines[2].text, "Hi! What can I help you with?");
+        assert_eq!(opened.lines[3].role, LineRole::Tool);
+    }
+
+    #[test]
+    fn resume_opened_keeps_cached_acp_lines() {
+        let opened = resume_opened(
+            "cursor",
+            "thread-1",
+            "/tmp/project",
+            "A Friendly Hello",
+            "2026-12-01T22:04:37Z",
+            "gpt-6-luna",
+            "low",
+            &[],
+            &[],
+            vec![
+                TranscriptLine {
+                    role: LineRole::User,
+                    text: "hi".to_string(),
+                },
+                TranscriptLine {
+                    role: LineRole::Assistant,
+                    text: "Hello.".to_string(),
+                },
+            ],
+        );
+        assert_eq!(opened.title, "A Friendly Hello");
+        assert_eq!(opened.target.thread_id(), "thread-1");
+        assert_eq!(opened.lines.len(), 2);
+        assert_eq!(opened.lines[1].text, "Hello.");
+        assert_eq!(opened.folder.as_deref(), Some("/tmp/project"));
     }
 }

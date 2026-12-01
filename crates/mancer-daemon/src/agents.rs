@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use harn::runtime::Session;
 use mancer_acp::{AgentHandle, McpCommand, PermissionAsk};
 use mancer_lua::AgentSpec;
-use mancer_protocol::{Decision, agent_name_from_program, cap};
+use mancer_protocol::{Decision, LineRole, TranscriptLine, agent_name_from_program, cap};
 
 pub(crate) enum Brain {
     Acp {
@@ -31,12 +31,17 @@ pub(crate) type Decide = Arc<dyn Fn(&str, &str, &Path, PermissionAsk) -> Decisio
 
 const MAX_LIVE_THREADS: usize = 16;
 
+const MAX_STORED_LINES: usize = 200;
+const MAX_STORED_LINE_CHARS: usize = 8_000;
+const MAX_STORED_BYTES: usize = 256 * 1024;
+
 struct LiveThread {
     id: String,
     brain: Arc<Brain>,
     preview: String,
     updated_at: String,
     folder: String,
+    lines: Vec<TranscriptLine>,
 }
 
 struct Entry {
@@ -51,6 +56,7 @@ pub(crate) struct LiveRef {
     pub preview: String,
     pub updated_at: String,
     pub folder: String,
+    pub lines: Vec<TranscriptLine>,
 }
 
 pub(crate) enum Attach {
@@ -403,6 +409,7 @@ pub(crate) async fn attach(
                     preview: live.preview.clone(),
                     updated_at: live.updated_at.clone(),
                     folder: live.folder.clone(),
+                    lines: live.lines.clone(),
                 })
         };
         return match live {
@@ -492,8 +499,82 @@ pub(crate) fn store_thread(
             updated_at.to_string()
         },
         folder: folder.display().to_string(),
+        lines: Vec::new(),
     });
     Ok(())
+}
+
+/// Stores one finished ACP turn on the live thread.
+///
+/// The next resume reads these lines. Harn threads load their own transcript.
+pub(crate) fn note_completed_turn(
+    roster: &Mutex<Roster>,
+    name: &str,
+    id: &str,
+    user: &str,
+    assistant: &str,
+) {
+    let mut roster = lock(roster);
+    let Some(entry) = roster
+        .entries
+        .iter_mut()
+        .find(|entry| entry.spec.name == name)
+    else {
+        return;
+    };
+    let Some(live) = entry.threads.iter_mut().find(|live| live.id == id) else {
+        return;
+    };
+    push_completed_turn(
+        &mut live.lines,
+        &mut live.preview,
+        &mut live.updated_at,
+        user,
+        assistant,
+    );
+}
+
+fn push_completed_turn(
+    lines: &mut Vec<TranscriptLine>,
+    preview: &mut String,
+    updated_at: &mut String,
+    user: &str,
+    assistant: &str,
+) {
+    let user = clip_chars(user.trim(), MAX_STORED_LINE_CHARS);
+    let assistant = clip_chars(assistant.trim(), MAX_STORED_LINE_CHARS);
+    if !user.is_empty() {
+        lines.push(TranscriptLine {
+            role: LineRole::User,
+            text: user.clone(),
+        });
+    }
+    if !assistant.is_empty() {
+        lines.push(TranscriptLine {
+            role: LineRole::Assistant,
+            text: assistant,
+        });
+    }
+    trim_stored_lines(lines);
+    if preview.is_empty() && !user.is_empty() {
+        *preview = clip_chars(&user, 200);
+    }
+    *updated_at = utc_stamp();
+}
+
+fn trim_stored_lines(lines: &mut Vec<TranscriptLine>) {
+    while lines.len() > MAX_STORED_LINES {
+        lines.remove(0);
+    }
+    let mut bytes: usize = lines.iter().map(|line| line.text.len()).sum();
+    while bytes > MAX_STORED_BYTES && lines.len() > 1 {
+        let removed = lines.remove(0);
+        bytes = bytes.saturating_sub(removed.text.len());
+    }
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
 }
 
 pub(crate) fn take_thread(
@@ -1634,5 +1715,50 @@ mod tests {
     fn a_quote_in_an_argument_stays_inside_the_lua_string() {
         let text = render_catalog(&[spec("harn", &["harn", "a\"b\\c"])]);
         assert!(text.contains(r#""a\"b\\c""#), "{text}");
+    }
+
+    #[test]
+    fn a_completed_turn_is_kept_for_the_next_resume() {
+        let mut lines = Vec::new();
+        let mut preview = String::new();
+        let mut updated_at = String::new();
+        push_completed_turn(
+            &mut lines,
+            &mut preview,
+            &mut updated_at,
+            "Hi What can I help you with?",
+            "Hi! What can I help you with?",
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].role, LineRole::User);
+        assert_eq!(lines[0].text, "Hi What can I help you with?");
+        assert_eq!(lines[1].role, LineRole::Assistant);
+        assert_eq!(preview, "Hi What can I help you with?");
+        assert!(!updated_at.is_empty());
+
+        let kept_preview = preview.clone();
+        push_completed_turn(&mut lines, &mut preview, &mut updated_at, "second", "reply");
+        assert_eq!(lines.len(), 4);
+        assert_eq!(preview, kept_preview);
+
+        let mut bulky = Vec::new();
+        let mut bulky_preview = String::new();
+        let mut bulky_updated = String::new();
+        let wide = "x".repeat(MAX_STORED_LINE_CHARS);
+        for _ in 0..MAX_STORED_LINES {
+            push_completed_turn(
+                &mut bulky,
+                &mut bulky_preview,
+                &mut bulky_updated,
+                &wide,
+                &wide,
+            );
+        }
+        assert!(bulky.len() <= MAX_STORED_LINES);
+        assert!(bulky.iter().map(|line| line.text.len()).sum::<usize>() <= MAX_STORED_BYTES);
+        assert_eq!(
+            bulky.last().map(|line| line.role),
+            Some(LineRole::Assistant)
+        );
     }
 }

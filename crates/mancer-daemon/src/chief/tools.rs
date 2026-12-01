@@ -173,16 +173,52 @@ struct ReadSnapshot {
     result: Value,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct DelegateKey {
+    prompt: String,
+    thread_id: Option<String>,
+    worktree: bool,
+}
+
+struct CompletedDelegation {
+    key: DelegateKey,
+    result: Value,
+}
+
+const MAX_TRACKED_DELEGATIONS: usize = 32;
+
 /// Per-turn guard that stops unchanged repeated read calls by closing tools
 /// for the next model round (`superglue::chat::tool_loop::tool_round_closes`).
+///
+/// Completed `sessions_delegate` calls stay for the whole turn. A later read
+/// can still see a thread the first delegation created.
 #[derive(Default)]
 struct ReadLoopGuard {
     snapshots: Vec<ReadSnapshot>,
+    delegations: Vec<CompletedDelegation>,
 }
 
 impl ReadLoopGuard {
     fn clear(&mut self) {
         self.snapshots.clear();
+    }
+
+    fn cached_delegation(&self, key: &DelegateKey) -> Option<Value> {
+        self.delegations
+            .iter()
+            .find(|row| row.key == *key)
+            .map(|row| row.result.clone())
+    }
+
+    fn remember_delegation(&mut self, key: DelegateKey, result: Value) {
+        if let Some(existing) = self.delegations.iter_mut().find(|row| row.key == key) {
+            existing.result = result;
+            return;
+        }
+        if self.delegations.len() >= MAX_TRACKED_DELEGATIONS {
+            self.delegations.remove(0);
+        }
+        self.delegations.push(CompletedDelegation { key, result });
     }
 
     /// Returns `true` when the exact `(kind, args)` call already returned the
@@ -218,6 +254,16 @@ fn repeated_read_response(tool: &str, result: Value) -> Value {
         "tool": tool,
         "result": result,
         "message": "This read tool already returned this exact result in this turn. Answer using the result above without calling tools again.",
+    })
+}
+
+fn repeated_delegate_response(result: Value) -> Value {
+    json!({
+        "repeated": true,
+        "close_tools": true,
+        "tool": "sessions_delegate",
+        "result": result,
+        "message": "This delegation already ran in this turn. Answer using the result above without calling tools again.",
     })
 }
 
@@ -330,7 +376,7 @@ impl Tool for ChiefTool {
                 ),
             )
             .with_description(
-                "Delegate a prompt to a coding agent session. Pass thread_id to continue that thread. Omit thread_id to open a new thread.",
+                "Delegate a prompt to a coding agent session. Pass thread_id to continue that thread. Omit thread_id to open a new thread. Call this once for each delegation. Do not repeat the same delegation in one turn.",
             ),
             ChiefToolKind::AutomationsList => {
                 ToolSpec::new("automations_list", tool_schema(vec![], &[]))
@@ -426,6 +472,16 @@ impl Tool for ChiefTool {
         Self: 'async_trait,
     {
         Box::pin(async move {
+            if self.kind == ChiefToolKind::SessionsDelegate
+                && let Ok(key) = delegate_key(&arguments)
+                && let Some(result) = self
+                    .reads
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .cached_delegation(&key)
+            {
+                return Ok(repeated_delegate_response(result));
+            }
             let outcome = match self.kind {
                 ChiefToolKind::BotsList => exec_bots_list(&self.ctx).await,
                 ChiefToolKind::BotsStatus => exec_bots_status(&self.ctx, &arguments).await,
@@ -462,6 +518,11 @@ impl Tool for ChiefTool {
                 ToolInvokeError::handler(msg, Some("chief_tool_error".to_owned()))
             })?;
             let mut guard = self.reads.lock().unwrap_or_else(|p| p.into_inner());
+            if self.kind == ChiefToolKind::SessionsDelegate
+                && let Ok(key) = delegate_key(&arguments)
+            {
+                guard.remember_delegation(key, value.clone());
+            }
             if !self.kind.is_read_only() {
                 guard.clear();
                 return Ok(value);
@@ -640,7 +701,7 @@ async fn exec_bots_pause(ctx: &ChiefToolContext, args: &Value) -> Result<Value, 
     serde_json::to_value(res?).map_err(|err| err.to_string())
 }
 
-async fn exec_sessions_delegate(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+fn delegate_key(args: &Value) -> Result<DelegateKey, String> {
     let prompt = req_body(args, "prompt")?;
     let thread_id = match args.get("thread_id") {
         None | Some(Value::Null) => None,
@@ -657,6 +718,18 @@ async fn exec_sessions_delegate(ctx: &ChiefToolContext, args: &Value) -> Result<
     if thread_id.is_some() && worktree {
         return Err("worktree applies only to a new thread".to_string());
     }
+    Ok(DelegateKey {
+        prompt,
+        thread_id,
+        worktree,
+    })
+}
+
+async fn exec_sessions_delegate(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let key = delegate_key(args)?;
+    let prompt = key.prompt;
+    let thread_id = key.thread_id;
+    let worktree = key.worktree;
     require_chief_approval(
         ctx,
         "chief.sessions.delegate",
@@ -922,7 +995,17 @@ mod tests {
     }
 
     async fn test_context(dir: &Path) -> Result<ChiefToolContext, Box<dyn std::error::Error>> {
-        let lua = Arc::new(Runtime::open(None, Arc::new(InMemoryStore::default()))?);
+        test_context_in(dir, None).await
+    }
+
+    async fn test_context_in(
+        dir: &Path,
+        config_dir: Option<&Path>,
+    ) -> Result<ChiefToolContext, Box<dyn std::error::Error>> {
+        let lua = Arc::new(Runtime::open(
+            config_dir.map(Path::to_path_buf),
+            Arc::new(InMemoryStore::default()),
+        )?);
         let hub = Arc::new(Hub::new(dir.to_path_buf(), Arc::new(Titles::open(None))));
         let settings = Settings::new(dir.to_path_buf(), dir.join("mancer.sock"))
             .with_config_dir(Some(dir.to_path_buf()));
@@ -1131,5 +1214,110 @@ mod tests {
             &json!({}),
             &json!({ "threads": [] })
         ));
+    }
+
+    struct CountingDesk {
+        prompts: Mutex<Vec<Value>>,
+    }
+
+    impl SessionDesk for CountingDesk {
+        fn list_threads(&self) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(json!({ "threads": [] })) })
+        }
+
+        fn open_thread(&self, _id: Option<String>) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn prompt<'a>(
+            &'a self,
+            text: &'a str,
+            fresh: bool,
+            worktree: bool,
+            thread_id: Option<&'a str>,
+        ) -> BoxDeskFuture<'a, Result<Value, String>> {
+            let mut prompts = self.prompts.lock().unwrap_or_else(|p| p.into_inner());
+            prompts.push(json!({
+                "text": text,
+                "fresh": fresh,
+                "worktree": worktree,
+                "thread_id": thread_id,
+            }));
+            let id = format!("t{}", prompts.len());
+            Box::pin(async move { Ok(json!({ "thread": id, "text": "ok" })) })
+        }
+
+        fn notify_review(&self, _id: &str) {}
+
+        fn ask_permission(&self, _ask: mancer_acp::PermissionAsk) -> BoxDeskFuture<'_, Decision> {
+            Box::pin(async { Decision::Allow })
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_sessions_delegate_runs_once_and_a_different_prompt_runs_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        std::fs::write(
+            tmp.path().join("config.lua"),
+            "mancer.permissions({ preset = \"trusting\" })\n",
+        )?;
+        let desk = Arc::new(CountingDesk {
+            prompts: Mutex::new(Vec::new()),
+        });
+        let mut ctx = test_context_in(tmp.path(), Some(tmp.path())).await?;
+        ctx.sessions = Arc::clone(&desk) as Arc<dyn SessionDesk>;
+        let registry = ToolRegistry::new();
+        register_chief_tools(&registry, None, ctx).await?;
+
+        let first = registry
+            .invoke(
+                "sessions_delegate",
+                json!({ "prompt": "Hi What can I help you with?" }),
+            )
+            .await?;
+        assert_eq!(first["thread"], json!("t1"));
+        assert!(first.get("close_tools").is_none());
+
+        let listed = registry.invoke("sessions_list", json!({})).await?;
+        assert_eq!(listed, json!({ "threads": [] }));
+        assert!(listed.get("close_tools").is_none());
+
+        let repeat = registry
+            .invoke(
+                "sessions_delegate",
+                json!({ "prompt": "Hi What can I help you with?" }),
+            )
+            .await?;
+        assert_eq!(repeat["repeated"], json!(true));
+        assert_eq!(repeat["close_tools"], json!(true));
+        assert_eq!(repeat["tool"], json!("sessions_delegate"));
+        assert_eq!(repeat["result"]["thread"], json!("t1"));
+
+        let continued = registry
+            .invoke(
+                "sessions_delegate",
+                json!({
+                    "prompt": "Hi What can I help you with?",
+                    "thread_id": "t1"
+                }),
+            )
+            .await?;
+        assert_eq!(continued["thread"], json!("t2"));
+        assert!(continued.get("close_tools").is_none());
+
+        let other = registry
+            .invoke("sessions_delegate", json!({ "prompt": "A different task" }))
+            .await?;
+        assert_eq!(other["thread"], json!("t3"));
+        assert!(other.get("close_tools").is_none());
+
+        let prompts = desk.prompts.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(prompts.len(), 3);
+        assert_eq!(prompts[0]["fresh"], json!(true));
+        assert_eq!(prompts[1]["fresh"], json!(false));
+        assert_eq!(prompts[1]["thread_id"], json!("t1"));
+        assert_eq!(prompts[2]["text"], json!("A different task"));
+        Ok(())
     }
 }

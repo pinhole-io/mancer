@@ -252,6 +252,7 @@ async fn launch_queued_job_async(parts: SharedParts, ask: crate::jobs::JobAsk) {
             reply_tx: None,
             cancel,
             exec: TurnExec::Agent {
+                roster: Arc::clone(&parts.roster),
                 brain,
                 agent_name,
                 thread_id,
@@ -885,6 +886,7 @@ fn dispatch_prompt(
                     }
                 };
                 TurnExec::Agent {
+                    roster: Arc::clone(&shared.roster),
                     brain,
                     agent_name: name,
                     thread_id: thread_id.clone(),
