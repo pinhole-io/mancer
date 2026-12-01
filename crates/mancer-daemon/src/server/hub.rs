@@ -290,6 +290,16 @@ impl Hub {
         std::mem::take(&mut *lock(&self.bus))
     }
 
+    pub(crate) fn send_notice_to_conn(&self, conn_id: ConnId, notice: ServerNotice) {
+        let Some(frame) = encode_event(&notice).ok().and_then(pack_frame) else {
+            return;
+        };
+        let conns = lock(&self.connections);
+        if let Some(entry) = conns.get(&conn_id) {
+            let _ = entry.tx.try_send(frame);
+        }
+    }
+
     pub(crate) fn send_event(&self, notice: ServerNotice) {
         let Some(frame) = encode_event(&notice).ok().and_then(pack_frame) else {
             return;

@@ -327,11 +327,20 @@ pub(crate) async fn evaluate_approval_async(
     folder: &Path,
     spec: ApprovalSpec,
 ) -> Decision {
-    if let Ok(Reload::Failed(message)) = lua.reload_if_changed() {
-        hub.send_event(ServerNotice::Error {
-            source: spec.source.as_turn_source(),
-            message: cap(&message),
-        });
+    match lua.reload_if_changed() {
+        Ok(Reload::Failed(message)) => {
+            hub.send_event(ServerNotice::Error {
+                source: spec.source.as_turn_source(),
+                message: cap(&message),
+            });
+            hub.send_event(crate::server::lua_config_event(vec![message]));
+        }
+        Ok(Reload::Applied) => {
+            if let Ok(issues) = lua.config_issues() {
+                hub.send_event(crate::server::lua_config_event(issues));
+            }
+        }
+        Ok(Reload::Same) | Err(_) => {}
     }
     if spec_exceeds_frame(&spec) {
         return Decision::Deny;

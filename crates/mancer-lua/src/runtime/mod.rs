@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -223,12 +224,31 @@ pub struct Runtime {
     thread: Mutex<Option<JoinHandle<()>>>,
     config_dir: Option<PathBuf>,
     memory: Arc<dyn MemoryStore>,
+    resilient: bool,
 }
 
 impl Runtime {
     pub fn open(
         config_dir: Option<PathBuf>,
         memory: Arc<dyn MemoryStore>,
+    ) -> Result<Self, LuaError> {
+        Self::start(config_dir, memory, false)
+    }
+
+    /// Load every config file that parses. A broken file is skipped.
+    ///
+    /// Missing permissions fall back to the balanced preset.
+    pub fn open_resilient(
+        config_dir: Option<PathBuf>,
+        memory: Arc<dyn MemoryStore>,
+    ) -> Result<Self, LuaError> {
+        Self::start(config_dir, memory, true)
+    }
+
+    fn start(
+        config_dir: Option<PathBuf>,
+        memory: Arc<dyn MemoryStore>,
+        resilient: bool,
     ) -> Result<Self, LuaError> {
         let (tx, rx) = mpsc::channel();
         let ready_tx = tx.clone();
@@ -237,7 +257,7 @@ impl Runtime {
         let kept_memory = Arc::clone(&memory);
         let thread = std::thread::Builder::new()
             .name("mancer-lua".to_string())
-            .spawn(move || thread_main(rx, config_dir, memory))
+            .spawn(move || thread_main(rx, config_dir, memory, resilient))
             .map_err(|source| LuaError::Io {
                 path: PathBuf::from("mancer-lua"),
                 source,
@@ -247,9 +267,32 @@ impl Runtime {
             thread: Mutex::new(Some(thread)),
             config_dir: kept_dir,
             memory: kept_memory,
+            resilient,
         };
         runtime.call(JobKind::Ping)?;
         Ok(runtime)
+    }
+
+    pub fn diagnostics(&self) -> Result<Vec<String>, LuaError> {
+        match self.call(JobKind::Diagnostics)? {
+            JobReply::Diagnostics(issues) => Ok(issues),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub async fn diagnostics_async(&self) -> Result<Vec<String>, LuaError> {
+        match self.call_async(JobKind::Diagnostics).await? {
+            JobReply::Diagnostics(issues) => Ok(issues),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    /// Issues the desk should show. This stays on the last failed edit.
+    pub fn config_issues(&self) -> Result<Vec<String>, LuaError> {
+        match self.call(JobKind::ConfigIssues)? {
+            JobReply::ConfigIssues(issues) => Ok(issues),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
     }
 
     pub fn reload_if_changed(&self) -> Result<Reload, LuaError> {
@@ -687,9 +730,10 @@ impl Runtime {
         let (tx, rx) = mpsc::channel();
         let config_dir = self.config_dir.clone();
         let memory = Arc::clone(&self.memory);
+        let resilient = self.resilient;
         let thread = std::thread::Builder::new()
             .name("mancer-lua".to_string())
-            .spawn(move || thread_main(rx, config_dir, memory))
+            .spawn(move || thread_main(rx, config_dir, memory, resilient))
             .map_err(|source| LuaError::Io {
                 path: PathBuf::from("mancer-lua"),
                 source,
@@ -740,6 +784,8 @@ enum JobKind {
     },
     Chief,
     Bots,
+    Diagnostics,
+    ConfigIssues,
 }
 
 enum JobReply {
@@ -758,6 +804,8 @@ enum JobReply {
     Fire(FireReport),
     Chief(ChiefSpec),
     Bots(Vec<BotSpec>),
+    Diagnostics(Vec<String>),
+    ConfigIssues(Vec<String>),
 }
 
 enum ReplyTx {
@@ -787,6 +835,9 @@ struct Engine {
     config_dir: Option<PathBuf>,
     memory: Arc<dyn MemoryStore>,
     loaded: Loaded,
+    last_failed_files: Option<Vec<(PathBuf, String)>>,
+    seen_read_failed: BTreeSet<PathBuf>,
+    reported: Vec<String>,
 }
 
 struct Loaded {
@@ -801,10 +852,18 @@ struct Loaded {
     bots: Vec<BotSpec>,
     budgets: HookBudget,
     files: Vec<(PathBuf, String)>,
+    issues: Vec<String>,
+    valid_paths: BTreeSet<PathBuf>,
+    failed_paths: BTreeSet<PathBuf>,
 }
 
-fn thread_main(rx: Receiver<Job>, config_dir: Option<PathBuf>, memory: Arc<dyn MemoryStore>) {
-    let loaded = match Loaded::open(config_dir.as_deref(), Arc::clone(&memory)) {
+fn thread_main(
+    rx: Receiver<Job>,
+    config_dir: Option<PathBuf>,
+    memory: Arc<dyn MemoryStore>,
+    resilient: bool,
+) {
+    let loaded = match Loaded::open(config_dir.as_deref(), Arc::clone(&memory), resilient) {
         Ok(loaded) => loaded,
         Err(error) => {
             while let Ok(job) = rx.recv() {
@@ -813,10 +872,15 @@ fn thread_main(rx: Receiver<Job>, config_dir: Option<PathBuf>, memory: Arc<dyn M
             return;
         }
     };
+    let seen_read_failed = read_failures(&loaded);
+    let reported = loaded.issues.clone();
     let mut engine = Engine {
         config_dir,
         memory,
         loaded,
+        last_failed_files: None,
+        seen_read_failed,
+        reported,
     };
     while let Ok(job) = rx.recv() {
         let reply = engine.handle(job.kind);
@@ -833,6 +897,8 @@ impl Engine {
             JobKind::Jobs => Ok(JobReply::Jobs(self.loaded.jobs.clone())),
             JobKind::Chief => Ok(JobReply::Chief(self.loaded.chief.clone())),
             JobKind::Bots => Ok(JobReply::Bots(self.loaded.bots.clone())),
+            JobKind::Diagnostics => Ok(JobReply::Diagnostics(self.loaded.issues.clone())),
+            JobKind::ConfigIssues => Ok(JobReply::ConfigIssues(self.reported.clone())),
             JobKind::Fire {
                 name,
                 event,
@@ -887,49 +953,277 @@ impl Engine {
     }
 
     fn reload(&mut self) -> Reload {
-        let files = match load::read_files(self.config_dir.as_deref()) {
-            Ok(files) => files,
-            Err(error) => return Reload::Failed(error.to_string()),
-        };
-        if files == self.loaded.files {
+        let batch = load::read_files_lenient(self.config_dir.as_deref());
+        let unchanged = batch.failed == self.seen_read_failed
+            && if let Some(failed) = &self.last_failed_files {
+                failed == &batch.files
+            } else {
+                batch.files == self.loaded.files
+            };
+        if unchanged {
             return Reload::Same;
         }
-        match Loaded::open(self.config_dir.as_deref(), Arc::clone(&self.memory)) {
+        match Loaded::open(self.config_dir.as_deref(), Arc::clone(&self.memory), true) {
             Ok(loaded) => {
-                self.loaded = loaded;
-                Reload::Applied
+                let regressed = self
+                    .loaded
+                    .valid_paths
+                    .iter()
+                    .any(|path| loaded.failed_paths.contains(path));
+                self.seen_read_failed = batch.failed;
+                if regressed {
+                    self.last_failed_files = Some(batch.files);
+                    let message = if loaded.issues.is_empty() {
+                        "lua config failed".to_string()
+                    } else {
+                        loaded.issues.join("\n")
+                    };
+                    self.reported = issue_lines(&message);
+                    Reload::Failed(message)
+                } else {
+                    self.reported = loaded.issues.clone();
+                    self.loaded = loaded;
+                    self.last_failed_files = None;
+                    Reload::Applied
+                }
             }
-            Err(error) => Reload::Failed(error.to_string()),
+            Err(error) => {
+                let message = error.to_string();
+                self.reported = issue_lines(&message);
+                Reload::Failed(message)
+            }
+        }
+    }
+}
+
+fn issue_lines(message: &str) -> Vec<String> {
+    let lines: Vec<String> = message
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if lines.is_empty() {
+        vec!["lua config failed".to_string()]
+    } else {
+        lines
+    }
+}
+
+fn read_failures(loaded: &Loaded) -> BTreeSet<PathBuf> {
+    loaded
+        .failed_paths
+        .iter()
+        .filter(|path| !loaded.files.iter().any(|(file, _)| file == *path))
+        .cloned()
+        .collect()
+}
+
+struct LoadSlots {
+    permissions: Arc<Mutex<Permissions>>,
+    agents: Arc<Mutex<Vec<AgentSpec>>>,
+    services: Arc<Mutex<Vec<Spec>>>,
+    jobs: Arc<Mutex<Vec<JobSpec>>>,
+    chief: Arc<Mutex<ChiefSpec>>,
+    bots: Arc<Mutex<Vec<BotSpec>>>,
+    budgets: Arc<Mutex<HookBudget>>,
+}
+
+struct SlotSnap {
+    permissions: Permissions,
+    agents: Vec<AgentSpec>,
+    services: Vec<Spec>,
+    jobs: Vec<JobSpec>,
+    chief: ChiefSpec,
+    bots: Vec<BotSpec>,
+    budgets: HookBudget,
+    job_names: Vec<String>,
+}
+
+impl LoadSlots {
+    fn snap(&self, lua: &Lua) -> Result<SlotSnap, LuaError> {
+        Ok(SlotSnap {
+            permissions: self
+                .permissions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone(),
+            agents: self
+                .agents
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone(),
+            services: self
+                .services
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone(),
+            jobs: self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone(),
+            chief: self
+                .chief
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone(),
+            bots: self
+                .bots
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone(),
+            budgets: *self
+                .budgets
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+            job_names: job_names(lua)?,
+        })
+    }
+
+    fn restore(&self, lua: &Lua, snap: &SlotSnap) -> Result<(), LuaError> {
+        *self
+            .permissions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = snap.permissions.clone();
+        *self
+            .agents
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = snap.agents.clone();
+        *self
+            .services
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = snap.services.clone();
+        *self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = snap.jobs.clone();
+        *self
+            .chief
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = snap.chief.clone();
+        *self
+            .bots
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = snap.bots.clone();
+        *self
+            .budgets
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = snap.budgets;
+        let funcs: Table = lua
+            .named_registry_value("mancer_job_fns")
+            .map_err(lua_message)?;
+        let mut current = Vec::new();
+        for pair in funcs.pairs::<String, Value>() {
+            let (key, _) = pair.map_err(lua_message)?;
+            current.push(key);
+        }
+        for key in current {
+            if !snap.job_names.iter().any(|name| name == &key) {
+                funcs.set(key, Value::Nil).map_err(lua_message)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn job_names(lua: &Lua) -> Result<Vec<String>, LuaError> {
+    let funcs: Table = lua
+        .named_registry_value("mancer_job_fns")
+        .map_err(lua_message)?;
+    let mut names = Vec::new();
+    for pair in funcs.pairs::<String, Value>() {
+        let (key, _) = pair.map_err(lua_message)?;
+        names.push(key);
+    }
+    Ok(names)
+}
+
+struct FileLedger {
+    issues: Vec<String>,
+    valid_paths: BTreeSet<PathBuf>,
+    failed_paths: BTreeSet<PathBuf>,
+}
+
+fn keep_file(
+    lenient: bool,
+    path: &Path,
+    snap: &SlotSnap,
+    lua: &Lua,
+    slots: &LoadSlots,
+    result: Result<(), LuaError>,
+    ledger: &mut FileLedger,
+) -> Result<(), LuaError> {
+    match result {
+        Ok(()) => {
+            ledger.valid_paths.insert(path.to_path_buf());
+            Ok(())
+        }
+        Err(error) => {
+            slots.restore(lua, snap)?;
+            ledger.failed_paths.insert(path.to_path_buf());
+            let issue = format!("{}: {error}", path.display());
+            if lenient {
+                ledger.issues.push(issue);
+                Ok(())
+            } else {
+                Err(LuaError::Message(issue))
+            }
         }
     }
 }
 
 impl Loaded {
-    fn open(config_dir: Option<&Path>, memory: Arc<dyn MemoryStore>) -> Result<Self, LuaError> {
-        let files = load::read_files(config_dir)?;
+    fn open(
+        config_dir: Option<&Path>,
+        memory: Arc<dyn MemoryStore>,
+        lenient: bool,
+    ) -> Result<Self, LuaError> {
+        let (files, mut ledger) = if lenient {
+            let batch = load::read_files_lenient(config_dir);
+            (
+                batch.files,
+                FileLedger {
+                    issues: batch.issues,
+                    valid_paths: BTreeSet::new(),
+                    failed_paths: batch.failed,
+                },
+            )
+        } else {
+            (
+                load::read_files(config_dir)?,
+                FileLedger {
+                    issues: Vec::new(),
+                    valid_paths: BTreeSet::new(),
+                    failed_paths: BTreeSet::new(),
+                },
+            )
+        };
         let libs = StdLib::COROUTINE | StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH;
         let lua = Lua::new_with(libs, LuaOptions::default()).map_err(lua_message)?;
         let budget = Arc::new(Mutex::new(None));
         let active_session = Arc::new(Mutex::new(String::new()));
-        let permissions_slot = Arc::new(Mutex::new(Permissions::empty()));
-        let agents_slot: Arc<Mutex<Vec<AgentSpec>>> = Arc::new(Mutex::new(Vec::new()));
-        let services_slot: Arc<Mutex<Vec<Spec>>> = Arc::new(Mutex::new(Vec::new()));
-        let jobs_slot: Arc<Mutex<Vec<JobSpec>>> = Arc::new(Mutex::new(Vec::new()));
-        let chief_slot = Arc::new(Mutex::new(ChiefSpec::default()));
-        let bots_slot: Arc<Mutex<Vec<BotSpec>>> = Arc::new(Mutex::new(Vec::new()));
-        let budgets_slot = Arc::new(Mutex::new(HookBudget::default()));
+        let slots = LoadSlots {
+            permissions: Arc::new(Mutex::new(Permissions::empty())),
+            agents: Arc::new(Mutex::new(Vec::new())),
+            services: Arc::new(Mutex::new(Vec::new())),
+            jobs: Arc::new(Mutex::new(Vec::new())),
+            chief: Arc::new(Mutex::new(ChiefSpec::default())),
+            bots: Arc::new(Mutex::new(Vec::new())),
+            budgets: Arc::new(Mutex::new(HookBudget::default())),
+        };
         host::install_host(
             &lua,
             Arc::clone(&memory),
             Arc::clone(&active_session),
             host::HostSlots {
-                permissions: Arc::clone(&permissions_slot),
-                agents: Arc::clone(&agents_slot),
-                services: Arc::clone(&services_slot),
-                jobs: Arc::clone(&jobs_slot),
-                chief: Arc::clone(&chief_slot),
-                bots: Arc::clone(&bots_slot),
-                budgets: Arc::clone(&budgets_slot),
+                permissions: Arc::clone(&slots.permissions),
+                agents: Arc::clone(&slots.agents),
+                services: Arc::clone(&slots.services),
+                jobs: Arc::clone(&slots.jobs),
+                chief: Arc::clone(&slots.chief),
+                bots: Arc::clone(&slots.bots),
+                budgets: Arc::clone(&slots.budgets),
                 kv_path: config_dir.map(|dir| dir.join("lua_kv.json")),
             },
             Arc::clone(&budget),
@@ -937,49 +1231,88 @@ impl Loaded {
         let catalog = config_dir.map(|dir| dir.join("agents.lua"));
         let config = files.iter().find(|(path, _)| path.ends_with("config.lua"));
         if let Some((path, text)) = config {
-            lua.load(text)
+            let snap = slots.snap(&lua)?;
+            let result = lua
+                .load(text)
                 .set_name(path.display().to_string())
                 .exec()
-                .map_err(lua_message)?;
+                .map_err(lua_message);
+            keep_file(lenient, path, &snap, &lua, &slots, result, &mut ledger)?;
         }
-        if let Some(path) = catalog.as_ref().filter(|path| path.is_file()) {
-            let text = files
+        if let Some(path) = catalog.as_ref().filter(|path| path.is_file())
+            && let Some(text) = files
                 .iter()
                 .find(|(candidate, _)| candidate == path)
-                .map(|(_, text)| text.as_str());
-            if let Some(text) = text {
-                *agents_slot
+                .map(|(_, text)| text.as_str())
+        {
+            let snap = slots.snap(&lua)?;
+            let result = {
+                *slots
+                    .agents
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner()) = Vec::new();
                 lua.load(text)
                     .set_name(path.display().to_string())
                     .exec()
-                    .map_err(lua_message)?;
-            }
+                    .map_err(lua_message)
+            };
+            keep_file(lenient, path, &snap, &lua, &slots, result, &mut ledger)?;
         }
         for (path, text) in files.iter().filter(|(path, _)| bots::is_bot_source(path)) {
-            lua.load(text)
+            let snap = slots.snap(&lua)?;
+            let result = lua
+                .load(text)
                 .set_name(path.display().to_string())
                 .exec()
-                .map_err(lua_message)?;
+                .map_err(lua_message);
+            keep_file(lenient, path, &snap, &lua, &slots, result, &mut ledger)?;
         }
         for (path, text) in files
             .iter()
             .filter(|(path, _)| is_service_source(path) || is_user_automation(path))
         {
-            jobs::apply_origin(&lua, path, text).map_err(lua_message)?;
-            let loaded = jobs_slot
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .len();
-            lua.load(text)
-                .set_name(path.display().to_string())
-                .exec()
-                .map_err(lua_message)?;
-            jobs::fill_loaded(&jobs_slot, text, loaded);
+            let snap = slots.snap(&lua)?;
+            let result = jobs::apply_origin(&lua, path, text)
+                .map_err(lua_message)
+                .and_then(|_| {
+                    let loaded = slots
+                        .jobs
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .len();
+                    lua.load(text)
+                        .set_name(path.display().to_string())
+                        .exec()
+                        .map_err(lua_message)?;
+                    jobs::fill_loaded(&slots.jobs, text, loaded);
+                    Ok(())
+                });
+            keep_file(lenient, path, &snap, &lua, &slots, result, &mut ledger)?;
         }
-        let service_specs = services::finish(&services_slot).map_err(lua_message)?;
-        let job_specs = jobs::finish(&jobs_slot).map_err(lua_message)?;
+        let service_specs = match services::finish(&slots.services) {
+            Ok(specs) => specs,
+            Err(error) => {
+                let issue = format!("services: {}", lua_message(error));
+                if lenient {
+                    ledger.issues.push(issue);
+                    Vec::new()
+                } else {
+                    return Err(LuaError::Message(issue));
+                }
+            }
+        };
+        let job_specs = match jobs::finish(&slots.jobs) {
+            Ok(specs) => specs,
+            Err(error) => {
+                let issue = format!("jobs: {}", lua_message(error));
+                if lenient {
+                    ledger.issues.push(issue);
+                    Vec::new()
+                } else {
+                    return Err(LuaError::Message(issue));
+                }
+            }
+        };
         let list = lua.create_table().map_err(lua_message)?;
         for (path, text) in files.iter().filter(|(path, _)| {
             path.extension().is_some_and(|ext| ext == "lua")
@@ -989,36 +1322,54 @@ impl Loaded {
                 && !is_user_automation(path)
                 && !bots::is_bot_source(path)
         }) {
-            let table: Table = lua
+            let snap = slots.snap(&lua)?;
+            let result = lua
                 .load(text)
                 .set_name(path.display().to_string())
-                .eval()
-                .map_err(lua_message)?;
-            let len = list.raw_len();
-            list.raw_set(len + 1, table).map_err(lua_message)?;
+                .eval::<Table>()
+                .map_err(lua_message);
+            let table = result.as_ref().ok().cloned();
+            keep_file(
+                lenient,
+                path,
+                &snap,
+                &lua,
+                &slots,
+                result.map(|_| ()),
+                &mut ledger,
+            )?;
+            if let Some(table) = table {
+                let len = list.raw_len();
+                list.raw_set(len + 1, table).map_err(lua_message)?;
+            }
         }
         lua.set_named_registry_value("mancer_middleware", list)
             .map_err(lua_message)?;
         let permissions = {
-            let mut slot = permissions_slot
+            let mut slot = slots
+                .permissions
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             slot.ensure_global_default()?;
             slot.clone()
         };
-        let agents = agents_slot
+        let agents = slots
+            .agents
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
-        let chief = chief_slot
+        let chief = slots
+            .chief
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
-        let bots = bots_slot
+        let bots = slots
+            .bots
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
-        let budgets = *budgets_slot
+        let budgets = *slots
+            .budgets
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         Ok(Self {
@@ -1033,6 +1384,9 @@ impl Loaded {
             bots,
             budgets,
             files,
+            issues: ledger.issues,
+            valid_paths: ledger.valid_paths,
+            failed_paths: ledger.failed_paths,
         })
     }
 
@@ -1455,7 +1809,7 @@ return mancer.middleware({
             source,
         })?;
         match runtime.reload_if_changed()? {
-            Reload::Failed(message) if !message.is_empty() => {}
+            Reload::Applied => {}
             other => {
                 return Err(LuaError::Message(format!("reload was {other:?}")));
             }
@@ -1465,6 +1819,10 @@ return mancer.middleware({
             return Err(LuaError::Message(
                 "the broken file replaced the service".to_string(),
             ));
+        }
+        let issues = runtime.diagnostics()?;
+        if !issues.iter().any(|issue| issue.contains("bad.lua")) {
+            return Err(LuaError::Message(format!("issues were {issues:?}")));
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -2013,6 +2371,155 @@ return mancer.middleware({
         if !kept.contains("remembered") {
             return Err(LuaError::Message(kept));
         }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_config_falls_back_and_keeps_valid_siblings() -> Result<(), LuaError> {
+        let dir = std::env::temp_dir().join(format!("mancer-lua-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bots = dir.join("bots");
+        let services = dir.join("services");
+        fs::create_dir_all(&bots).map_err(|source| LuaError::Io {
+            path: bots.clone(),
+            source,
+        })?;
+        fs::create_dir_all(&services).map_err(|source| LuaError::Io {
+            path: services.clone(),
+            source,
+        })?;
+        let config = dir.join("config.lua");
+        fs::write(
+            &config,
+            "mancer.permissions({ preset = \"trusting\" })\nerror(\"boom\")\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: config,
+            source,
+        })?;
+        let good = bots.join("good.lua");
+        fs::write(
+            &good,
+            "mancer.bot({ id = \"good\", name = \"Good\", vm_mode = \"coding\" })\n",
+        )
+        .map_err(|source| LuaError::Io { path: good, source })?;
+        let bad = bots.join("bad.lua");
+        fs::write(&bad, "mancer.bot({\n").map_err(|source| LuaError::Io { path: bad, source })?;
+        let project = std::env::temp_dir()
+            .canonicalize()
+            .map_err(|source| LuaError::Io {
+                path: std::env::temp_dir(),
+                source,
+            })?;
+        let service = services.join("api.lua");
+        fs::write(
+            &service,
+            format!(
+                "mancer.service({{ name = \"api\", project = \"{}\", run = \"sleep 30\" }})\n",
+                project.display()
+            ),
+        )
+        .map_err(|source| LuaError::Io {
+            path: service,
+            source,
+        })?;
+        let runtime =
+            Runtime::open_resilient(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        let bots = runtime.bots()?;
+        assert_eq!(bots.len(), 1);
+        assert_eq!(bots[0].id, "good");
+        let services = runtime.services()?;
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].name, "api");
+        assert_eq!(runtime.chief()?.model, None);
+        let outcome = runtime.decide(
+            mancer_protocol::ToolKind::Execute,
+            Some("echo hello"),
+            &[],
+            &project,
+        )?;
+        assert_eq!(outcome, crate::Outcome::Ask);
+        let issues = runtime.diagnostics()?;
+        assert!(issues.iter().any(|issue| issue.contains("config.lua")));
+        assert!(issues.iter().any(|issue| issue.contains("bad.lua")));
+        assert!(!issues.iter().any(|issue| issue.contains("good.lua")));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mid_file_error_rolls_back_that_file_only() -> Result<(), LuaError> {
+        let dir = std::env::temp_dir().join(format!("mancer-lua-rollback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bots = dir.join("bots");
+        fs::create_dir_all(&bots).map_err(|source| LuaError::Io {
+            path: bots.clone(),
+            source,
+        })?;
+        let partial = bots.join("partial.lua");
+        fs::write(
+            &partial,
+            "mancer.bot({ id = \"partial\", name = \"Partial\", vm_mode = \"coding\" })\nerror(\"stop\")\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: partial,
+            source,
+        })?;
+        let kept = bots.join("kept.lua");
+        fs::write(
+            &kept,
+            "mancer.bot({ id = \"kept\", name = \"Kept\", vm_mode = \"coding\" })\n",
+        )
+        .map_err(|source| LuaError::Io { path: kept, source })?;
+        let runtime =
+            Runtime::open_resilient(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        let bots = runtime.bots()?;
+        assert_eq!(bots.len(), 1);
+        assert_eq!(bots[0].id, "kept");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_edit_keeps_the_last_valid_file_until_it_is_fixed() -> Result<(), LuaError> {
+        let dir = std::env::temp_dir().join(format!("mancer-lua-live-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bots = dir.join("bots");
+        fs::create_dir_all(&bots).map_err(|source| LuaError::Io {
+            path: bots.clone(),
+            source,
+        })?;
+        let path = bots.join("kept.lua");
+        fs::write(
+            &path,
+            "mancer.bot({ id = \"kept\", name = \"Kept\", vm_mode = \"coding\" })\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let runtime =
+            Runtime::open_resilient(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        assert_eq!(runtime.bots()?.len(), 1);
+        fs::write(&path, "mancer.bot({\n").map_err(|source| LuaError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        match runtime.reload_if_changed()? {
+            Reload::Failed(message) if message.contains("kept.lua") => {}
+            other => return Err(LuaError::Message(format!("reload was {other:?}"))),
+        }
+        assert_eq!(runtime.bots()?.len(), 1);
+        assert_eq!(runtime.reload_if_changed()?, Reload::Same);
+        fs::write(
+            &path,
+            "mancer.bot({ id = \"kept\", name = \"Fixed\", vm_mode = \"coding\" })\n",
+        )
+        .map_err(|source| LuaError::Io { path, source })?;
+        assert_eq!(runtime.reload_if_changed()?, Reload::Applied);
+        assert!(runtime.diagnostics()?.is_empty());
+        assert_eq!(runtime.bots()?[0].name, "Fixed");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

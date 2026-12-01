@@ -242,6 +242,7 @@ impl Desk {
             path_query: None,
             mention: None,
             lines: Vec::new(),
+            lua_issues: Vec::new(),
             tools: ToolFace::new(),
             tool_open: None,
             open_tool: None,

@@ -357,6 +357,7 @@ pub(super) struct Desk {
     path_query: Option<String>,
     mention: Option<Mention>,
     lines: Vec<Entry>,
+    lua_issues: Vec<String>,
     tools: ToolFace,
     tool_open: Option<usize>,
     open_tool: Option<String>,

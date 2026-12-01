@@ -6,6 +6,7 @@ use gpui::{
     AnyElement, Context, Focusable as _, SharedString, StyleRefinement, Window, div, prelude::*, px,
 };
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::message_scroller::MessageScroller;
 use mancer_protocol::{PermissionRequest, TurnSource};
 
@@ -64,6 +65,16 @@ impl Desk {
                 self.code_open && has_folder,
                 self.terminal_open && has_folder,
             ));
+
+        if !self.lua_issues.is_empty() {
+            let text = format!(
+                "Lua config failed. Built-in defaults or the last valid config stay active.\n{}",
+                self.lua_issues.join("\n")
+            );
+            main = main.child(center_row(
+                thread_column().child(Alert::warning("lua-config-warning", text).banner()),
+            ));
+        }
 
         if let Some(bot_id) = &active_bot {
             let bot_summary = self.bots.iter().find(|bot| &bot.config.id == bot_id);

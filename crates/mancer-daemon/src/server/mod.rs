@@ -1,5 +1,7 @@
 //! Multi-client socket server, durable approvals, and concurrent turn execution.
 
+use mancer_protocol::{ServerNotice, cap};
+
 pub(crate) mod approvals;
 mod desk;
 mod dispatch;
@@ -10,6 +12,21 @@ mod turn;
 
 pub(crate) use hub::Hub;
 pub(crate) use socket::serve;
+
+pub(crate) fn lua_config_event(issues: Vec<String>) -> ServerNotice {
+    let issues = issues
+        .into_iter()
+        .flat_map(|issue| {
+            issue
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(cap)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    ServerNotice::LuaConfig { issues }
+}
 
 #[cfg(test)]
 mod tests {
@@ -454,5 +471,40 @@ mod tests {
             return Err(title);
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_broken_config_starts_and_reports_lua_config_on_start() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let config_dir = temp.path().join("config");
+        std::fs::create_dir_all(&config_dir).map_err(|error| error.to_string())?;
+        std::fs::write(config_dir.join("config.lua"), "this is not lua (\n")
+            .map_err(|error| error.to_string())?;
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).map_err(|error| error.to_string())?;
+        let settings = crate::Settings::new(project, temp.path().join("mancerd.sock"))
+            .with_config_dir(Some(config_dir));
+        let daemon = crate::Daemon::spawn(settings).map_err(|error| error.to_string())?;
+        let client = mancer_protocol::Client::connect(daemon.socket_path())
+            .map_err(|error| error.to_string())?;
+        let started = client.session_start().map_err(|error| error.to_string())?;
+        if started.project.is_empty() {
+            return Err("the session did not name a project".to_string());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match client
+                .wait_event(Duration::from_millis(200))
+                .map_err(|error| error.to_string())?
+            {
+                Some(mancer_protocol::ServerNotice::LuaConfig { issues })
+                    if issues.iter().any(|issue| issue.contains("config.lua")) =>
+                {
+                    return Ok(());
+                }
+                Some(_) | None => {}
+            }
+        }
+        Err("the start frame did not send a lua config notice".to_string())
     }
 }

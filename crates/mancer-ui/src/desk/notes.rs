@@ -263,6 +263,10 @@ impl Desk {
 
     pub(super) fn notice(&mut self, notice: ServerNotice, cx: &mut Context<Self>) {
         match notice {
+            ServerNotice::LuaConfig { issues } => {
+                self.lua_issues = issues;
+                cx.notify();
+            }
             ServerNotice::TurnStarted { source, text } => self.on_turn_started(source, &text),
             ServerNotice::Assistant { source, text } => self.on_assistant_chunk(source, &text),
             ServerNotice::Thinking { source, text } => self.on_thinking_chunk(source, &text),

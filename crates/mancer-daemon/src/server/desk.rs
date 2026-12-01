@@ -317,15 +317,17 @@ async fn resume_value_async(name: &str, live: &agents::LiveRef) -> serde_json::V
     let (model, thinking, models, levels) = model_fields_async(&live.brain).await;
     let (preview, updated_at, lines) = transcript_for_resume(live).await;
     serde_json::to_value(resume_opened(
-        name,
-        &live.id,
-        &live.folder,
-        &preview,
-        &updated_at,
-        &model,
-        &thinking,
-        &models,
-        &levels,
+        ResumeParts {
+            name,
+            id: &live.id,
+            folder: &live.folder,
+            preview: &preview,
+            updated_at: &updated_at,
+            model: &model,
+            thinking: &thinking,
+            models: &models,
+            levels: &levels,
+        },
         lines,
     ))
     .unwrap_or_else(|_| serde_json::json!({}))
@@ -334,7 +336,7 @@ async fn resume_value_async(name: &str, live: &agents::LiveRef) -> serde_json::V
 async fn transcript_for_resume(
     live: &agents::LiveRef,
 ) -> (String, String, Vec<mancer_protocol::TranscriptLine>) {
-    match &live.brain {
+    match &*live.brain {
         Brain::Harn(session) => match session.open_thread(Some(&live.id)).await {
             Ok(view) => {
                 let preview = if live.preview.is_empty() {
@@ -374,30 +376,34 @@ fn map_harn_lines(lines: &[harn::runtime::ThreadLine]) -> Vec<mancer_protocol::T
         .collect()
 }
 
+struct ResumeParts<'a> {
+    name: &'a str,
+    id: &'a str,
+    folder: &'a str,
+    preview: &'a str,
+    updated_at: &'a str,
+    model: &'a str,
+    thinking: &'a str,
+    models: &'a [String],
+    levels: &'a [String],
+}
+
 fn resume_opened(
-    name: &str,
-    id: &str,
-    folder: &str,
-    preview: &str,
-    updated_at: &str,
-    model: &str,
-    thinking: &str,
-    models: &[String],
-    levels: &[String],
+    parts: ResumeParts<'_>,
     lines: Vec<mancer_protocol::TranscriptLine>,
 ) -> OpenedThread {
     OpenedThread {
         target: TurnSource::Agent {
-            agent: name.to_string(),
-            thread_id: id.to_string(),
+            agent: parts.name.to_string(),
+            thread_id: parts.id.to_string(),
         },
-        folder: (!folder.is_empty()).then(|| folder.to_string()),
-        title: shown_preview(preview),
-        updated_at: updated_at.to_string(),
-        model: model.to_string(),
-        thinking: thinking.to_string(),
-        levels: levels.to_vec(),
-        models: models.to_vec(),
+        folder: (!parts.folder.is_empty()).then(|| parts.folder.to_string()),
+        title: shown_preview(parts.preview),
+        updated_at: parts.updated_at.to_string(),
+        model: parts.model.to_string(),
+        thinking: parts.thinking.to_string(),
+        levels: parts.levels.to_vec(),
+        models: parts.models.to_vec(),
         lines,
     }
 }
@@ -859,16 +865,20 @@ mod tests {
                 text: "sessions_list".to_string(),
             },
         ]);
+        let models = ["openai:gpt-6-luna".to_string()];
+        let levels = ["low".to_string()];
         let opened = resume_opened(
-            "harn",
-            "18ed40ab850becdc4",
-            "/home/nick/Projects/root/projects",
-            "",
-            "2026-12-01T22:04:37Z",
-            "openai:gpt-6-luna",
-            "low",
-            &["openai:gpt-6-luna".to_string()],
-            &["low".to_string()],
+            ResumeParts {
+                name: "harn",
+                id: "18ed40ab850becdc4",
+                folder: "/home/nick/Projects/root/projects",
+                preview: "",
+                updated_at: "2026-12-01T22:04:37Z",
+                model: "openai:gpt-6-luna",
+                thinking: "low",
+                models: &models,
+                levels: &levels,
+            },
             lines,
         );
         assert_eq!(opened.title, "New thread");
@@ -884,15 +894,17 @@ mod tests {
     #[test]
     fn resume_opened_keeps_cached_acp_lines() {
         let opened = resume_opened(
-            "cursor",
-            "thread-1",
-            "/tmp/project",
-            "A Friendly Hello",
-            "2026-12-01T22:04:37Z",
-            "gpt-6-luna",
-            "low",
-            &[],
-            &[],
+            ResumeParts {
+                name: "cursor",
+                id: "thread-1",
+                folder: "/tmp/project",
+                preview: "A Friendly Hello",
+                updated_at: "2026-12-01T22:04:37Z",
+                model: "gpt-6-luna",
+                thinking: "low",
+                models: &[],
+                levels: &[],
+            },
             vec![
                 TranscriptLine {
                     role: LineRole::User,

@@ -264,6 +264,34 @@ mod tests {
                 )));
             }
         }
+
+        let lua_config = ServerNotice::LuaConfig {
+            issues: vec!["config.lua: syntax error".to_string()],
+        };
+        let bytes = encode_event(&lua_config)?;
+        let parsed: serde_json::Value = serde_json::from_slice(bytes.trim_ascii_end())
+            .map_err(|source| ProtocolError::Json(source.to_string()))?;
+        assert_eq!(parsed["params"]["type"], "lua_config");
+        assert_eq!(parsed["params"]["issues"][0], "config.lua: syntax error");
+        match decode_server_line(&bytes)? {
+            ServerLine::Event(ServerNotice::LuaConfig { issues })
+                if issues == ["config.lua: syntax error"] => {}
+            other => {
+                return Err(ProtocolError::Message(format!(
+                    "lua_config did not round-trip: {other:?}"
+                )));
+            }
+        }
+        let cleared = ServerNotice::LuaConfig { issues: Vec::new() };
+        let bytes = encode_event(&cleared)?;
+        match decode_server_line(&bytes)? {
+            ServerLine::Event(ServerNotice::LuaConfig { issues }) if issues.is_empty() => {}
+            other => {
+                return Err(ProtocolError::Message(format!(
+                    "an empty lua_config did not round-trip: {other:?}"
+                )));
+            }
+        }
         Ok(())
     }
 }

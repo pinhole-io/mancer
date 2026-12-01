@@ -172,11 +172,19 @@ pub fn pump(
 ) -> Result<Vec<mancer_protocol::ServerNotice>, String> {
     let mut notices = Vec::new();
     match refresh(host, lua)? {
-        Reload::Failed(message) => notices.push(mancer_protocol::ServerNotice::Error {
-            source: None,
-            message,
-        }),
-        Reload::Same | Reload::Applied => {}
+        Reload::Failed(message) => {
+            notices.push(mancer_protocol::ServerNotice::Error {
+                source: None,
+                message: message.clone(),
+            });
+            notices.push(crate::server::lua_config_event(vec![message]));
+        }
+        Reload::Applied => {
+            if let Ok(issues) = lua.config_issues() {
+                notices.push(crate::server::lua_config_event(issues));
+            }
+        }
+        Reload::Same => {}
     }
     while let Some(item) = host.supervisor.poll_notice() {
         notices.push(notice(&item));

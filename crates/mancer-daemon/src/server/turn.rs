@@ -195,11 +195,20 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
     let actor = actor_name(&source);
 
     let chosen = choose_context_async(&porque, &memory, &turn_key, &source, &text, native).await;
-    if let Ok(Reload::Failed(message)) = lua.reload_if_changed() {
-        hub.send_event(ServerNotice::Error {
-            source: Some(source.clone()),
-            message: cap(&message),
-        });
+    match lua.reload_if_changed() {
+        Ok(Reload::Failed(message)) => {
+            hub.send_event(ServerNotice::Error {
+                source: Some(source.clone()),
+                message: cap(&message),
+            });
+            hub.send_event(crate::server::lua_config_event(vec![message]));
+        }
+        Ok(Reload::Applied) => {
+            if let Ok(issues) = lua.config_issues() {
+                hub.send_event(crate::server::lua_config_event(issues));
+            }
+        }
+        Ok(Reload::Same) | Err(_) => {}
     }
 
     let (project, unattended, thread_id) = hook_fields(&exec, job_run.is_some());

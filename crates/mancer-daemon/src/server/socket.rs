@@ -92,11 +92,18 @@ async fn listen(
     let cancel = CancellationToken::new();
     let memory = Arc::new(InMemoryStore::default());
     let porque = crate::porque::open().await;
-    let lua = match Runtime::open(
+    let lua = match Runtime::open_resilient(
         settings.config_dir.clone(),
         Arc::clone(&memory) as Arc<dyn MemoryStore>,
     ) {
-        Ok(runtime) => Arc::new(runtime),
+        Ok(runtime) => {
+            if let Ok(issues) = runtime.config_issues() {
+                for issue in &issues {
+                    eprintln!("mancerd: lua config: {issue}");
+                }
+            }
+            Arc::new(runtime)
+        }
         Err(error) => {
             let _ = std::fs::remove_file(&settings.socket);
             return Err(error.into());
@@ -287,12 +294,14 @@ async fn listen(
     let ticker = tokio::spawn(async move {
         let mut interval = tokio::time::interval(TICK_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut shown: Option<Vec<String>> = None;
         loop {
             tokio::select! {
                 biased;
                 () = ticker_cancel.cancelled() => break,
                 _ = interval.tick() => {
                     publish_services(&ticker_parts).await;
+                    publish_lua_config(&ticker_parts, &mut shown);
                 }
             }
         }
@@ -527,6 +536,23 @@ fn pop_newline(buf: &mut Vec<u8>) {
     }
 }
 
+fn publish_lua_config(parts: &SharedParts, shown: &mut Option<Vec<String>>) {
+    let Ok(issues) = parts.lua.config_issues() else {
+        return;
+    };
+    let issues = issues
+        .into_iter()
+        .map(|issue| cap(&issue))
+        .collect::<Vec<_>>();
+    if shown.as_ref() == Some(&issues) || (shown.is_none() && issues.is_empty()) {
+        return;
+    }
+    parts.hub.send_event(ServerNotice::LuaConfig {
+        issues: issues.clone(),
+    });
+    *shown = Some(issues);
+}
+
 async fn publish_services(parts: &SharedParts) {
     if let Err(error) = parts.bots.reconcile_lua().await {
         parts.hub.send_event(ServerNotice::Error {
@@ -584,10 +610,13 @@ async fn publish_services(parts: &SharedParts) {
                     hub.send_event(ServerNotice::Job { id });
                 }
             }
-            Err(message) => hub.send_event(ServerNotice::Error {
-                source: None,
-                message: cap(&message),
-            }),
+            Err(message) => {
+                hub.send_event(ServerNotice::Error {
+                    source: None,
+                    message: cap(&message),
+                });
+                hub.send_event(super::lua_config_event(vec![message]));
+            }
         }
     }
 

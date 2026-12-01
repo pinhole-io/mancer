@@ -839,4 +839,8 @@ pub enum ServerNotice {
         terminal_id: String,
         code: i32,
     },
+    /// Lua files that failed to load. An empty list clears the warning.
+    LuaConfig {
+        issues: Vec<String>,
+    },
 }

@@ -19,6 +19,7 @@ use crate::terminal::TerminalHost;
 
 use super::desk::{DeskCall, config_get, config_set, desk, wait_boot_async};
 use super::hub::{ConnId, Hub, MAX_CONCURRENT_TURNS, lock};
+use super::lua_config_event;
 use super::socket::SharedParts;
 use super::turn::{TurnExec, TurnJob, note_answer, open_job_thread_async, spawn_turn_task};
 
@@ -279,7 +280,14 @@ fn report_job_start_failure(hub: &Hub, jobs: &JobHost, run: u64, name: &str, mes
 pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
     let hub = &parts.hub;
     match decode_client_frame(bytes) {
-        ClientFrame::Start { id } => hub.start_session(conn_id, id),
+        ClientFrame::Start { id } => {
+            hub.start_session(conn_id, id);
+            if let Ok(issues) = parts.lua.config_issues()
+                && !issues.is_empty()
+            {
+                hub.send_notice_to_conn(conn_id, lua_config_event(issues));
+            }
+        }
         ClientFrame::Prompt {
             id,
             session_id,
