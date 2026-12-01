@@ -133,11 +133,7 @@ async fn listen(
 
     let embedded = specs.is_empty() && !from_cli;
     let specs = if embedded {
-        vec![mancer_lua::AgentSpec {
-            name: "harn".to_string(),
-            argv: Vec::new(),
-            system: String::new(),
-        }]
+        vec![mancer_lua::AgentSpec::new("harn", Vec::new())]
     } else {
         specs
     };
@@ -532,10 +528,17 @@ fn pop_newline(buf: &mut Vec<u8>) {
 }
 
 async fn publish_services(parts: &SharedParts) {
+    if let Err(error) = parts.bots.reconcile_lua().await {
+        parts.hub.send_event(ServerNotice::Error {
+            source: None,
+            message: cap(&error),
+        });
+    }
     let lua = Arc::clone(&parts.lua);
     let services_host = Arc::clone(&parts.services);
     let jobs = Arc::clone(&parts.jobs);
     let hub = Arc::clone(&parts.hub);
+    let bus_hub = Arc::clone(&parts.hub);
 
     let pumped = tokio::task::spawn_blocking(move || {
         let svc_res = services::pump(&services_host, &lua);
@@ -547,6 +550,9 @@ async fn publish_services(parts: &SharedParts) {
                     let _ = jobs.emit_crash(&lua, name);
                 }
             }
+        }
+        for event in bus_hub.drain_bus() {
+            let _ = jobs.emit_event(&lua, &event.name, &event.payload);
         }
         let tick_res = jobs.tick(&lua);
         (svc_res, tick_res)

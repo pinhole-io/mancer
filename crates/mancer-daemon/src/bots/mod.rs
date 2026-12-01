@@ -33,7 +33,7 @@ use crate::server::Hub;
 use crate::titles::state_dir;
 
 use bridge::{
-    BotApprovalBridge, BotCallbacksBridge, from_coven_summary, map_entries_to_lines,
+    BotApprovalBridge, BotCallbacksBridge, from_coven_summary, lua_bot_spec, map_entries_to_lines,
     spawn_event_forwarder, to_coven_id, to_coven_spec,
 };
 
@@ -59,6 +59,8 @@ pub(crate) struct BotHost {
     porque: Option<Arc<porque::AppState>>,
     cancel: CancellationToken,
     wakes: AtomicBool,
+    wake_prompts: StdMutex<HashMap<String, String>>,
+    lua_fingerprint: StdMutex<String>,
 }
 
 impl BotHost {
@@ -98,7 +100,10 @@ impl BotHost {
             porque,
             cancel,
             wakes: AtomicBool::new(true),
+            wake_prompts: StdMutex::new(HashMap::new()),
+            lua_fingerprint: StdMutex::new(String::new()),
         });
+        let _ = host.reconcile_lua().await;
 
         // Try connecting eagerly when `kevin_client` or `kevin_socket` is configured so wake timers run immediately.
         let eager = Arc::clone(&host);
@@ -107,6 +112,65 @@ impl BotHost {
         });
 
         Ok(host)
+    }
+
+    pub(crate) async fn reconcile_lua(&self) -> Result<(), String> {
+        let bots = self.lua.bots().map_err(|error| error.to_string())?;
+        let fingerprint = bots
+            .iter()
+            .map(|bot| {
+                format!(
+                    "{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}",
+                    bot.id,
+                    bot.name,
+                    bot.vm_mode.as_str(),
+                    bot.role_prompt,
+                    bot.wake_prompt,
+                    bot.model,
+                    bot.thinking,
+                    bot.project.as_deref().unwrap_or(""),
+                    bot.profile_id,
+                    bot.credentials.join(",")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if *self
+            .lua_fingerprint
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            == fingerprint
+        {
+            return Ok(());
+        }
+        let mut prompts = HashMap::new();
+        for spec in &bots {
+            prompts.insert(spec.id.clone(), spec.wake_prompt.clone());
+            let coven_spec = lua_bot_spec(spec)?;
+            match self.store.get_bot(&coven_spec.id).await {
+                Ok(_) => self
+                    .store
+                    .update_bot_spec(&coven_spec)
+                    .await
+                    .map_err(|error| error.to_string())?,
+                Err(coven::CovenError::NotFound(_)) => {
+                    self.store
+                        .create_bot(&coven_spec)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        *self
+            .wake_prompts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = prompts;
+        *self
+            .lua_fingerprint
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = fingerprint;
+        Ok(())
     }
 
     pub(crate) async fn ensure_roster(&self) -> Result<Arc<BotRoster>, String> {
@@ -264,6 +328,14 @@ impl BotHost {
         let text = prompt
             .map(|prompt| prompt.trim().to_string())
             .filter(|prompt| !prompt.is_empty())
+            .or_else(|| {
+                self.wake_prompts
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .get(bot_id.as_str())
+                    .cloned()
+                    .filter(|prompt| !prompt.is_empty())
+            })
             .unwrap_or_else(|| {
                 let role = existing.spec.system_prompt.trim();
                 if role.is_empty() {
@@ -716,7 +788,89 @@ fn resolve_bot_thread_id(thread_id: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_bot_thread_id;
+    use std::sync::Arc;
+
+    use mancer_lua::InMemoryStore;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{BotHost, Runtime, resolve_bot_thread_id};
+
+    #[tokio::test]
+    async fn lua_bots_are_upserted_and_a_ui_bot_stays() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("mancer-bot-lua-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bots")).map_err(|error| error.to_string())?;
+        std::fs::write(
+            dir.join("config.lua"),
+            "mancer.permissions({ preset = \"strict\" })\n",
+        )
+        .map_err(|error| error.to_string())?;
+        std::fs::write(
+            dir.join("bots/qa.lua"),
+            "mancer.bot({ id = \"qa\", name = \"QA\", vm_mode = \"coding\", role_prompt = \"Find bugs\", wake_prompt = \"Check the build\" })\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let lua = Arc::new(
+            Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
+                .map_err(|error| error.to_string())?,
+        );
+        let mut settings = crate::Settings::new(dir.clone(), dir.join("sock"));
+        settings.config_dir = Some(dir.clone());
+        let hub = Arc::new(crate::server::Hub::new(
+            dir.clone(),
+            Arc::new(crate::titles::Titles::open(Some(&dir))),
+        ));
+        let host = BotHost::open(&settings, lua, hub, None, CancellationToken::new()).await?;
+        let qa = coven::BotId::new("qa").map_err(|error| error.to_string())?;
+        let summary = host
+            .store
+            .get_bot(&qa)
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(summary.spec.name, "QA");
+        assert_eq!(summary.spec.system_prompt, "Find bugs");
+        assert_eq!(
+            host.wake_prompts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get("qa")
+                .map(String::as_str),
+            Some("Check the build")
+        );
+        let desk = coven::BotSpec::new(
+            coven::BotId::new("desk").map_err(|error| error.to_string())?,
+            "Desk",
+            coven::VmMode::Coding,
+        );
+        host.store
+            .create_bot(&desk)
+            .await
+            .map_err(|error| error.to_string())?;
+        std::fs::write(
+            dir.join("bots/qa.lua"),
+            "mancer.bot({ id = \"qa\", name = \"QA2\", vm_mode = \"coding\", role_prompt = \"Find bugs\", wake_prompt = \"Check the build\" })\n",
+        )
+        .map_err(|error| error.to_string())?;
+        host.lua
+            .reload_if_changed()
+            .map_err(|error| error.to_string())?;
+        host.reconcile_lua().await?;
+        let summary = host
+            .store
+            .get_bot(&qa)
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(summary.spec.name, "QA2");
+        let desk_id = coven::BotId::new("desk").map_err(|error| error.to_string())?;
+        let kept = host
+            .store
+            .get_bot(&desk_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        assert_eq!(kept.spec.name, "Desk");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 
     #[test]
     fn bots_use_single_main_chat_unless_opening_job_run() {

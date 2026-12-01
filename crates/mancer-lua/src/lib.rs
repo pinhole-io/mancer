@@ -2,6 +2,10 @@
 //!
 //! One Lua state lives on a dedicated thread. Hook jobs go to that thread.
 
+mod bots;
+mod check;
+mod chief;
+mod env;
 mod error;
 mod jobs;
 mod memory;
@@ -9,10 +13,17 @@ mod permissions;
 mod runtime;
 mod services;
 
+pub use bots::BotSpec;
+pub use chief::{CHIEF_TOOLS, ChiefSpec, SystemMode};
+pub use env::env_key_allowed;
 pub use error::LuaError;
+pub use jobs::EventPayload;
 pub use memory::{InMemoryStore, MemoryStore};
-pub use permissions::{Outcome, Permissions, Query};
-pub use runtime::{AgentSpec, HookNote, JobFire, PromptEffect, Reload, Runtime, UpdateEffect};
+pub use permissions::{Outcome, PermissionSource, Permissions, Query, ScopeTarget};
+pub use runtime::{
+    AgentSpec, DecideQuery, HookBudget, HookNote, HookScope, JobFire, PromptEffect, Reload,
+    Runtime, TurnEnd, UpdateEffect, UpdateInput, WaitScope,
+};
 
 pub const PROMPT_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
 pub const UPDATE_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);

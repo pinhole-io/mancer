@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mancer_lua::{Reload, Runtime};
+use mancer_lua::{EventPayload, Reload, Runtime};
 use mancer_protocol::valid_job_target;
 use mancer_schedule::{
     Board, CHAIN_CAP, Finish, Row, Run, Saved, format_unix, parse_catch_up, parse_overlap,
@@ -37,7 +37,7 @@ pub struct JobAsk {
 struct Launch<'a> {
     name: &'a str,
     event: &'a str,
-    service: &'a str,
+    payload: EventPayload,
     depth: u32,
     force: bool,
 }
@@ -92,7 +92,10 @@ impl JobHost {
             .map(load_state)
             .transpose()?
             .unwrap_or_default();
-        board.reconcile(lua.jobs().map_err(|error| error.to_string())?, &loaded.jobs);
+        let specs = lua.jobs().map_err(|error| error.to_string())?;
+        let known: Vec<String> = loaded.jobs.iter().map(|row| row.name.clone()).collect();
+        board.reconcile(specs, &loaded.jobs);
+        hold_review(&mut board, lua, &known);
         board.set_runs(loaded.runs);
         let asks = requeue(&board);
         let host = Self {
@@ -116,7 +119,7 @@ impl JobHost {
                     Launch {
                         name: &name,
                         event: "",
-                        service: "",
+                        payload: EventPayload::default(),
                         depth: 0,
                         force: true,
                     },
@@ -171,7 +174,9 @@ impl JobHost {
                 .board
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
+            let known: Vec<String> = board.saved().iter().map(|row| row.name.clone()).collect();
             board.reconcile(specs, &[]);
+            hold_review(&mut board, lua, &known);
             let before = board.saved();
             let due = board.tick(now_unix());
             (due, before)
@@ -185,7 +190,7 @@ impl JobHost {
                     Launch {
                         name: &name,
                         event: "",
-                        service: "",
+                        payload: EventPayload::default(),
                         depth: 0,
                         force: false,
                     },
@@ -210,11 +215,30 @@ impl JobHost {
     }
 
     pub fn emit_crash(&self, lua: &Runtime, service: &str) -> Result<Vec<String>, String> {
+        self.emit_event(
+            lua,
+            "service.crashed",
+            &EventPayload {
+                service: service.to_string(),
+                ..EventPayload::default()
+            },
+        )
+    }
+
+    pub fn emit_event(
+        &self,
+        lua: &Runtime,
+        event: &str,
+        payload: &EventPayload,
+    ) -> Result<Vec<String>, String> {
+        if !self.jobs_enabled() {
+            return Ok(Vec::new());
+        }
         let names = self
             .board
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .triggers("service.crashed", now_unix(), 0);
+            .triggers(event, now_unix(), 0);
         let changed = names.clone();
         let mut budget = FIRE_BUDGET;
         for name in names {
@@ -222,8 +246,8 @@ impl JobHost {
                 lua,
                 Launch {
                     name: &name,
-                    event: "service.crashed",
-                    service,
+                    event,
+                    payload: payload.clone(),
                     depth: 1,
                     force: false,
                 },
@@ -244,7 +268,7 @@ impl JobHost {
         let Launch {
             name,
             event,
-            service,
+            payload,
             depth,
             force,
         } = call;
@@ -265,7 +289,8 @@ impl JobHost {
         {
             return Err(error.to_string());
         }
-        let fired = lua.fire_job(name, event, service);
+        let fired = lua.fire_event(name, event, &payload);
+        let job_failed = fired.is_err();
         let (result, message, prompt, agent, project, emits, worktree) = match fired {
             Ok(report) => (
                 report.result,
@@ -329,7 +354,33 @@ impl JobHost {
                     Launch {
                         name: &name,
                         event: &event,
-                        service: "",
+                        payload: EventPayload::default(),
+                        depth: depth.saturating_add(1),
+                        force: false,
+                    },
+                    budget,
+                );
+            }
+        }
+        if job_failed && depth < CHAIN_CAP {
+            let failed = EventPayload {
+                job: name.to_string(),
+                error: message.clone(),
+                ok: false,
+                ..payload.clone()
+            };
+            let next = self
+                .board
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .triggers("job.failed", now_unix(), depth.saturating_add(1));
+            for name in next {
+                let _ = self.launch(
+                    lua,
+                    Launch {
+                        name: &name,
+                        event: "job.failed",
+                        payload: failed.clone(),
                         depth: depth.saturating_add(1),
                         force: false,
                     },
@@ -343,7 +394,7 @@ impl JobHost {
                 Launch {
                     name,
                     event,
-                    service,
+                    payload,
                     depth,
                     force: false,
                 },
@@ -427,7 +478,9 @@ impl JobHost {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let saved = board.saved();
+        let known: Vec<String> = saved.iter().map(|row| row.name.clone()).collect();
         board.reconcile(specs, &saved);
+        hold_review(&mut board, lua, &known);
         Ok(())
     }
 
@@ -954,6 +1007,20 @@ fn reload_jobs(lua: &Runtime) -> Result<(), String> {
     }
 }
 
+fn hold_review(board: &mut Board, lua: &Runtime, known: &[String]) {
+    let creators = match lua.agents() {
+        Ok(agents) => agents
+            .into_iter()
+            .filter(|agent| agent.require_review)
+            .map(|agent| agent.name)
+            .collect::<Vec<_>>(),
+        Err(_) => return,
+    };
+    if !creators.is_empty() {
+        board.hold_fresh(&creators, known);
+    }
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1241,6 +1308,63 @@ mod tests {
                 .map_err(|error| error.to_string())?
                 .is_empty()
         );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_turn_event_fires_the_matching_job() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("mancer-job-event-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let automations = dir.join("automations");
+        fs::create_dir_all(&automations).map_err(|error| error.to_string())?;
+        fs::write(
+            automations.join("watch.lua"),
+            "mancer.on(\"turn.finished\", { name = \"watch\" }, function(ctx, ev)\n  ctx:session({ agent = \"mine\", prompt = ev.agent })\nend)\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let lua = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
+            .map_err(|error| error.to_string())?;
+        let host = JobHost::open(&lua, Some(dir.clone()))?;
+        host.emit_event(
+            &lua,
+            "turn.finished",
+            &EventPayload {
+                agent: "harn".to_string(),
+                ok: true,
+                ..EventPayload::default()
+            },
+        )?;
+        let ask = host.take_ask().ok_or_else(|| "missing ask".to_string())?;
+        assert_eq!(ask.prompt, "harn");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn require_review_pauses_a_new_agent_job_until_resume() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("mancer-job-review-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("automations/agent")).map_err(|error| error.to_string())?;
+        fs::write(
+            dir.join("agents.lua"),
+            "mancer.agent({ name = \"harn\", argv = { \"harn\", \"acp\" }, require_review = true })\n",
+        )
+        .map_err(|error| error.to_string())?;
+        fs::write(
+            dir.join("automations/agent/watch.lua"),
+            "-- @mancer created_by harn\n-- @mancer session thread-1\n-- @mancer reason watch\nmancer.on(\"service.crashed\", { name = \"watch\" }, function(ctx, ev)\n  ctx:session({ agent = \"mine\", prompt = ev.service.name })\nend)\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let lua = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
+            .map_err(|error| error.to_string())?;
+        let host = JobHost::open(&lua, Some(dir.clone()))?;
+        let listed = host.run(&lua, JobOp::List)?;
+        assert_eq!(listed["jobs"][0]["paused"], true);
+        host.run(&lua, JobOp::Resume("watch".to_string()))?;
+        let host = JobHost::open(&lua, Some(dir.clone()))?;
+        let listed = host.run(&lua, JobOp::List)?;
+        assert_eq!(listed["jobs"][0]["paused"], false);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

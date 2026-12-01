@@ -17,7 +17,7 @@ use jig::{
     StaticDriver, StreamPiece, SuperGlueCompleter, ToolPoint, ToolPolicy, ToolSet, TurnError,
     TurnInput, TurnMessage, TurnRole, VerifierRegistry, WorkflowRegistry,
 };
-use mancer_lua::Runtime;
+use mancer_lua::{Runtime, SystemMode};
 use mancer_protocol::{
     DeletedThread, LineRole, ModelList, OpenedThread, ServerNotice, TranscriptLine, TurnSource,
 };
@@ -45,13 +45,34 @@ use tools::{CHIEF_TOOL_NAMES, ChiefToolContext, register_chief_tools};
 
 const CHIEF_LANE_ID: &str = "chief_desk";
 const CHIEF_DEFAULT_THREAD: &str = "main";
-const CHIEF_MAX_ROUNDS: u32 = 16;
 
 const CHIEF_DRIVERS: &[&str] = &[CHIEF_LANE_ID];
 
 static CHIEF_SPEC: AgentSpec = AgentSpec {
     id: "mancer-chief",
-    prompt: "You are the resident Mancer Chief coordinating threads, autonomous microVM bots, supervised services, scheduled automations, and git review worktrees across the desk. Inspect state with read actions before mutating, delegate focused coding or browser tasks to bots or agent sessions when helpful, and report concise status.",
+    prompt: "You are the resident Mancer Chief coordinating threads, autonomous microVM bots, supervised services, scheduled automations, and git review worktrees across the desk. Inspect state with read actions before mutating, delegate focused coding or browser tasks to bots or agent sessions when helpful, and report concise status. An empty sessions_list means the desk has no threads. That result is complete. Do not call the same read tool again.",
+    instructions: "",
+    tools: ToolPolicy {
+        single_attended: ToolSet::Only(CHIEF_TOOL_NAMES),
+        single_unattended: ToolSet::Only(CHIEF_TOOL_NAMES),
+        orchestrate_attended: ToolSet::Only(CHIEF_TOOL_NAMES),
+        orchestrate_unattended: ToolSet::Only(CHIEF_TOOL_NAMES),
+    },
+    max_tool_rounds: RoundBudget::Server,
+    coordination: CoordinationSource::Single,
+    drivers: CHIEF_DRIVERS,
+    worktree: false,
+    done_check: DoneCheck::None,
+    children: &[],
+    swarm: false,
+    primary: true,
+    awaits_verify: false,
+    tools_error: "requested tool is unavailable for Chief",
+};
+
+static CHIEF_BLANK_SPEC: AgentSpec = AgentSpec {
+    id: "mancer-chief",
+    prompt: "",
     instructions: "",
     tools: ToolPolicy {
         single_attended: ToolSet::Only(CHIEF_TOOL_NAMES),
@@ -291,11 +312,23 @@ impl ChiefHost {
                 folder,
             )
         };
+        let _ = self.lua.reload_if_changed();
+        let chief = self.lua.chief().unwrap_or_default();
+        let configured_model = if saved_model.trim().is_empty() {
+            chief.model.as_deref()
+        } else {
+            Some(saved_model.as_str())
+        };
+        let configured_thinking = if saved_thinking.trim().is_empty() {
+            chief.thinking.as_deref()
+        } else {
+            Some(saved_thinking.as_str())
+        };
         let resolved_models = resolve_model_list_best_effort(
             &self.http,
             &self.settings,
-            (!saved_model.trim().is_empty()).then_some(saved_model.as_str()),
-            (!saved_thinking.trim().is_empty()).then_some(saved_thinking.as_str()),
+            configured_model,
+            configured_thinking,
         )
         .await;
         self.completer
@@ -315,6 +348,9 @@ impl ChiefHost {
             None => None,
         };
         let mut volatile = Vec::new();
+        if let Some(system) = chief.system.as_ref().filter(|text| !text.is_empty()) {
+            volatile.push(system.clone());
+        }
         if let Some(pkt) = &porque_packet
             && !pkt.dynamic_prompt_md.trim().is_empty()
         {
@@ -324,6 +360,7 @@ impl ChiefHost {
         let tools = ToolRegistry::new();
         register_chief_tools(
             &tools,
+            chief.tools.as_deref(),
             ChiefToolContext {
                 thread_id: thread_id.to_string(),
                 folder: resolved_folder,
@@ -344,10 +381,10 @@ impl ChiefHost {
             task: None,
             allowlist: &[],
             prompt: "",
-            rounds: Some(CHIEF_MAX_ROUNDS),
-            deny_tools: false,
+            rounds: Some(chief.max_rounds),
+            deny_tools: chief.tools.as_ref().is_some_and(Vec::is_empty),
         })];
-        let workflows = WorkflowRegistry::with_chat(CHIEF_MAX_ROUNDS);
+        let workflows = WorkflowRegistry::with_chat(chief.max_rounds);
         let verifiers = VerifierRegistry::with_builtins();
 
         let mut new_lines = vec![TranscriptLine {
@@ -360,7 +397,11 @@ impl ChiefHost {
         let outcome = AgentRunner::run(
             &self.completer,
             TurnInput {
-                spec: &CHIEF_SPEC,
+                spec: if chief.system_mode == SystemMode::Replace {
+                    &CHIEF_BLANK_SPEC
+                } else {
+                    &CHIEF_SPEC
+                },
                 drivers: &drivers,
                 workflows: &workflows,
                 verifiers: &verifiers,
@@ -372,8 +413,8 @@ impl ChiefHost {
                 cancel,
                 single: true,
                 unattended,
-                server_rounds: CHIEF_MAX_ROUNDS,
-                swarm_steps: CHIEF_MAX_ROUNDS,
+                server_rounds: chief.max_rounds,
+                swarm_steps: chief.max_rounds,
                 model: &model,
                 thinking: &thinking,
                 temperature: None,
@@ -607,6 +648,11 @@ fn resolve_chief_thread_id(thread_id: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::resolve_chief_thread_id;
+
+    #[test]
+    fn a_replaced_chief_prompt_starts_empty() {
+        assert_eq!(super::CHIEF_BLANK_SPEC.prompt, "");
+    }
 
     #[test]
     fn chief_uses_single_main_chat_unless_opening_job_run() {

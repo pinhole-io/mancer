@@ -48,7 +48,16 @@ async fn launch_queued_job_async(parts: SharedParts, ask: crate::jobs::JobAsk) {
         let opened = tokio::task::spawn_blocking(move || crate::review::open(&root)).await;
         match opened {
             Ok(Ok(row)) => {
-                parts.hub.send_event(ServerNotice::Review { id: row.id });
+                parts
+                    .hub
+                    .send_event(ServerNotice::Review { id: row.id.clone() });
+                parts.hub.push_bus(
+                    "review.opened",
+                    mancer_lua::EventPayload {
+                        review_id: row.id,
+                        ..mancer_lua::EventPayload::default()
+                    },
+                );
                 PathBuf::from(row.path)
             }
             Ok(Err(message)) => {
@@ -1133,10 +1142,26 @@ fn review_call(
         hub.send_error(conn_id, Some(id), code, message);
         return;
     }
+    let event = match &op {
+        ReviewOp::Accept(review_id) => Some(("review.accepted", review_id.clone())),
+        ReviewOp::Toss(review_id) => Some(("review.tossed", review_id.clone())),
+        ReviewOp::List | ReviewOp::Diff(_) | ReviewOp::Open => None,
+    };
     let worker = Arc::clone(hub);
     let root = PathBuf::from(folder);
     tokio::task::spawn_blocking(move || match review::run(&root, op) {
-        Ok(value) => worker.send_result(conn_id, id, &value),
+        Ok(value) => {
+            if let Some((name, review_id)) = event {
+                worker.push_bus(
+                    name,
+                    mancer_lua::EventPayload {
+                        review_id,
+                        ..mancer_lua::EventPayload::default()
+                    },
+                );
+            }
+            worker.send_result(conn_id, id, &value)
+        }
         Err(message) => worker.send_error(conn_id, Some(id), CODE_INTERNAL, &message),
     });
 }

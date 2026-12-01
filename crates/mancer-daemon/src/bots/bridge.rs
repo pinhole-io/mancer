@@ -78,6 +78,21 @@ pub(super) fn to_coven_spec(cfg: &BotConfig) -> Result<coven::BotSpec, String> {
     Ok(spec)
 }
 
+pub(super) fn lua_bot_spec(spec: &mancer_lua::BotSpec) -> Result<coven::BotSpec, String> {
+    let cfg = BotConfig {
+        id: BotId::new(spec.id.clone()).map_err(|_| "invalid bot id".to_string())?,
+        name: spec.name.clone(),
+        role_prompt: spec.role_prompt.clone(),
+        vm_mode: spec.vm_mode,
+        model: spec.model.clone(),
+        thinking: spec.thinking.clone(),
+        profile_id: spec.profile_id.clone(),
+        credential_aliases: spec.credentials.clone(),
+        project: spec.project.clone(),
+    };
+    to_coven_spec(&cfg)
+}
+
 pub(super) fn from_coven_presence(presence: &coven::BotPresence) -> BotPresence {
     match presence {
         coven::BotPresence::Idle => BotPresence::Idle,
@@ -405,6 +420,16 @@ pub(super) fn spawn_event_forwarder(
                         && let Some(source) = lookup_source(&active_threads, &bot_id)
                         && !hub.is_source_busy(&source)
                     {
+                        hub.push_bus(
+                            "bot.errored",
+                            mancer_lua::EventPayload {
+                                source: "bot".to_string(),
+                                bot_id: bot_id.as_str().to_string(),
+                                error: message.chars().take(500).collect(),
+                                ok: false,
+                                ..mancer_lua::EventPayload::default()
+                            },
+                        );
                         hub.send_event(ServerNotice::Error {
                             source: Some(source.clone()),
                             message: cap(message),
@@ -419,6 +444,15 @@ pub(super) fn spawn_event_forwarder(
                 }
                 BotTurnEvent::TakeoverRequested { bot_id, notice } => {
                     if let Some((pid, thread_id)) = lookup_pair(&active_threads, &bot_id) {
+                        hub.push_bus(
+                            "bot.takeover",
+                            mancer_lua::EventPayload {
+                                source: "bot".to_string(),
+                                bot_id: pid.as_str().to_string(),
+                                thread_id: thread_id.clone(),
+                                ..mancer_lua::EventPayload::default()
+                            },
+                        );
                         hub.send_event(ServerNotice::TakeoverRequested {
                             bot_id: pid,
                             thread_id,

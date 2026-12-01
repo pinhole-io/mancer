@@ -11,14 +11,17 @@ use mancer_protocol::{Decision, ToolKind};
 use mancer_schedule::Spec as JobSpec;
 use mancer_services::Spec;
 
+use crate::bots::{self, BotSpec};
+use crate::chief::ChiefSpec;
 use crate::error::LuaError;
-use crate::jobs::{self, FireReport, is_user_automation};
+use crate::jobs::{self, EventPayload, FireReport, is_user_automation};
 use crate::memory::MemoryStore;
-use crate::permissions::{Outcome, Permissions, Query};
+use crate::permissions::{Outcome, PermissionSource, Permissions, Query};
 use crate::services::{self, is_service_source};
 use crate::{PROMPT_BUDGET, TURN_BUDGET, UPDATE_BUDGET};
 
 mod host;
+mod kv;
 mod load;
 
 /// One configured agent. An empty `argv` is not stored here.
@@ -28,6 +31,138 @@ pub struct AgentSpec {
     pub argv: Vec<String>,
     /// Standing instructions for this agent. Empty when the config omits `system`.
     pub system: String,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub default_folder: Option<String>,
+    /// Extra environment entries. Values stay off the process argument list.
+    pub env: Vec<(String, String)>,
+    pub require_review: bool,
+}
+
+impl AgentSpec {
+    pub fn new(name: impl Into<String>, argv: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            argv,
+            system: String::new(),
+            model: None,
+            thinking: None,
+            default_folder: None,
+            env: Vec::new(),
+            require_review: false,
+        }
+    }
+}
+
+/// Fields every middleware hook can read from `ctx`.
+#[derive(Clone, Debug)]
+pub struct HookScope {
+    pub session: String,
+    pub agent: String,
+    pub native_memory: bool,
+    pub source: String,
+    pub thread_id: String,
+    pub project: String,
+    pub unattended: bool,
+}
+
+impl HookScope {
+    pub fn plain(
+        session: impl Into<String>,
+        agent: impl Into<String>,
+        native_memory: bool,
+    ) -> Self {
+        Self {
+            session: session.into(),
+            agent: agent.into(),
+            native_memory,
+            source: String::new(),
+            thread_id: String::new(),
+            project: String::new(),
+            unattended: false,
+        }
+    }
+}
+
+/// One streamed update passed to `on_update`.
+#[derive(Clone, Debug)]
+pub struct UpdateInput {
+    pub scope: HookScope,
+    pub kind: String,
+    pub text: String,
+    pub tool_id: String,
+    pub tool_input: String,
+    pub tool_output: String,
+}
+
+/// Turn metadata passed as the third argument of `on_turn_end`.
+#[derive(Clone, Debug)]
+pub struct TurnEnd {
+    pub scope: HookScope,
+    pub transcript: String,
+    pub prompt: String,
+    pub reply: String,
+    pub ok: bool,
+}
+
+/// One permission question, including the scope that asked.
+#[derive(Clone, Debug)]
+pub struct DecideQuery {
+    pub kind: ToolKind,
+    pub command: Option<String>,
+    pub paths: Vec<PathBuf>,
+    pub project: PathBuf,
+    pub agent: Option<String>,
+    pub bot_id: Option<String>,
+    pub source: PermissionSource,
+    pub tool: Option<String>,
+}
+
+impl DecideQuery {
+    pub fn basic(
+        kind: ToolKind,
+        command: Option<String>,
+        paths: Vec<PathBuf>,
+        project: PathBuf,
+    ) -> Self {
+        Self {
+            kind,
+            command,
+            paths,
+            project,
+            agent: None,
+            bot_id: None,
+            source: PermissionSource::Manual,
+            tool: None,
+        }
+    }
+}
+
+/// Which permission scope supplies the wait timeout.
+#[derive(Clone, Debug)]
+pub struct WaitScope {
+    pub agent: Option<String>,
+    pub bot_id: Option<String>,
+    pub source: PermissionSource,
+    pub project: PathBuf,
+}
+
+/// Hook time limits from `mancer.config`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HookBudget {
+    pub prompt: Duration,
+    pub update: Duration,
+    pub turn: Duration,
+}
+
+impl Default for HookBudget {
+    fn default() -> Self {
+        Self {
+            prompt: PROMPT_BUDGET,
+            update: UPDATE_BUDGET,
+            turn: TURN_BUDGET,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +214,8 @@ pub struct PromptEffect {
 pub struct UpdateEffect {
     pub notes: Vec<HookNote>,
     pub aborted: Option<String>,
+    /// Text returned by `on_update`. `None` keeps the original stream text.
+    pub replacement: Option<String>,
 }
 
 pub struct Runtime {
@@ -158,14 +295,14 @@ impl Runtime {
     }
 
     pub fn fire_job(&self, name: &str, event: &str, service: &str) -> Result<JobFire, LuaError> {
-        match self.call(JobKind::Fire {
-            name: name.to_string(),
-            event: event.to_string(),
-            service: service.to_string(),
-        })? {
-            JobReply::Fire(report) => Ok(JobFire::from(report)),
-            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
-        }
+        self.fire_event(
+            name,
+            event,
+            &EventPayload {
+                service: service.to_string(),
+                ..EventPayload::default()
+            },
+        )
     }
 
     pub async fn fire_job_async(
@@ -174,15 +311,76 @@ impl Runtime {
         event: &str,
         service: &str,
     ) -> Result<JobFire, LuaError> {
+        self.fire_event_async(
+            name,
+            event,
+            &EventPayload {
+                service: service.to_string(),
+                ..EventPayload::default()
+            },
+        )
+        .await
+    }
+
+    pub fn fire_event(
+        &self,
+        name: &str,
+        event: &str,
+        payload: &EventPayload,
+    ) -> Result<JobFire, LuaError> {
+        match self.call(JobKind::Fire {
+            name: name.to_string(),
+            event: event.to_string(),
+            payload: payload.clone(),
+        })? {
+            JobReply::Fire(report) => Ok(JobFire::from(report)),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub async fn fire_event_async(
+        &self,
+        name: &str,
+        event: &str,
+        payload: &EventPayload,
+    ) -> Result<JobFire, LuaError> {
         match self
             .call_async(JobKind::Fire {
                 name: name.to_string(),
                 event: event.to_string(),
-                service: service.to_string(),
+                payload: payload.clone(),
             })
             .await?
         {
             JobReply::Fire(report) => Ok(JobFire::from(report)),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub fn chief(&self) -> Result<ChiefSpec, LuaError> {
+        match self.call(JobKind::Chief)? {
+            JobReply::Chief(spec) => Ok(spec),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub async fn chief_async(&self) -> Result<ChiefSpec, LuaError> {
+        match self.call_async(JobKind::Chief).await? {
+            JobReply::Chief(spec) => Ok(spec),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub fn bots(&self) -> Result<Vec<BotSpec>, LuaError> {
+        match self.call(JobKind::Bots)? {
+            JobReply::Bots(specs) => Ok(specs),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub async fn bots_async(&self) -> Result<Vec<BotSpec>, LuaError> {
+        match self.call_async(JobKind::Bots).await? {
+            JobReply::Bots(specs) => Ok(specs),
             _ => Err(LuaError::Message("unexpected lua reply".to_string())),
         }
     }
@@ -208,15 +406,7 @@ impl Runtime {
         agent: &str,
         native_memory: bool,
     ) -> Result<PromptEffect, LuaError> {
-        match self.call(JobKind::Prompt {
-            session: session.to_string(),
-            text: text.to_string(),
-            agent: agent.to_string(),
-            native_memory,
-        })? {
-            JobReply::Prompt(effect) => Ok(effect),
-            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
-        }
+        self.prepare_scoped(&HookScope::plain(session, agent, native_memory), text)
     }
 
     pub async fn prepare_prompt_async(
@@ -226,12 +416,29 @@ impl Runtime {
         agent: &str,
         native_memory: bool,
     ) -> Result<PromptEffect, LuaError> {
+        self.prepare_scoped_async(&HookScope::plain(session, agent, native_memory), text)
+            .await
+    }
+
+    pub fn prepare_scoped(&self, scope: &HookScope, text: &str) -> Result<PromptEffect, LuaError> {
+        match self.call(JobKind::Prompt {
+            scope: scope.clone(),
+            text: text.to_string(),
+        })? {
+            JobReply::Prompt(effect) => Ok(effect),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub async fn prepare_scoped_async(
+        &self,
+        scope: &HookScope,
+        text: &str,
+    ) -> Result<PromptEffect, LuaError> {
         match self
             .call_async(JobKind::Prompt {
-                session: session.to_string(),
+                scope: scope.clone(),
                 text: text.to_string(),
-                agent: agent.to_string(),
-                native_memory,
             })
             .await?
         {
@@ -247,15 +454,14 @@ impl Runtime {
         kind: &str,
         text: &str,
     ) -> Result<UpdateEffect, LuaError> {
-        match self.call(JobKind::Update {
-            session: session.to_string(),
-            agent: agent.to_string(),
+        self.observe_scoped(UpdateInput {
+            scope: HookScope::plain(session, agent, false),
             kind: kind.to_string(),
             text: text.to_string(),
-        })? {
-            JobReply::Update(effect) => Ok(effect),
-            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
-        }
+            tool_id: String::new(),
+            tool_input: String::new(),
+            tool_output: String::new(),
+        })
     }
 
     pub async fn observe_update_async(
@@ -265,15 +471,26 @@ impl Runtime {
         kind: &str,
         text: &str,
     ) -> Result<UpdateEffect, LuaError> {
-        match self
-            .call_async(JobKind::Update {
-                session: session.to_string(),
-                agent: agent.to_string(),
-                kind: kind.to_string(),
-                text: text.to_string(),
-            })
-            .await?
-        {
+        self.observe_scoped_async(UpdateInput {
+            scope: HookScope::plain(session, agent, false),
+            kind: kind.to_string(),
+            text: text.to_string(),
+            tool_id: String::new(),
+            tool_input: String::new(),
+            tool_output: String::new(),
+        })
+        .await
+    }
+
+    pub fn observe_scoped(&self, input: UpdateInput) -> Result<UpdateEffect, LuaError> {
+        match self.call(JobKind::Update(input))? {
+            JobReply::Update(effect) => Ok(effect),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub async fn observe_scoped_async(&self, input: UpdateInput) -> Result<UpdateEffect, LuaError> {
+        match self.call_async(JobKind::Update(input)).await? {
             JobReply::Update(effect) => Ok(effect),
             _ => Err(LuaError::Message("unexpected lua reply".to_string())),
         }
@@ -286,15 +503,13 @@ impl Runtime {
         transcript: &str,
         native_memory: bool,
     ) -> Result<UpdateEffect, LuaError> {
-        match self.call(JobKind::Turn {
-            session: session.to_string(),
-            agent: agent.to_string(),
+        self.finish_scoped(TurnEnd {
+            scope: HookScope::plain(session, agent, native_memory),
             transcript: transcript.to_string(),
-            native_memory,
-        })? {
-            JobReply::Update(effect) => Ok(effect),
-            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
-        }
+            prompt: String::new(),
+            reply: String::new(),
+            ok: true,
+        })
     }
 
     pub async fn finish_turn_async(
@@ -304,15 +519,25 @@ impl Runtime {
         transcript: &str,
         native_memory: bool,
     ) -> Result<UpdateEffect, LuaError> {
-        match self
-            .call_async(JobKind::Turn {
-                session: session.to_string(),
-                agent: agent.to_string(),
-                transcript: transcript.to_string(),
-                native_memory,
-            })
-            .await?
-        {
+        self.finish_scoped_async(TurnEnd {
+            scope: HookScope::plain(session, agent, native_memory),
+            transcript: transcript.to_string(),
+            prompt: String::new(),
+            reply: String::new(),
+            ok: true,
+        })
+        .await
+    }
+
+    pub fn finish_scoped(&self, end: TurnEnd) -> Result<UpdateEffect, LuaError> {
+        match self.call(JobKind::Turn(end))? {
+            JobReply::Update(effect) => Ok(effect),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub async fn finish_scoped_async(&self, end: TurnEnd) -> Result<UpdateEffect, LuaError> {
+        match self.call_async(JobKind::Turn(end)).await? {
             JobReply::Update(effect) => Ok(effect),
             _ => Err(LuaError::Message("unexpected lua reply".to_string())),
         }
@@ -325,15 +550,12 @@ impl Runtime {
         paths: &[PathBuf],
         project: &Path,
     ) -> Result<Outcome, LuaError> {
-        match self.call(JobKind::Decide {
+        self.decide_query(DecideQuery::basic(
             kind,
-            command: command.map(str::to_string),
-            paths: paths.to_vec(),
-            project: project.to_path_buf(),
-        })? {
-            JobReply::Decide(outcome) => Ok(outcome),
-            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
-        }
+            command.map(str::to_string),
+            paths.to_vec(),
+            project.to_path_buf(),
+        ))
     }
 
     pub async fn decide_async(
@@ -343,22 +565,50 @@ impl Runtime {
         paths: &[PathBuf],
         project: &Path,
     ) -> Result<Outcome, LuaError> {
-        match self
-            .call_async(JobKind::Decide {
-                kind,
-                command: command.map(str::to_string),
-                paths: paths.to_vec(),
-                project: project.to_path_buf(),
-            })
-            .await?
-        {
+        self.decide_query_async(DecideQuery::basic(
+            kind,
+            command.map(str::to_string),
+            paths.to_vec(),
+            project.to_path_buf(),
+        ))
+        .await
+    }
+
+    pub fn decide_query(&self, query: DecideQuery) -> Result<Outcome, LuaError> {
+        match self.call(JobKind::Decide(query))? {
+            JobReply::Decide(outcome) => Ok(outcome),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub async fn decide_query_async(&self, query: DecideQuery) -> Result<Outcome, LuaError> {
+        match self.call_async(JobKind::Decide(query)).await? {
             JobReply::Decide(outcome) => Ok(outcome),
             _ => Err(LuaError::Message("unexpected lua reply".to_string())),
         }
     }
 
     pub fn permission_wait(&self) -> Result<(Duration, Decision), LuaError> {
-        match self.call(JobKind::Wait)? {
+        self.permission_wait_for(WaitScope {
+            agent: None,
+            bot_id: None,
+            source: PermissionSource::Manual,
+            project: PathBuf::new(),
+        })
+    }
+
+    pub async fn permission_wait_async(&self) -> Result<(Duration, Decision), LuaError> {
+        self.permission_wait_for_async(WaitScope {
+            agent: None,
+            bot_id: None,
+            source: PermissionSource::Manual,
+            project: PathBuf::new(),
+        })
+        .await
+    }
+
+    pub fn permission_wait_for(&self, scope: WaitScope) -> Result<(Duration, Decision), LuaError> {
+        match self.call(JobKind::Wait(scope))? {
             JobReply::Wait {
                 timeout,
                 unanswered,
@@ -367,8 +617,11 @@ impl Runtime {
         }
     }
 
-    pub async fn permission_wait_async(&self) -> Result<(Duration, Decision), LuaError> {
-        match self.call_async(JobKind::Wait).await? {
+    pub async fn permission_wait_for_async(
+        &self,
+        scope: WaitScope,
+    ) -> Result<(Duration, Decision), LuaError> {
+        match self.call_async(JobKind::Wait(scope)).await? {
             JobReply::Wait {
                 timeout,
                 unanswered,
@@ -383,7 +636,7 @@ impl Runtime {
             kind,
             reply: ReplyTx::Sync(reply_tx),
         })?;
-        match reply_rx.recv_timeout(Duration::from_secs(2)) {
+        match reply_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.restart()?;
@@ -401,7 +654,7 @@ impl Runtime {
             kind,
             reply: ReplyTx::Async(reply_tx),
         })?;
-        match tokio::time::timeout(Duration::from_secs(2), reply_rx).await {
+        match tokio::time::timeout(Duration::from_secs(3), reply_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(LuaError::Stopped),
             Err(_) => {
@@ -471,37 +724,22 @@ enum JobKind {
     Reload,
     Services,
     Prompt {
-        session: String,
-        text: String,
-        agent: String,
-        native_memory: bool,
-    },
-    Update {
-        session: String,
-        agent: String,
-        kind: String,
+        scope: HookScope,
         text: String,
     },
-    Turn {
-        session: String,
-        agent: String,
-        transcript: String,
-        native_memory: bool,
-    },
-    Decide {
-        kind: ToolKind,
-        command: Option<String>,
-        paths: Vec<PathBuf>,
-        project: PathBuf,
-    },
+    Update(UpdateInput),
+    Turn(TurnEnd),
+    Decide(DecideQuery),
     Agents,
-    Wait,
+    Wait(WaitScope),
     Jobs,
     Fire {
         name: String,
         event: String,
-        service: String,
+        payload: EventPayload,
     },
+    Chief,
+    Bots,
 }
 
 enum JobReply {
@@ -518,6 +756,8 @@ enum JobReply {
     },
     Jobs(Vec<JobSpec>),
     Fire(FireReport),
+    Chief(ChiefSpec),
+    Bots(Vec<BotSpec>),
 }
 
 enum ReplyTx {
@@ -557,6 +797,9 @@ struct Loaded {
     agents: Vec<AgentSpec>,
     services: Vec<Spec>,
     jobs: Vec<JobSpec>,
+    chief: ChiefSpec,
+    bots: Vec<BotSpec>,
+    budgets: HookBudget,
     files: Vec<(PathBuf, String)>,
 }
 
@@ -588,66 +831,58 @@ impl Engine {
             JobKind::Reload => Ok(JobReply::Reload(self.reload())),
             JobKind::Services => Ok(JobReply::Services(self.loaded.services.clone())),
             JobKind::Jobs => Ok(JobReply::Jobs(self.loaded.jobs.clone())),
+            JobKind::Chief => Ok(JobReply::Chief(self.loaded.chief.clone())),
+            JobKind::Bots => Ok(JobReply::Bots(self.loaded.bots.clone())),
             JobKind::Fire {
                 name,
                 event,
-                service,
+                payload,
             } => {
-                let report = with_budget(&self.loaded.budget, crate::TURN_BUDGET, || {
-                    jobs::fire(&self.loaded.lua, &name, &event, &service).map_err(lua_message)
+                let report = with_budget(&self.loaded.budget, self.loaded.budgets.turn, || {
+                    jobs::fire(&self.loaded.lua, &name, &event, &payload).map_err(lua_message)
                 })?;
                 Ok(JobReply::Fire(report))
             }
             JobKind::Agents => Ok(JobReply::Agents(self.loaded.agents.clone())),
-            JobKind::Prompt {
-                session,
-                text,
-                agent,
-                native_memory,
-            } => Ok(JobReply::Prompt(self.loaded.prepare(
-                &session,
-                &text,
-                &agent,
-                native_memory,
-            )?)),
-            JobKind::Update {
-                session,
-                agent,
-                kind,
-                text,
-            } => Ok(JobReply::Update(
-                self.loaded.observe(&session, &agent, &kind, &text)?,
-            )),
-            JobKind::Turn {
-                session,
-                agent,
-                transcript,
-                native_memory,
-            } => Ok(JobReply::Update(self.loaded.finish(
-                &session,
-                &agent,
-                &transcript,
-                native_memory,
-            )?)),
-            JobKind::Decide {
-                kind,
-                command,
-                paths,
-                project,
-            } => {
+            JobKind::Prompt { scope, text } => {
+                Ok(JobReply::Prompt(self.loaded.prepare(&scope, &text)?))
+            }
+            JobKind::Update(input) => Ok(JobReply::Update(self.loaded.observe(input)?)),
+            JobKind::Turn(end) => Ok(JobReply::Update(self.loaded.finish(end)?)),
+            JobKind::Decide(query) => {
                 let outcome = self.loaded.permissions.decide(&Query {
-                    kind,
-                    command: command.as_deref(),
-                    paths: &paths,
-                    project: &project,
+                    kind: query.kind,
+                    command: query.command.as_deref(),
+                    paths: &query.paths,
+                    project: &query.project,
                     config: self.config_dir.as_deref(),
+                    agent: query.agent.as_deref(),
+                    bot_id: query.bot_id.as_deref(),
+                    source: query.source,
+                    tool: query.tool.as_deref(),
                 });
                 Ok(JobReply::Decide(outcome))
             }
-            JobKind::Wait => Ok(JobReply::Wait {
-                timeout: self.loaded.permissions.timeout(),
-                unanswered: self.loaded.permissions.unanswered(),
-            }),
+            JobKind::Wait(scope) => {
+                let project = if scope.project.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(scope.project.as_path())
+                };
+                let (timeout, unanswered) =
+                    self.loaded
+                        .permissions
+                        .wait_for(&crate::permissions::WaitQuery {
+                            agent: scope.agent.as_deref(),
+                            bot_id: scope.bot_id.as_deref(),
+                            source: scope.source,
+                            project,
+                        });
+                Ok(JobReply::Wait {
+                    timeout,
+                    unanswered,
+                })
+            }
         }
     }
 
@@ -676,10 +911,13 @@ impl Loaded {
         let lua = Lua::new_with(libs, LuaOptions::default()).map_err(lua_message)?;
         let budget = Arc::new(Mutex::new(None));
         let active_session = Arc::new(Mutex::new(String::new()));
-        let permissions_slot: Arc<Mutex<Option<Permissions>>> = Arc::new(Mutex::new(None));
+        let permissions_slot = Arc::new(Mutex::new(Permissions::empty()));
         let agents_slot: Arc<Mutex<Vec<AgentSpec>>> = Arc::new(Mutex::new(Vec::new()));
         let services_slot: Arc<Mutex<Vec<Spec>>> = Arc::new(Mutex::new(Vec::new()));
         let jobs_slot: Arc<Mutex<Vec<JobSpec>>> = Arc::new(Mutex::new(Vec::new()));
+        let chief_slot = Arc::new(Mutex::new(ChiefSpec::default()));
+        let bots_slot: Arc<Mutex<Vec<BotSpec>>> = Arc::new(Mutex::new(Vec::new()));
+        let budgets_slot = Arc::new(Mutex::new(HookBudget::default()));
         host::install_host(
             &lua,
             Arc::clone(&memory),
@@ -689,6 +927,10 @@ impl Loaded {
                 agents: Arc::clone(&agents_slot),
                 services: Arc::clone(&services_slot),
                 jobs: Arc::clone(&jobs_slot),
+                chief: Arc::clone(&chief_slot),
+                bots: Arc::clone(&bots_slot),
+                budgets: Arc::clone(&budgets_slot),
+                kv_path: config_dir.map(|dir| dir.join("lua_kv.json")),
             },
             Arc::clone(&budget),
         )?;
@@ -715,6 +957,12 @@ impl Loaded {
                     .map_err(lua_message)?;
             }
         }
+        for (path, text) in files.iter().filter(|(path, _)| bots::is_bot_source(path)) {
+            lua.load(text)
+                .set_name(path.display().to_string())
+                .exec()
+                .map_err(lua_message)?;
+        }
         for (path, text) in files
             .iter()
             .filter(|(path, _)| is_service_source(path) || is_user_automation(path))
@@ -739,6 +987,7 @@ impl Loaded {
                 && catalog.as_ref() != Some(path)
                 && !is_service_source(path)
                 && !is_user_automation(path)
+                && !bots::is_bot_source(path)
         }) {
             let table: Table = lua
                 .load(text)
@@ -751,18 +1000,27 @@ impl Loaded {
         lua.set_named_registry_value("mancer_middleware", list)
             .map_err(lua_message)?;
         let permissions = {
-            let slot = permissions_slot
+            let mut slot = permissions_slot
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            match slot.as_ref() {
-                Some(permissions) => permissions.clone(),
-                None => Permissions::balanced()?,
-            }
+            slot.ensure_global_default()?;
+            slot.clone()
         };
         let agents = agents_slot
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
+        let chief = chief_slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let bots = bots_slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let budgets = *budgets_slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         Ok(Self {
             lua,
             budget,
@@ -771,18 +1029,15 @@ impl Loaded {
             agents,
             services: service_specs,
             jobs: job_specs,
+            chief,
+            bots,
+            budgets,
             files,
         })
     }
 
-    fn prepare(
-        &self,
-        session: &str,
-        text: &str,
-        agent: &str,
-        native_memory: bool,
-    ) -> Result<PromptEffect, LuaError> {
-        self.set_session(session);
+    fn prepare(&self, scope: &HookScope, text: &str) -> Result<PromptEffect, LuaError> {
+        self.set_session(&scope.session);
         let mut current = text.to_string();
         let mut notes = Vec::new();
         let mut aborted = None;
@@ -792,7 +1047,7 @@ impl Loaded {
             .map_err(lua_message)?;
         for value in list.sequence_values::<Table>() {
             let spec = value.map_err(lua_message)?;
-            if !host::applies(&spec, agent)? {
+            if !host::applies(&spec, &scope.agent)? {
                 continue;
             }
             let Some(function) = spec
@@ -802,11 +1057,11 @@ impl Loaded {
                 continue;
             };
             let fail_closed = host::fail_closed(&spec)?;
-            let ctx = host::context(&self.lua, session, agent, native_memory)?;
+            let ctx = host::context(&self.lua, scope)?;
             let prompt = host::Prompt {
                 text: current.clone(),
             };
-            let result = with_budget(&self.budget, PROMPT_BUDGET, || {
+            let result = with_budget(&self.budget, self.budgets.prompt, || {
                 function.call::<Value>((ctx, prompt)).map_err(lua_message)
             });
             match result {
@@ -828,58 +1083,105 @@ impl Loaded {
         })
     }
 
-    fn observe(
-        &self,
-        session: &str,
-        agent: &str,
-        kind: &str,
-        text: &str,
-    ) -> Result<UpdateEffect, LuaError> {
-        self.run_hook(session, agent, UPDATE_BUDGET, |spec, lua| {
-            if !host::subscribed(spec, kind)? {
-                return Ok(());
+    fn observe(&self, input: UpdateInput) -> Result<UpdateEffect, LuaError> {
+        self.set_session(&input.scope.session);
+        let mut notes = Vec::new();
+        let mut aborted = None;
+        let mut current = input.text.clone();
+        let mut replaced = false;
+        let list: Table = self
+            .lua
+            .named_registry_value("mancer_middleware")
+            .map_err(lua_message)?;
+        for value in list.sequence_values::<Table>() {
+            let spec = value.map_err(lua_message)?;
+            if !host::applies(&spec, &input.scope.agent)? {
+                continue;
+            }
+            if !host::subscribed(&spec, &input.kind)? {
+                continue;
             }
             let Some(function) = spec
                 .get::<Option<Function>>("on_update")
                 .map_err(lua_message)?
             else {
-                return Ok(());
+                continue;
             };
-            let ctx = host::context(lua, session, agent, false)?;
-            let update = lua.create_table().map_err(lua_message)?;
-            update.set("type", kind).map_err(lua_message)?;
-            update.set("text", text).map_err(lua_message)?;
-            function.call::<()>((ctx, update)).map_err(lua_message)
+            let fail_closed = host::fail_closed(&spec)?;
+            let result = with_budget(&self.budget, self.budgets.update, || {
+                let ctx = host::context(&self.lua, &input.scope)?;
+                let update = self.lua.create_table().map_err(lua_message)?;
+                update
+                    .set("type", input.kind.as_str())
+                    .map_err(lua_message)?;
+                update.set("text", current.as_str()).map_err(lua_message)?;
+                update
+                    .set("tool_id", input.tool_id.as_str())
+                    .map_err(lua_message)?;
+                update
+                    .set("tool_input", input.tool_input.as_str())
+                    .map_err(lua_message)?;
+                update
+                    .set("tool_output", input.tool_output.as_str())
+                    .map_err(lua_message)?;
+                let returned = function.call::<Value>((ctx, update)).map_err(lua_message)?;
+                if let Value::String(text) = returned {
+                    let text = text.to_str().map_err(lua_message)?.to_string();
+                    if text.len() > 8_000 {
+                        return Err(LuaError::Message("redaction is too long".to_string()));
+                    }
+                    current = text;
+                    replaced = true;
+                }
+                Ok(())
+            });
+            match result {
+                Ok(()) => {}
+                Err(error) if !fail_closed => notes.push(HookNote {
+                    message: cap(&error.to_string()),
+                }),
+                Err(error) => {
+                    aborted = Some(cap(&error.to_string()));
+                    break;
+                }
+            }
+        }
+        Ok(UpdateEffect {
+            notes,
+            aborted,
+            replacement: replaced.then_some(current),
         })
     }
 
-    fn finish(
-        &self,
-        session: &str,
-        agent: &str,
-        transcript: &str,
-        native_memory: bool,
-    ) -> Result<UpdateEffect, LuaError> {
-        self.run_hook(session, agent, TURN_BUDGET, |spec, lua| {
+    fn finish(&self, end: TurnEnd) -> Result<UpdateEffect, LuaError> {
+        self.run_hook(&end.scope, self.budgets.turn, |spec, lua| {
             let Some(function) = spec
                 .get::<Option<Function>>("on_turn_end")
                 .map_err(lua_message)?
             else {
                 return Ok(());
             };
-            let ctx = host::context(lua, session, agent, native_memory)?;
-            function.call::<()>((ctx, transcript)).map_err(lua_message)
+            let ctx = host::context(lua, &end.scope)?;
+            let turn = lua.create_table().map_err(lua_message)?;
+            turn.set("prompt", end.prompt.as_str())
+                .map_err(lua_message)?;
+            turn.set("reply", end.reply.as_str()).map_err(lua_message)?;
+            turn.set("source", end.scope.source.as_str())
+                .map_err(lua_message)?;
+            turn.set("ok", end.ok).map_err(lua_message)?;
+            function
+                .call::<()>((ctx, end.transcript.as_str(), turn))
+                .map_err(lua_message)
         })
     }
 
     fn run_hook(
         &self,
-        session: &str,
-        agent: &str,
+        scope: &HookScope,
         budget: Duration,
         hook: impl Fn(&Table, &Lua) -> Result<(), LuaError>,
     ) -> Result<UpdateEffect, LuaError> {
-        self.set_session(session);
+        self.set_session(&scope.session);
         let mut notes = Vec::new();
         let mut aborted = None;
         let list: Table = self
@@ -888,7 +1190,7 @@ impl Loaded {
             .map_err(lua_message)?;
         for value in list.sequence_values::<Table>() {
             let spec = value.map_err(lua_message)?;
-            if !host::applies(&spec, agent)? {
+            if !host::applies(&spec, &scope.agent)? {
                 continue;
             }
             let fail_closed = host::fail_closed(&spec)?;
@@ -904,7 +1206,11 @@ impl Loaded {
                 }
             }
         }
-        Ok(UpdateEffect { notes, aborted })
+        Ok(UpdateEffect {
+            notes,
+            aborted,
+            replacement: None,
+        })
     }
 
     fn set_session(&self, session: &str) {
@@ -936,7 +1242,7 @@ fn budget_hook(budget: &Mutex<Option<Instant>>) -> mlua::Result<VmState> {
     Ok(VmState::Continue)
 }
 
-fn lua_message(error: mlua::Error) -> LuaError {
+pub(super) fn lua_message(error: mlua::Error) -> LuaError {
     LuaError::Message(cap(&error.to_string()))
 }
 
@@ -957,6 +1263,7 @@ mod tests {
     use super::*;
     use crate::memory::InMemoryStore;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
     fn write_config(dir: &Path, config: &str, middleware: &str) -> Result<(), LuaError> {
@@ -1459,5 +1766,254 @@ return mancer.middleware({
                 "a duplicate agent name was accepted".to_string(),
             )),
         }
+    }
+
+    #[test]
+    fn chief_bots_agents_and_scopes_load_and_reload() -> Result<(), LuaError> {
+        let dir = std::env::temp_dir().join(format!("mancer-lua-custom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bots = dir.join("bots");
+        fs::create_dir_all(&bots).map_err(|source| LuaError::Io {
+            path: bots.clone(),
+            source,
+        })?;
+        fs::write(
+            bots.join("qa.lua"),
+            "mancer.bot({ id = \"qa\", name = \"QA\", vm_mode = \"coding\", role_prompt = \"Find bugs\", wake_prompt = \"Check the build\" })\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: bots.join("qa.lua"),
+            source,
+        })?;
+        write_config(
+            &dir,
+            r#"
+mancer.permissions({ preset = "trusting", fallback = "me" })
+mancer.permissions.for_agent("harn", {
+  rules = { { kind = "execute", tool = "rm", decide = "deny" } },
+})
+mancer.chief({
+  system = "Stay short",
+  system_mode = "replace",
+  model = "stub-model",
+  max_rounds = 4,
+  tools = { "bots_list" },
+})
+mancer.agent({
+  name = "harn",
+  argv = { "harn", "acp" },
+  model = "stub-model",
+  default_folder = "/tmp",
+  env = { MANCER_EXTRA = "1" },
+  require_review = true,
+})
+"#,
+            "return mancer.middleware({ name = \"noop\" })\n",
+        )?;
+        let runtime = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        let chief = runtime.chief()?;
+        assert_eq!(chief.system.as_deref(), Some("Stay short"));
+        assert_eq!(chief.system_mode, crate::SystemMode::Replace);
+        assert_eq!(chief.max_rounds, 4);
+        assert_eq!(
+            chief.tools.as_deref(),
+            Some(["bots_list".to_string()].as_slice())
+        );
+        let bots = runtime.bots()?;
+        assert_eq!(bots.len(), 1);
+        assert_eq!(bots[0].id, "qa");
+        assert_eq!(bots[0].wake_prompt, "Check the build");
+        let agents = runtime.agents()?;
+        assert!(agents[0].require_review);
+        assert_eq!(
+            agents[0].env,
+            vec![("MANCER_EXTRA".to_string(), "1".to_string())]
+        );
+        let project = PathBuf::from("/tmp");
+        let denied = runtime.decide_query(DecideQuery {
+            kind: ToolKind::Execute,
+            command: Some("rm -rf .".to_string()),
+            paths: Vec::new(),
+            project: project.clone(),
+            agent: Some("harn".to_string()),
+            bot_id: None,
+            source: PermissionSource::Manual,
+            tool: Some("rm".to_string()),
+        })?;
+        assert_eq!(denied, Outcome::Deny);
+        let allowed = runtime.decide_query(DecideQuery {
+            kind: ToolKind::Execute,
+            command: Some("ls".to_string()),
+            paths: Vec::new(),
+            project,
+            agent: Some("codex".to_string()),
+            bot_id: None,
+            source: PermissionSource::Manual,
+            tool: Some("ls".to_string()),
+        })?;
+        assert_eq!(allowed, Outcome::Allow);
+        fs::write(
+            dir.join("config.lua"),
+            "mancer.permissions({ preset = \"strict\" })\nmancer.chief({ max_rounds = 2 })\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: dir.join("config.lua"),
+            source,
+        })?;
+        assert_eq!(runtime.reload_if_changed()?, Reload::Applied);
+        assert_eq!(runtime.chief()?.max_rounds, 2);
+        fs::write(
+            dir.join("config.lua"),
+            "mancer.chief({ tools = { \"nope\" } })\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: dir.join("config.lua"),
+            source,
+        })?;
+        match Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default())) {
+            Err(LuaError::Message(message)) if message.contains("nope") => {}
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(LuaError::Message(
+                    "an unknown chief tool was accepted".to_string(),
+                ));
+            }
+        }
+        fs::write(
+            dir.join("agents.lua"),
+            "mancer.agent({ name = \"harn\", argv = { \"harn\" }, env = { LD_PRELOAD = \"x\" } })\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: dir.join("agents.lua"),
+            source,
+        })?;
+        fs::write(
+            dir.join("config.lua"),
+            "mancer.permissions({ preset = \"strict\" })\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: dir.join("config.lua"),
+            source,
+        })?;
+        match Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default())) {
+            Err(LuaError::Message(message)) if message.contains("LD_PRELOAD") => {}
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(LuaError::Message(
+                    "a loader env key was accepted".to_string(),
+                ));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn hooks_redact_turns_and_kv_survives_reload() -> Result<(), LuaError> {
+        let dir = std::env::temp_dir().join(format!("mancer-lua-hook-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_config(
+            &dir,
+            "mancer.permissions({ preset = \"strict\" })\nmancer.config({ prompt_budget_ms = 10 })\n",
+            r#"
+return mancer.middleware({
+  name = "redact",
+  fail = "closed",
+  subscribe = { "tool" },
+  on_update = function(ctx, update)
+    if update.tool_id == "t1" then
+      return "redacted"
+    end
+  end,
+  on_turn_end = function(ctx, transcript, turn)
+    mancer.kv.set("turn", turn.prompt .. "/" .. turn.reply .. "/" .. tostring(turn.ok) .. "/" .. ctx.source)
+  end,
+  on_prompt = function(ctx, prompt)
+    if prompt.text == "store" then
+      mancer.kv.set("note", "remembered")
+    end
+    return prompt
+  end,
+})
+"#,
+        )?;
+        let automations = dir.join("automations");
+        fs::create_dir_all(&automations).map_err(|source| LuaError::Io {
+            path: automations.clone(),
+            source,
+        })?;
+        fs::write(
+            automations.join("watch.lua"),
+            "mancer.on(\"turn.finished\", { name = \"watch\" }, function(ctx, ev)\n  ctx:session({ agent = \"mine\", prompt = ev.agent .. \":\" .. tostring(ev.ok) })\nend)\n",
+        )
+        .map_err(|source| LuaError::Io {
+            path: automations.join("watch.lua"),
+            source,
+        })?;
+        let runtime = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        runtime.prepare_prompt("s", "store", "harn", false)?;
+        let scope = HookScope {
+            session: "s".to_string(),
+            agent: "harn".to_string(),
+            native_memory: false,
+            source: "agent".to_string(),
+            thread_id: "main".to_string(),
+            project: "/tmp".to_string(),
+            unattended: false,
+        };
+        let effect = runtime.observe_scoped(UpdateInput {
+            scope: scope.clone(),
+            kind: "tool".to_string(),
+            text: "secret".to_string(),
+            tool_id: "t1".to_string(),
+            tool_input: String::new(),
+            tool_output: String::new(),
+        })?;
+        assert_eq!(effect.replacement.as_deref(), Some("redacted"));
+        runtime.finish_scoped(TurnEnd {
+            scope,
+            transcript: "hello".to_string(),
+            prompt: "store".to_string(),
+            reply: "done".to_string(),
+            ok: true,
+        })?;
+        let saved = fs::read_to_string(dir.join("lua_kv.json")).map_err(|source| LuaError::Io {
+            path: dir.join("lua_kv.json"),
+            source,
+        })?;
+        if !saved.contains("remembered") || !saved.contains("store/done/true/agent") {
+            return Err(LuaError::Message(saved));
+        }
+        let mode = fs::metadata(dir.join("lua_kv.json"))
+            .map_err(|source| LuaError::Io {
+                path: dir.join("lua_kv.json"),
+                source,
+            })?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let fired = runtime.fire_event(
+            "watch",
+            "turn.finished",
+            &EventPayload {
+                agent: "harn".to_string(),
+                ok: true,
+                ..EventPayload::default()
+            },
+        )?;
+        assert_eq!(fired.prompt, "harn:true");
+        let again = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        let primed = again.prepare_prompt("s", "later", "harn", false)?;
+        assert_eq!(primed.text, "later");
+        let kept = fs::read_to_string(dir.join("lua_kv.json")).map_err(|source| LuaError::Io {
+            path: dir.join("lua_kv.json"),
+            source,
+        })?;
+        if !kept.contains("remembered") {
+            return Err(LuaError::Message(kept));
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

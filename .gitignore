@@ -6,5 +6,6 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
-examples/config/bots/
+examples/config/bots/*
+!examples/config/bots/*.lua
 examples/config/chief/

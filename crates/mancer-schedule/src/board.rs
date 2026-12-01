@@ -351,6 +351,21 @@ impl Board {
         id
     }
 
+    pub fn hold_fresh(&mut self, creators: &[String], known: &[String]) {
+        for slot in &mut self.slots {
+            if slot.spec.owner != Owner::Agent {
+                continue;
+            }
+            if !creators.iter().any(|name| name == &slot.spec.created_by) {
+                continue;
+            }
+            if known.iter().any(|name| name == &slot.spec.name) {
+                continue;
+            }
+            slot.paused = true;
+        }
+    }
+
     pub fn pause(&mut self, name: &str) -> Result<(), ScheduleError> {
         let slot = self
             .slot_mut(name)
@@ -661,6 +676,54 @@ mod tests {
         );
         assert_eq!(board.rows(2_000)[1].last_result.as_str(), "chain cap");
         assert!(board.rows(2_000)[0].paused);
+        Ok(())
+    }
+
+    #[test]
+    fn hold_fresh_pauses_only_a_new_job_from_a_reviewed_creator() -> Result<(), ScheduleError> {
+        let mut board = Board::default();
+        let kept = schedule_spec(
+            "kept".to_string(),
+            parse("every 60s")?,
+            Policy {
+                catch_up: CatchUp::Once,
+                overlap: Overlap::Skip,
+                rate_secs: 60,
+            },
+            Origin {
+                owner: Owner::Agent,
+                created_by: "harn".to_string(),
+                session: String::new(),
+                reason: String::new(),
+            },
+        )?;
+        let fresh = schedule_spec(
+            "fresh".to_string(),
+            parse("every 60s")?,
+            Policy {
+                catch_up: CatchUp::Once,
+                overlap: Overlap::Skip,
+                rate_secs: 60,
+            },
+            Origin {
+                owner: Owner::Agent,
+                created_by: "harn".to_string(),
+                session: String::new(),
+                reason: String::new(),
+            },
+        )?;
+        let other = schedule("user", CatchUp::Once, Overlap::Skip)?;
+        board.reconcile(vec![kept, fresh, other], &[]);
+        board.hold_fresh(&["harn".to_string()], &["kept".to_string()]);
+        let rows = board.rows(0);
+        let paused = |name: &str| {
+            rows.iter()
+                .find(|row| row.name == name)
+                .is_some_and(|row| row.paused)
+        };
+        assert!(!paused("kept"));
+        assert!(paused("fresh"));
+        assert!(!paused("user"));
         Ok(())
     }
 }

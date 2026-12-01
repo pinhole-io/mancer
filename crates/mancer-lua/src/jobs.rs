@@ -11,6 +11,20 @@ use mancer_schedule::{
     parse_rate, parse_when, read_header, schedule_spec,
 };
 
+/// Fields a lifecycle event passes to `mancer.on`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventPayload {
+    pub service: String,
+    pub source: String,
+    pub agent: String,
+    pub bot_id: String,
+    pub thread_id: String,
+    pub review_id: String,
+    pub job: String,
+    pub error: String,
+    pub ok: bool,
+}
+
 pub struct FireReport {
     pub result: String,
     pub message: String,
@@ -185,7 +199,12 @@ pub fn finish(slot: &Mutex<Vec<Spec>>) -> mlua::Result<Vec<Spec>> {
     Ok(specs)
 }
 
-pub fn fire(lua: &Lua, name: &str, event: &str, service: &str) -> mlua::Result<FireReport> {
+pub fn fire(
+    lua: &Lua,
+    name: &str,
+    event: &str,
+    payload: &EventPayload,
+) -> mlua::Result<FireReport> {
     let funcs: Table = lua.named_registry_value("mancer_job_fns")?;
     let func: Function = funcs
         .get(name)
@@ -196,15 +215,24 @@ pub fn fire(lua: &Lua, name: &str, event: &str, service: &str) -> mlua::Result<F
         notes: Mutex::new(Vec::new()),
     })?;
     lua.set_named_registry_value("mancer_fire", state.clone())?;
-    let payload = lua.create_table()?;
-    if !service.is_empty() {
+    let event_table = lua.create_table()?;
+    if !payload.service.is_empty() {
         let service_table = lua.create_table()?;
-        service_table.set("name", service)?;
-        payload.set("service", service_table)?;
+        service_table.set("name", payload.service.clone())?;
+        event_table.set("service", service_table)?;
     }
     if !event.is_empty() {
-        payload.set("name", event)?;
+        event_table.set("name", event)?;
     }
+    event_table.set("source", payload.source.clone())?;
+    event_table.set("agent", payload.agent.clone())?;
+    event_table.set("bot_id", payload.bot_id.clone())?;
+    event_table.set("thread_id", payload.thread_id.clone())?;
+    event_table.set("review_id", payload.review_id.clone())?;
+    event_table.set("job", payload.job.clone())?;
+    event_table.set("error", payload.error.clone())?;
+    event_table.set("ok", payload.ok)?;
+    let payload = event_table;
     let called = func.call::<()>((state.clone(), payload));
     lua.set_named_registry_value("mancer_fire", Value::Nil)?;
     called?;

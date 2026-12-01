@@ -80,10 +80,16 @@ impl SessionDesk for McpSessions {
                 &self.hub.project,
                 &ask,
             );
-            let (timeout, unanswered) = match self.lua.permission_wait() {
-                Ok((wait, default_decision)) => (Some(wait), default_decision),
-                Err(_) => (Some(DEFAULT_APPROVAL_TTL), Decision::Deny),
-            };
+            let (timeout, unanswered) =
+                match self
+                    .lua
+                    .permission_wait_for(crate::server::approvals::wait_scope(
+                        &spec,
+                        &self.hub.project,
+                    )) {
+                    Ok((wait, default_decision)) => (Some(wait), default_decision),
+                    Err(_) => (Some(DEFAULT_APPROVAL_TTL), Decision::Deny),
+                };
             self.hub
                 .request_approval_async(spec, timeout, unanswered)
                 .await

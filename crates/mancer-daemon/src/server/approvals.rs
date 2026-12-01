@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mancer_acp::PermissionAsk;
-use mancer_lua::{Outcome, Reload, Runtime};
+use mancer_lua::{
+    DecideQuery, EventPayload, Outcome, PermissionSource, Reload, Runtime, WaitScope,
+};
 use mancer_protocol::{
     ApprovalList, CODE_NO_PERMISSION, Decision, MAX_FRAME_BYTES, PermissionRequest, RequestId,
     RequestSource, ServerNotice, SessionId, ToolKind, cap,
@@ -178,7 +180,13 @@ impl Hub {
                 forbid_allow_always,
             },
         );
-        self.send_event(ServerNotice::PermissionRequested { request });
+        self.send_event(ServerNotice::PermissionRequested {
+            request: request.clone(),
+        });
+        self.push_bus(
+            "permission.requested",
+            event_payload(&request.source, &request.title),
+        );
 
         let expiry_hub = Arc::clone(self);
         let expiry_id = request_id.clone();
@@ -191,6 +199,10 @@ impl Hub {
                     request_id: expiry_id,
                     decision: effective_unanswered,
                 });
+                expiry_hub.push_bus(
+                    "permission.expired",
+                    event_payload(&entry.request.source, &entry.request.title),
+                );
             }
         });
 
@@ -234,6 +246,76 @@ pub(crate) fn desk_owns_mcp(title: &str) -> bool {
     name.starts_with("mancer_") || name.starts_with("mcp__mancer__")
 }
 
+pub(crate) fn scoped_query(spec: &ApprovalSpec, folder: &Path, paths: Vec<PathBuf>) -> DecideQuery {
+    let (source, agent, bot_id) = scope_parts(&spec.source);
+    DecideQuery {
+        kind: spec.kind,
+        command: spec.command.clone(),
+        paths,
+        project: folder.to_path_buf(),
+        agent,
+        bot_id,
+        source,
+        tool: Some(tool_label(&spec.title)),
+    }
+}
+
+pub(crate) fn wait_scope(spec: &ApprovalSpec, folder: &Path) -> WaitScope {
+    let (source, agent, bot_id) = scope_parts(&spec.source);
+    WaitScope {
+        agent,
+        bot_id,
+        source,
+        project: folder.to_path_buf(),
+    }
+}
+
+fn scope_parts(source: &RequestSource) -> (PermissionSource, Option<String>, Option<String>) {
+    match source {
+        RequestSource::Agent { agent, thread_id } => {
+            let kind = if thread_id.starts_with("job-") {
+                PermissionSource::Schedule
+            } else {
+                PermissionSource::Manual
+            };
+            (kind, Some(agent.clone()), None)
+        }
+        RequestSource::Bot { bot_id, thread_id } => {
+            let kind = if thread_id.starts_with("job-") {
+                PermissionSource::Schedule
+            } else {
+                PermissionSource::Bot
+            };
+            (kind, None, Some(bot_id.as_str().to_string()))
+        }
+        RequestSource::Chief { thread_id } => {
+            let kind = if thread_id.starts_with("job-") {
+                PermissionSource::Schedule
+            } else {
+                PermissionSource::Chief
+            };
+            (kind, None, None)
+        }
+        RequestSource::Mcp { .. } => (PermissionSource::Mcp, None, None),
+    }
+}
+
+fn tool_label(title: &str) -> String {
+    let name = title.strip_prefix("Approve tool call: ").unwrap_or(title);
+    name.split(':').next().unwrap_or(name).trim().to_string()
+}
+
+fn event_payload(source: &RequestSource, title: &str) -> EventPayload {
+    let (kind, agent, bot_id) = scope_parts(source);
+    EventPayload {
+        source: kind.as_str().to_string(),
+        agent: agent.unwrap_or_default(),
+        bot_id: bot_id.unwrap_or_default(),
+        error: title.chars().take(500).collect(),
+        ..EventPayload::default()
+    }
+}
+
 /// Evaluates Lua permissions and, on `Outcome::Ask` (or whenever `requires_human` is true),
 /// enqueues a durable approval on `Hub`.
 ///
@@ -263,12 +345,13 @@ pub(crate) async fn evaluate_approval_async(
         .as_deref()
         .map(|joined| joined.lines().map(PathBuf::from).collect())
         .unwrap_or_default();
-    let outcome = lua.decide(spec.kind, spec.command.as_deref(), &paths, folder);
+    let query = scoped_query(&spec, folder, paths);
+    let outcome = lua.decide_query(query);
     match outcome {
         Ok(Outcome::Deny) => Decision::Deny,
         Ok(Outcome::Allow) if !spec.forbids_allow_always() => Decision::Allow,
         Ok(Outcome::Allow | Outcome::Ask) => {
-            let (timeout, unanswered) = match lua.permission_wait() {
+            let (timeout, unanswered) = match lua.permission_wait_for(wait_scope(&spec, folder)) {
                 Ok((wait, default_decision)) => (Some(wait), default_decision),
                 Err(_) => (Some(DEFAULT_APPROVAL_TTL), Decision::Deny),
             };
@@ -306,4 +389,54 @@ pub(crate) fn wait_for_decision(
     unanswered: Decision,
 ) -> Decision {
     rx.recv_timeout(timeout).unwrap_or(unanswered)
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn spec(source: RequestSource) -> ApprovalSpec {
+        ApprovalSpec {
+            source,
+            kind: ToolKind::Execute,
+            title: "Approve tool call: rm".to_string(),
+            command: Some("rm".to_string()),
+            path: None,
+            project: Some("/work/acme".to_string()),
+            resource: None,
+            input: String::new(),
+            requires_human: false,
+        }
+    }
+
+    #[test]
+    fn query_scope_follows_the_caller_and_a_human_lock_stays() {
+        let folder = PathBuf::from("/work/acme");
+        let job = spec(RequestSource::Agent {
+            agent: "harn".to_string(),
+            thread_id: "job-1".to_string(),
+        });
+        let query = scoped_query(&job, &folder, Vec::new());
+        assert_eq!(query.source, PermissionSource::Schedule);
+        assert_eq!(query.agent.as_deref(), Some("harn"));
+        assert_eq!(query.tool.as_deref(), Some("rm"));
+        let desk = spec(RequestSource::Agent {
+            agent: "harn".to_string(),
+            thread_id: "main".to_string(),
+        });
+        assert_eq!(
+            scoped_query(&desk, &folder, Vec::new()).source,
+            PermissionSource::Manual
+        );
+        let chief = spec(RequestSource::Chief {
+            thread_id: "job-2".to_string(),
+        });
+        assert_eq!(
+            scoped_query(&chief, &folder, Vec::new()).source,
+            PermissionSource::Schedule
+        );
+        let mut locked = desk;
+        locked.requires_human = true;
+        assert!(locked.forbids_allow_always());
+    }
 }

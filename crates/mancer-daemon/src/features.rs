@@ -65,11 +65,11 @@ pub(crate) async fn apply(
     } else {
         services.stop_all();
     }
-    if !flags.bots {
-        if let Ok(list) = bots.list_bots().await {
-            for bot in list.bots {
-                let _ = bots.pause_bot(&bot.config.id).await;
-            }
+    if !flags.bots
+        && let Ok(list) = bots.list_bots().await
+    {
+        for bot in list.bots {
+            let _ = bots.pause_bot(&bot.config.id).await;
         }
     }
 }
@@ -126,17 +126,17 @@ mod tests {
     use super::FeatureGate;
 
     #[test]
-    fn a_missing_file_is_on_and_a_saved_flag_stays_off() {
+    fn a_missing_file_is_on_and_a_saved_flag_stays_off() -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!("mancer-features-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
         let gate = FeatureGate::open(Some(&dir));
         assert!(gate.get().jobs);
         let mut flags = gate.get();
         flags.jobs = false;
-        gate.store(flags).expect("store");
+        gate.store(flags).map_err(|error| error.to_string())?;
         let mode = std::fs::metadata(dir.join("features.json"))
-            .expect("file")
+            .map_err(|error| error.to_string())?
             .permissions()
             .mode()
             & 0o777;
@@ -145,5 +145,6 @@ mod tests {
         assert!(!again.get().jobs);
         assert!(again.get().services);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

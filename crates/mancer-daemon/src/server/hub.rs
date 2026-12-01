@@ -48,10 +48,16 @@ pub(super) struct OpenViewState {
     pub(super) open_seq: u64,
 }
 
+pub(crate) struct BusEvent {
+    pub name: String,
+    pub payload: mancer_lua::EventPayload,
+}
+
 pub(crate) struct Hub {
     connections: Mutex<HashMap<ConnId, ConnEntry>>,
     active_turns: Mutex<HashMap<TurnSource, ActiveTurn>>,
     pub(super) approvals: Mutex<BTreeMap<u64, PendingApproval>>,
+    bus: Mutex<Vec<BusEvent>>,
     view: Mutex<OpenViewState>,
     next_id: AtomicU64,
     next_conn: AtomicU64,
@@ -65,6 +71,7 @@ impl Hub {
             connections: Mutex::new(HashMap::new()),
             active_turns: Mutex::new(HashMap::new()),
             approvals: Mutex::new(BTreeMap::new()),
+            bus: Mutex::new(Vec::new()),
             view: Mutex::new(OpenViewState {
                 open_agent: String::new(),
                 open_thread: String::new(),
@@ -266,6 +273,21 @@ impl Hub {
         if let Some(frame) = encode_error(id, code, message).ok().and_then(pack_frame) {
             self.unicast_frame(conn_id, frame);
         }
+    }
+
+    pub(crate) fn push_bus(&self, name: &str, payload: mancer_lua::EventPayload) {
+        let mut bus = lock(&self.bus);
+        if bus.len() >= 64 {
+            bus.remove(0);
+        }
+        bus.push(BusEvent {
+            name: name.to_string(),
+            payload,
+        });
+    }
+
+    pub(crate) fn drain_bus(&self) -> Vec<BusEvent> {
+        std::mem::take(&mut *lock(&self.bus))
     }
 
     pub(crate) fn send_event(&self, notice: ServerNotice) {

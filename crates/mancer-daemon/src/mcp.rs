@@ -190,7 +190,16 @@ pub(crate) async fn require_allow(
 ) -> Result<(), String> {
     let _ = lua.reload_if_changed();
     match lua
-        .decide(kind, command, paths, project)
+        .decide_query(mancer_lua::DecideQuery {
+            kind,
+            command: command.map(str::to_string),
+            paths: paths.to_vec(),
+            project: project.to_path_buf(),
+            agent: None,
+            bot_id: None,
+            source: mancer_lua::PermissionSource::Mcp,
+            tool: command.map(str::to_string),
+        })
         .map_err(|error| error.to_string())?
     {
         Outcome::Allow => Ok(()),
@@ -203,7 +212,16 @@ pub(crate) async fn require_allow(
 fn shell_not_denied(lua: &Runtime, project: &Path, run: &str) -> Result<(), String> {
     let _ = lua.reload_if_changed();
     match lua
-        .decide(ToolKind::Execute, Some(run), &[], project)
+        .decide_query(mancer_lua::DecideQuery {
+            kind: ToolKind::Execute,
+            command: Some(run.to_string()),
+            paths: Vec::new(),
+            project: project.to_path_buf(),
+            agent: None,
+            bot_id: None,
+            source: mancer_lua::PermissionSource::Mcp,
+            tool: Some(run.to_string()),
+        })
         .map_err(|error| error.to_string())?
     {
         Outcome::Deny => Err("permission required".to_string()),
@@ -220,7 +238,16 @@ async fn require_named(
 ) -> Result<(), String> {
     let _ = lua.reload_if_changed();
     match lua
-        .decide(ToolKind::Execute, Some(action), &[], project)
+        .decide_query(mancer_lua::DecideQuery {
+            kind: ToolKind::Execute,
+            command: Some(action.to_string()),
+            paths: Vec::new(),
+            project: project.to_path_buf(),
+            agent: None,
+            bot_id: None,
+            source: mancer_lua::PermissionSource::Mcp,
+            tool: Some(action.to_string()),
+        })
         .map_err(|error| error.to_string())?
     {
         Outcome::Allow => Ok(()),
@@ -660,6 +687,15 @@ async fn review_action(parts: &McpParts, args: &Value) -> Result<Value, String> 
                 return Err("the review did not open".to_string());
             }
             parts.sessions.notify_review(&id);
+            let _ = parts.jobs.emit_event(
+                &parts.lua,
+                "review.opened",
+                &mancer_lua::EventPayload {
+                    review_id: id.clone(),
+                    source: "mcp".to_string(),
+                    ..mancer_lua::EventPayload::default()
+                },
+            );
             wrote(parts, "reviews.open", &id, Ok(value))
         }
         other => Err(format!("unknown action {other}")),

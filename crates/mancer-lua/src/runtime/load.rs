@@ -22,6 +22,7 @@ pub(super) fn read_files(config_dir: Option<&Path>) -> Result<Vec<(PathBuf, Stri
     if catalog.is_file() {
         files.push(read_source(&catalog)?);
     }
+    push_dir(&mut files, &dir.join("bots"))?;
     let middleware = dir.join("middleware");
     if middleware.is_dir() {
         let mut paths = Vec::new();
@@ -89,6 +90,31 @@ pub(super) fn read_files(config_dir: Option<&Path>) -> Result<Vec<(PathBuf, Stri
         }
     }
     Ok(files)
+}
+
+fn push_dir(files: &mut Vec<(PathBuf, String)>, dir: &Path) -> Result<(), LuaError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|source| LuaError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| LuaError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "lua") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    for path in paths {
+        files.push(read_source(&path)?);
+    }
+    Ok(())
 }
 
 fn read_source(path: &Path) -> Result<(PathBuf, String), LuaError> {

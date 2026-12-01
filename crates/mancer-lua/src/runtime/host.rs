@@ -1,26 +1,36 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mlua::{Function, HookTriggers, Lua, Table, UserData, UserDataFields, UserDataMethods, Value};
 
-use mancer_protocol::{agent_name_from_program, valid_agent_name, valid_agent_word};
+use mancer_protocol::{
+    agent_name_from_program, valid_agent_name, valid_agent_word, valid_bot_id, valid_host_folder,
+};
 use mancer_schedule::Spec as JobSpec;
 use mancer_services::Spec;
 
+use crate::bots::{self, BotDraft, BotSpec};
+use crate::chief::{ChiefDraft, ChiefSpec};
+use crate::env::checked_env;
 use crate::error::LuaError;
 use crate::jobs::{self};
 use crate::memory::MemoryStore;
-use crate::permissions::{self, Permissions, RawRule};
+use crate::permissions::{self, PermissionSource, Permissions, RawRule, ScopeTarget};
 use crate::services::{self};
 
 use super::*;
 use super::{budget_hook, cap, lua_message};
 
 pub(super) struct HostSlots {
-    pub(super) permissions: Arc<Mutex<Option<Permissions>>>,
+    pub(super) permissions: Arc<Mutex<Permissions>>,
     pub(super) agents: Arc<Mutex<Vec<AgentSpec>>>,
     pub(super) services: Arc<Mutex<Vec<Spec>>>,
     pub(super) jobs: Arc<Mutex<Vec<JobSpec>>>,
+    pub(super) chief: Arc<Mutex<ChiefSpec>>,
+    pub(super) bots: Arc<Mutex<Vec<BotSpec>>>,
+    pub(super) budgets: Arc<Mutex<HookBudget>>,
+    pub(super) kv_path: Option<PathBuf>,
 }
 
 pub(super) fn install_host(
@@ -35,6 +45,10 @@ pub(super) fn install_host(
         agents: agents_slot,
         services: services_slot,
         jobs: jobs_slot,
+        chief: chief_slot,
+        bots: bots_slot,
+        budgets: budgets_slot,
+        kv_path,
     } = slots;
     let hook_budget = Arc::clone(&budget);
     lua.set_hook(
@@ -42,6 +56,9 @@ pub(super) fn install_host(
         move |_lua, _debug| budget_hook(&hook_budget),
     );
     let kv = lua.create_table().map_err(lua_message)?;
+    if let Some(path) = kv_path.as_ref() {
+        super::kv::load(&kv, path)?;
+    }
     lua.set_named_registry_value("mancer_kv", kv)
         .map_err(lua_message)?;
     let job_fns = lua.create_table().map_err(lua_message)?;
@@ -67,12 +84,32 @@ pub(super) fn install_host(
             .map_err(lua_message)?,
         )
         .map_err(lua_message)?;
-    mancer.set("kv", kv_table(lua)?).map_err(lua_message)?;
-    let permissions_fn = lua
-        .create_function(move |_lua, spec: Table| store_permissions(&spec, &permissions_slot))
+    mancer
+        .set("kv", kv_table(lua, kv_path)?)
         .map_err(lua_message)?;
     mancer
-        .set("permissions", permissions_fn)
+        .set("permissions", permissions_table(lua, permissions_slot)?)
+        .map_err(lua_message)?;
+    mancer
+        .set(
+            "config",
+            lua.create_function(move |_lua, spec: Table| store_config(&spec, &budgets_slot))
+                .map_err(lua_message)?,
+        )
+        .map_err(lua_message)?;
+    mancer
+        .set(
+            "chief",
+            lua.create_function(move |_lua, spec: Table| store_chief(&spec, &chief_slot))
+                .map_err(lua_message)?,
+        )
+        .map_err(lua_message)?;
+    mancer
+        .set(
+            "bot",
+            lua.create_function(move |_lua, spec: Table| store_bot(&spec, &bots_slot))
+                .map_err(lua_message)?,
+        )
         .map_err(lua_message)?;
     let agent_fn = lua
         .create_function(move |_lua, spec: Table| store_agent(&spec, &agents_slot))
@@ -212,20 +249,29 @@ fn memory_table(
     Ok(table)
 }
 
-fn kv_table(lua: &Lua) -> Result<Table, LuaError> {
+fn kv_table(lua: &Lua, path: Option<PathBuf>) -> Result<Table, LuaError> {
     let table = lua.create_table().map_err(lua_message)?;
     table
         .set(
             "set",
-            lua.create_function(|lua, (key, value): (String, String)| {
-                if key.len() > 256 || value.len() > 4096 {
+            lua.create_function(move |lua, (key, value): (String, String)| {
+                if key.len() > 256
+                    || value.len() > 4096
+                    || key.contains('\0')
+                    || value.contains('\0')
+                {
                     return Err(mlua::Error::external("kv entry is too large"));
                 }
                 let kv: Table = lua.named_registry_value("mancer_kv")?;
-                if kv.raw_len() >= 128 && kv.get::<Option<String>>(key.as_str())?.is_none() {
+                let occupied = kv.get::<Option<String>>(key.as_str())?.is_some();
+                if !occupied && kv_len(&kv)? >= 128 {
                     return Err(mlua::Error::external("kv is full"));
                 }
-                kv.set(key, value)?;
+                kv.set(key.clone(), value)?;
+                if let Some(path) = path.as_ref() {
+                    super::kv::save(&kv, path)
+                        .map_err(|error| mlua::Error::external(error.to_string()))?;
+                }
                 Ok(())
             })
             .map_err(lua_message)?,
@@ -245,7 +291,88 @@ fn kv_table(lua: &Lua) -> Result<Table, LuaError> {
     Ok(table)
 }
 
-fn store_permissions(spec: &Table, slot: &Mutex<Option<Permissions>>) -> mlua::Result<()> {
+fn kv_len(table: &Table) -> mlua::Result<usize> {
+    let mut count = 0usize;
+    for pair in table.pairs::<String, Value>() {
+        pair?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn permissions_table(lua: &Lua, slot: Arc<Mutex<Permissions>>) -> Result<Table, LuaError> {
+    let table = lua.create_table().map_err(lua_message)?;
+    let global_slot = Arc::clone(&slot);
+    let call = lua
+        .create_function(move |_lua, (_self, spec): (Table, Table)| {
+            store_permissions(&spec, &global_slot, None)
+        })
+        .map_err(lua_message)?;
+    let meta = lua.create_table().map_err(lua_message)?;
+    meta.set("__call", call).map_err(lua_message)?;
+    table.set_metatable(Some(meta));
+    let agent_slot = Arc::clone(&slot);
+    table
+        .set(
+            "for_agent",
+            lua.create_function(move |_lua, (name, spec): (String, Table)| {
+                if !valid_agent_name(&name) {
+                    return Err(mlua::Error::external("invalid agent name"));
+                }
+                store_permissions(&spec, &agent_slot, Some(ScopeTarget::Agent(name)))
+            })
+            .map_err(lua_message)?,
+        )
+        .map_err(lua_message)?;
+    let bot_slot = Arc::clone(&slot);
+    table
+        .set(
+            "for_bot",
+            lua.create_function(move |_lua, (id, spec): (String, Table)| {
+                if !valid_bot_id(&id) {
+                    return Err(mlua::Error::external("invalid bot id"));
+                }
+                store_permissions(&spec, &bot_slot, Some(ScopeTarget::Bot(id)))
+            })
+            .map_err(lua_message)?,
+        )
+        .map_err(lua_message)?;
+    let source_slot = Arc::clone(&slot);
+    table
+        .set(
+            "for_source",
+            lua.create_function(move |_lua, (name, spec): (String, Table)| {
+                let source = PermissionSource::parse(&name)
+                    .map_err(|error| mlua::Error::external(error.to_string()))?;
+                store_permissions(&spec, &source_slot, Some(ScopeTarget::Source(source)))
+            })
+            .map_err(lua_message)?,
+        )
+        .map_err(lua_message)?;
+    table
+        .set(
+            "for_project",
+            lua.create_function(move |_lua, (path, spec): (String, Table)| {
+                if !valid_host_folder(&path) {
+                    return Err(mlua::Error::external("invalid project path"));
+                }
+                store_permissions(
+                    &spec,
+                    &slot,
+                    Some(ScopeTarget::Project(PathBuf::from(path))),
+                )
+            })
+            .map_err(lua_message)?,
+        )
+        .map_err(lua_message)?;
+    Ok(table)
+}
+
+fn store_permissions(
+    spec: &Table,
+    slot: &Mutex<Permissions>,
+    target: Option<ScopeTarget>,
+) -> mlua::Result<()> {
     let preset: Option<String> = spec.get("preset")?;
     let fallback: Option<String> = spec.get("fallback")?;
     let timeout: Option<String> = spec.get("timeout")?;
@@ -257,21 +384,108 @@ fn store_permissions(spec: &Table, slot: &Mutex<Option<Permissions>>) -> mlua::R
             rules.push(RawRule {
                 kind: rule.get("kind")?,
                 command: rule.get("command")?,
+                tool: rule.get("tool")?,
                 inside: rule.get("inside")?,
                 outside: rule.get("outside")?,
                 decide: rule.get("decide")?,
             });
         }
     }
-    let parsed = permissions::parse_spec(
+    let defaults = target.is_none();
+    let draft = permissions::parse_scope(
         preset.as_deref(),
         fallback.as_deref(),
         timeout.as_deref(),
         unanswered.as_deref(),
         rules,
+        defaults,
     )
     .map_err(|error| mlua::Error::external(error.to_string()))?;
-    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(parsed);
+    let mut guard = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+    guard
+        .install(target.unwrap_or(ScopeTarget::Global), draft)
+        .map_err(|error| mlua::Error::external(error.to_string()))?;
+    Ok(())
+}
+
+fn store_config(spec: &Table, slot: &Mutex<HookBudget>) -> mlua::Result<()> {
+    let mut budget = HookBudget::default();
+    if let Some(ms) = spec.get::<Option<u64>>("prompt_budget_ms")? {
+        budget.prompt = clamp_budget(ms);
+    }
+    if let Some(ms) = spec.get::<Option<u64>>("update_budget_ms")? {
+        budget.update = clamp_budget(ms);
+    }
+    if let Some(ms) = spec.get::<Option<u64>>("turn_budget_ms")? {
+        budget.turn = clamp_budget(ms);
+    }
+    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = budget;
+    Ok(())
+}
+
+fn clamp_budget(ms: u64) -> Duration {
+    Duration::from_millis(ms.clamp(10, 2_000))
+}
+
+fn store_chief(spec: &Table, slot: &Mutex<ChiefSpec>) -> mlua::Result<()> {
+    let tools = match spec.get::<Option<Table>>("tools")? {
+        None => None,
+        Some(list) => {
+            let mut names = Vec::new();
+            for value in list.sequence_values::<String>() {
+                names.push(value?);
+            }
+            Some(names)
+        }
+    };
+    let draft = ChiefDraft {
+        system: spec.get("system")?,
+        system_mode: spec.get("system_mode")?,
+        model: spec.get("model")?,
+        thinking: spec.get("thinking")?,
+        max_rounds: spec.get("max_rounds")?,
+        tools,
+    };
+    let parsed =
+        ChiefSpec::from_draft(draft).map_err(|error| mlua::Error::external(error.to_string()))?;
+    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = parsed;
+    Ok(())
+}
+
+fn store_bot(spec: &Table, slot: &Mutex<Vec<BotSpec>>) -> mlua::Result<()> {
+    let credentials = match spec.get::<Option<Table>>("credentials")? {
+        None => Vec::new(),
+        Some(list) => {
+            let mut aliases = Vec::new();
+            for value in list.sequence_values::<String>() {
+                aliases.push(value?);
+            }
+            aliases
+        }
+    };
+    let vm_mode: String = spec.get("vm_mode")?;
+    let draft = BotDraft {
+        id: spec.get("id")?,
+        name: spec.get("name")?,
+        vm_mode,
+        role_prompt: spec.get("role_prompt")?,
+        wake_prompt: spec.get("wake_prompt")?,
+        model: spec.get("model")?,
+        thinking: spec.get("thinking")?,
+        project: spec.get("project")?,
+        profile_id: spec.get("profile_id")?,
+        credentials,
+    };
+    let parsed =
+        BotSpec::from_draft(draft).map_err(|error| mlua::Error::external(error.to_string()))?;
+    let mut bots = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+    if bots.len() >= bots::BOT_CAP {
+        return Err(mlua::Error::external("too many bots"));
+    }
+    if bots.iter().any(|bot| bot.id == parsed.id) {
+        return Err(mlua::Error::external("duplicate bot id"));
+    }
+    bots.push(parsed);
     Ok(())
 }
 
@@ -302,8 +516,52 @@ fn store_agent(spec: &Table, slot: &Mutex<Vec<AgentSpec>>) -> mlua::Result<()> {
         return Err(mlua::Error::external("duplicate agent name"));
     }
     let system = agent_system(spec)?;
-    agents.push(AgentSpec { name, argv, system });
+    let model = optional_line(spec, "model")?;
+    let thinking = optional_line(spec, "thinking")?;
+    let default_folder = match spec.get::<Option<String>>("default_folder")? {
+        Some(folder) if !folder.trim().is_empty() => {
+            if !valid_host_folder(folder.trim()) {
+                return Err(mlua::Error::external("invalid default_folder"));
+            }
+            Some(folder.trim().to_string())
+        }
+        _ => None,
+    };
+    let env = match spec.get::<Option<Table>>("env")? {
+        None => Vec::new(),
+        Some(table) => {
+            let mut pairs = Vec::new();
+            for pair in table.pairs::<String, String>() {
+                pairs.push(pair?);
+            }
+            checked_env(pairs).map_err(|error| mlua::Error::external(error.to_string()))?
+        }
+    };
+    let require_review = spec.get::<Option<bool>>("require_review")?.unwrap_or(false);
+    let mut agent = AgentSpec::new(name, argv);
+    agent.system = system;
+    agent.model = model;
+    agent.thinking = thinking;
+    agent.default_folder = default_folder;
+    agent.env = env;
+    agent.require_review = require_review;
+    agents.push(agent);
     Ok(())
+}
+
+fn optional_line(spec: &Table, key: &str) -> mlua::Result<Option<String>> {
+    let value: Option<String> = spec.get(key)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let value = value.trim().to_string();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.contains(['\0', '\n', '\r']) || value.len() > 128 {
+        return Err(mlua::Error::external(format!("invalid {key}")));
+    }
+    Ok(Some(value))
 }
 
 const SYSTEM_LIMIT: usize = 8 * 1024;
@@ -327,21 +585,27 @@ fn same_session(active: &Mutex<String>, session: &str) -> mlua::Result<()> {
     Ok(())
 }
 
-pub(super) fn context(
-    lua: &Lua,
-    session: &str,
-    agent: &str,
-    native_memory: bool,
-) -> Result<Table, LuaError> {
+pub(super) fn context(lua: &Lua, scope: &HookScope) -> Result<Table, LuaError> {
     let meta = lua.create_table().map_err(lua_message)?;
-    meta.set("nativeMemory", native_memory)
+    meta.set("nativeMemory", scope.native_memory)
         .map_err(lua_message)?;
     let agent_table = lua.create_table().map_err(lua_message)?;
-    agent_table.set("name", agent).map_err(lua_message)?;
+    agent_table
+        .set("name", scope.agent.as_str())
+        .map_err(lua_message)?;
     agent_table.set("meta", meta).map_err(lua_message)?;
     let ctx = lua.create_table().map_err(lua_message)?;
-    ctx.set("session", session).map_err(lua_message)?;
+    ctx.set("session", scope.session.as_str())
+        .map_err(lua_message)?;
     ctx.set("agent", agent_table).map_err(lua_message)?;
+    ctx.set("source", scope.source.as_str())
+        .map_err(lua_message)?;
+    ctx.set("thread_id", scope.thread_id.as_str())
+        .map_err(lua_message)?;
+    ctx.set("project", scope.project.as_str())
+        .map_err(lua_message)?;
+    ctx.set("unattended", scope.unattended)
+        .map_err(lua_message)?;
     Ok(ctx)
 }
 

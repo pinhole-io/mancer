@@ -245,6 +245,13 @@ pub(super) async fn open_agent_thread_async(
     folder: Option<&str>,
 ) -> Result<(String, String, PathBuf, serde_json::Value), String> {
     let name = lock(roster).pick(agent)?;
+    let spec = lock(roster).spec_of(&name);
+    let default_folder = if folder.is_none() && thread_id.is_none() {
+        spec.default_folder.clone()
+    } else {
+        None
+    };
+    let folder = folder.or(default_folder.as_deref());
     let path = open_folder(project, thread_id, folder)?;
     let attached = agents::attach(roster, &name, thread_id, &path).await?;
     match attached {
@@ -270,6 +277,12 @@ pub(super) async fn open_agent_thread_async(
                 .map(PathBuf::from)
                 .unwrap_or(path);
             brain.set_thread_id(&id);
+            if let Some(model) = spec.model.as_deref().filter(|model| !model.is_empty()) {
+                let _ = agent_set_model_value(&brain, model).await;
+            }
+            if let Some(thinking) = spec.thinking.as_deref().filter(|level| !level.is_empty()) {
+                let _ = agent_set_thinking_value(&brain, thinking).await;
+            }
             agents::store_thread(roster, &name, &id, brain, &preview, &updated, &folder_path)?;
             Ok((name, id, folder_path, value))
         }
@@ -691,12 +704,10 @@ pub(super) fn config_set(
         agents
             .into_iter()
             .map(|agent| {
-                let system = guard.system_of(&agent.name);
-                mancer_lua::AgentSpec {
-                    name: agent.name,
-                    argv: agent.argv,
-                    system,
-                }
+                let mut kept = guard.spec_of(&agent.name);
+                kept.name = agent.name;
+                kept.argv = agent.argv;
+                kept
             })
             .collect::<Vec<_>>()
     };

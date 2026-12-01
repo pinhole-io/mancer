@@ -58,12 +58,16 @@ pub(super) struct ChiefToolContext {
 
 pub(super) async fn register_chief_tools(
     registry: &ToolRegistry,
+    allow: Option<&[String]>,
     ctx: ChiefToolContext,
 ) -> Result<(), String> {
     let policy = ToolRetryPolicy {
         on_error: OnToolError::Skip,
     };
     for kind in ChiefToolKind::ALL {
+        if allow.is_some_and(|names| !names.iter().any(|name| name == kind.name())) {
+            continue;
+        }
         registry
             .register_with_policy(
                 Arc::new(ChiefTool {
@@ -121,6 +125,29 @@ impl ChiefToolKind {
         Self::ReviewsList,
         Self::ReviewsDiff,
     ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::BotsList => "bots_list",
+            Self::BotsStatus => "bots_status",
+            Self::BotsCreate => "bots_create",
+            Self::BotsDelegate => "bots_delegate",
+            Self::BotsWake => "bots_wake",
+            Self::BotsPause => "bots_pause",
+            Self::SessionsList => "sessions_list",
+            Self::SessionsDelegate => "sessions_delegate",
+            Self::AutomationsList => "automations_list",
+            Self::AutomationsSave => "automations_save",
+            Self::AutomationsPause => "automations_pause",
+            Self::AutomationsResume => "automations_resume",
+            Self::ServicesList => "services_list",
+            Self::ServicesStart => "services_start",
+            Self::ServicesStop => "services_stop",
+            Self::ServicesRestart => "services_restart",
+            Self::ReviewsList => "reviews_list",
+            Self::ReviewsDiff => "reviews_diff",
+        }
+    }
 }
 
 struct ChiefTool {
@@ -211,7 +238,9 @@ impl Tool for ChiefTool {
             )
             .with_description("Pause an active Coven bot and cancel any pending wake."),
             ChiefToolKind::SessionsList => ToolSpec::new("sessions_list", tool_schema(vec![], &[]))
-                .with_description("List existing agent threads."),
+                .with_description(
+                    "List existing agent threads. An empty list means there are no threads. Do not call this again for the same question.",
+                ),
             ChiefToolKind::SessionsDelegate => ToolSpec::new(
                 "sessions_delegate",
                 tool_schema(
@@ -392,7 +421,16 @@ async fn require_chief_approval(
 fn shell_not_denied(lua: &Runtime, project: &Path, run: &str) -> Result<(), String> {
     let _ = lua.reload_if_changed();
     match lua
-        .decide(ToolKind::Execute, Some(run), &[], project)
+        .decide_query(mancer_lua::DecideQuery {
+            kind: ToolKind::Execute,
+            command: Some(run.to_string()),
+            paths: Vec::new(),
+            project: project.to_path_buf(),
+            agent: None,
+            bot_id: None,
+            source: mancer_lua::PermissionSource::Chief,
+            tool: None,
+        })
         .map_err(|err| err.to_string())?
     {
         Outcome::Deny => Err("permission required".to_string()),
@@ -835,7 +873,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let ctx = test_context(tmp.path()).await?;
         let registry = ToolRegistry::new();
-        register_chief_tools(&registry, ctx).await?;
+        register_chief_tools(&registry, None, ctx).await?;
 
         let specs = registry.list_specs().await;
         let mut by_name: BTreeMap<String, ToolSpec> = specs

@@ -23,10 +23,80 @@ impl Outcome {
     }
 }
 
+/// Where a permission prompt came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionSource {
+    Manual,
+    Schedule,
+    Event,
+    Bot,
+    Chief,
+    Mcp,
+}
+
+impl PermissionSource {
+    pub fn parse(value: &str) -> Result<Self, LuaError> {
+        match value {
+            "manual" => Ok(Self::Manual),
+            "schedule" => Ok(Self::Schedule),
+            "event" => Ok(Self::Event),
+            "bot" => Ok(Self::Bot),
+            "chief" => Ok(Self::Chief),
+            "mcp" => Ok(Self::Mcp),
+            other => Err(LuaError::Message(format!(
+                "unknown permission source {other}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Schedule => "schedule",
+            Self::Event => "event",
+            Self::Bot => "bot",
+            Self::Chief => "chief",
+            Self::Mcp => "mcp",
+        }
+    }
+}
+
+/// A scope named by `mancer.permissions` or one of its methods.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScopeTarget {
+    Global,
+    Agent(String),
+    Bot(String),
+    Source(PermissionSource),
+    Project(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ScopeKey {
+    Global,
+    Agent(String),
+    Bot(String),
+    Source(PermissionSource),
+    Project(PathBuf),
+}
+
+impl ScopeKey {
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Agent(_) | Self::Bot(_) => 0,
+            Self::Source(_) => 1,
+            Self::Project(_) => 2,
+            Self::Global => 3,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
     Inside,
     Outside,
+    InsidePrefix,
+    OutsidePrefix,
 }
 
 #[derive(Clone)]
@@ -41,7 +111,9 @@ enum CommandGate {
 struct Rule {
     kind: ToolKind,
     command: Option<CommandGate>,
+    tool: Option<Regex>,
     place: Option<Place>,
+    prefix: Option<String>,
     outcome: Outcome,
 }
 
@@ -51,17 +123,45 @@ pub struct Query<'a> {
     pub paths: &'a [PathBuf],
     pub project: &'a Path,
     pub config: Option<&'a Path>,
+    pub agent: Option<&'a str>,
+    pub bot_id: Option<&'a str>,
+    pub source: PermissionSource,
+    pub tool: Option<&'a str>,
+}
+
+pub struct WaitQuery<'a> {
+    pub agent: Option<&'a str>,
+    pub bot_id: Option<&'a str>,
+    pub source: PermissionSource,
+    pub project: Option<&'a Path>,
+}
+
+#[derive(Clone)]
+struct Scope {
+    kind: ScopeKey,
+    rules: Vec<Rule>,
+    fallback: Option<Outcome>,
+    timeout: Option<Duration>,
+    unanswered: Option<Decision>,
 }
 
 #[derive(Clone)]
 pub struct Permissions {
+    scopes: Vec<Scope>,
+}
+
+pub(crate) struct ScopeDraft {
     rules: Vec<Rule>,
-    fallback: Outcome,
-    timeout: Duration,
-    unanswered: Decision,
+    fallback: Option<Outcome>,
+    timeout: Option<Duration>,
+    unanswered: Option<Decision>,
 }
 
 impl Permissions {
+    pub fn empty() -> Self {
+        Self { scopes: Vec::new() }
+    }
+
     pub fn balanced() -> Result<Self, LuaError> {
         Self::from_preset(
             Preset::Balanced,
@@ -73,33 +173,118 @@ impl Permissions {
     }
 
     pub fn decide(&self, query: &Query<'_>) -> Outcome {
-        let mut saw_ask = false;
-        let mut saw_allow = false;
-        for rule in &self.rules {
-            if !rule.matches(query) {
-                continue;
-            }
-            match rule.outcome {
-                Outcome::Deny => return Outcome::Deny,
-                Outcome::Ask => saw_ask = true,
-                Outcome::Allow => saw_allow = true,
+        let mut scopes = self.matching_query(query);
+        scopes.sort_by_key(|scope| scope.kind.rank());
+        for scope in &scopes {
+            for rule in &scope.rules {
+                if rule.matches(query) && rule.outcome == Outcome::Deny {
+                    return Outcome::Deny;
+                }
             }
         }
-        if saw_ask {
-            return Outcome::Ask;
+        for scope in &scopes {
+            let mut saw_ask = false;
+            let mut saw_allow = false;
+            for rule in &scope.rules {
+                if !rule.matches(query) {
+                    continue;
+                }
+                match rule.outcome {
+                    Outcome::Deny => return Outcome::Deny,
+                    Outcome::Ask => saw_ask = true,
+                    Outcome::Allow => saw_allow = true,
+                }
+            }
+            if saw_ask {
+                return Outcome::Ask;
+            }
+            if saw_allow {
+                return Outcome::Allow;
+            }
         }
-        if saw_allow {
-            return Outcome::Allow;
-        }
-        self.fallback
+        scopes
+            .iter()
+            .find_map(|scope| scope.fallback)
+            .unwrap_or(Outcome::Ask)
     }
 
     pub fn timeout(&self) -> Duration {
-        self.timeout
+        self.wait_for(&WaitQuery {
+            agent: None,
+            bot_id: None,
+            source: PermissionSource::Manual,
+            project: None,
+        })
+        .0
     }
 
     pub fn unanswered(&self) -> Decision {
-        self.unanswered
+        self.wait_for(&WaitQuery {
+            agent: None,
+            bot_id: None,
+            source: PermissionSource::Manual,
+            project: None,
+        })
+        .1
+    }
+
+    pub fn wait_for(&self, query: &WaitQuery<'_>) -> (Duration, Decision) {
+        let mut scopes: Vec<&Scope> = self
+            .scopes
+            .iter()
+            .filter(|scope| scope.applies_wait(query))
+            .collect();
+        scopes.sort_by_key(|scope| scope.kind.rank());
+        let timeout = scopes
+            .iter()
+            .find_map(|scope| scope.timeout)
+            .unwrap_or(Duration::from_secs(30));
+        let unanswered = scopes
+            .iter()
+            .find_map(|scope| scope.unanswered)
+            .unwrap_or(Decision::Deny);
+        (timeout, unanswered)
+    }
+
+    pub(crate) fn install(
+        &mut self,
+        target: ScopeTarget,
+        draft: ScopeDraft,
+    ) -> Result<(), LuaError> {
+        let key = scope_key(target)?;
+        let scope = Scope {
+            kind: key.clone(),
+            rules: draft.rules,
+            fallback: draft.fallback,
+            timeout: draft.timeout,
+            unanswered: draft.unanswered,
+        };
+        if let Some(slot) = self.scopes.iter_mut().find(|item| item.kind == key) {
+            *slot = scope;
+        } else {
+            self.scopes.push(scope);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_global_default(&mut self) -> Result<(), LuaError> {
+        if self
+            .scopes
+            .iter()
+            .any(|scope| matches!(scope.kind, ScopeKey::Global))
+        {
+            return Ok(());
+        }
+        let base = Self::balanced()?;
+        self.scopes.splice(0..0, base.scopes);
+        Ok(())
+    }
+
+    fn matching_query(&self, query: &Query<'_>) -> Vec<&Scope> {
+        self.scopes
+            .iter()
+            .filter(|scope| scope.applies_query(query))
+            .collect()
     }
 
     fn from_preset(
@@ -112,12 +297,67 @@ impl Permissions {
         let mut rules = user_rules;
         rules.extend(preset.rules()?);
         Ok(Self {
-            rules,
-            fallback,
-            timeout,
-            unanswered,
+            scopes: vec![Scope {
+                kind: ScopeKey::Global,
+                rules,
+                fallback: Some(fallback),
+                timeout: Some(timeout),
+                unanswered: Some(unanswered),
+            }],
         })
     }
+}
+
+impl Scope {
+    fn applies_query(&self, query: &Query<'_>) -> bool {
+        match &self.kind {
+            ScopeKey::Global => true,
+            ScopeKey::Agent(name) => query.agent == Some(name.as_str()),
+            ScopeKey::Bot(id) => query.bot_id == Some(id.as_str()),
+            ScopeKey::Source(source) => query.source == *source,
+            ScopeKey::Project(root) => project_contains(root, query.project),
+        }
+    }
+
+    fn applies_wait(&self, query: &WaitQuery<'_>) -> bool {
+        match &self.kind {
+            ScopeKey::Global => true,
+            ScopeKey::Agent(name) => query.agent == Some(name.as_str()),
+            ScopeKey::Bot(id) => query.bot_id == Some(id.as_str()),
+            ScopeKey::Source(source) => query.source == *source,
+            ScopeKey::Project(root) => query
+                .project
+                .is_some_and(|project| project_contains(root, project)),
+        }
+    }
+}
+
+fn scope_key(target: ScopeTarget) -> Result<ScopeKey, LuaError> {
+    Ok(match target {
+        ScopeTarget::Global => ScopeKey::Global,
+        ScopeTarget::Agent(name) => ScopeKey::Agent(name),
+        ScopeTarget::Bot(id) => ScopeKey::Bot(id),
+        ScopeTarget::Source(source) => ScopeKey::Source(source),
+        ScopeTarget::Project(path) => {
+            let real = std::fs::canonicalize(&path).map_err(|_| {
+                LuaError::Message(format!("{} is not a project directory", path.display()))
+            })?;
+            if !real.is_dir() {
+                return Err(LuaError::Message(format!(
+                    "{} is not a project directory",
+                    path.display()
+                )));
+            }
+            ScopeKey::Project(real)
+        }
+    })
+}
+
+fn project_contains(root: &Path, project: &Path) -> bool {
+    let Some(project_real) = canonicalize_existing(project) else {
+        return false;
+    };
+    project_real == root || project_real.starts_with(root)
 }
 
 enum Preset {
@@ -175,7 +415,9 @@ fn rule(
             .map(compile_command)
             .transpose()?
             .map(CommandGate::Pattern),
+        tool: None,
         place,
+        prefix: None,
         outcome,
     })
 }
@@ -184,7 +426,9 @@ fn cargo_task_rule() -> Result<Rule, LuaError> {
     Ok(Rule {
         kind: ToolKind::Execute,
         command: Some(CommandGate::CargoTask),
+        tool: None,
         place: None,
+        prefix: None,
         outcome: Outcome::Allow,
     })
 }
@@ -231,6 +475,14 @@ impl Rule {
                 return false;
             }
         }
+        if let Some(pattern) = &self.tool {
+            let Some(tool) = query.tool else {
+                return false;
+            };
+            if !pattern.is_match(tool) {
+                return false;
+            }
+        }
         match self.place {
             None => true,
             Some(Place::Inside) => {
@@ -244,6 +496,25 @@ impl Rule {
                 .paths
                 .iter()
                 .any(|path| !path_is_inside(path, query.project, query.config)),
+            Some(Place::InsidePrefix) => {
+                let Some(prefix) = self.prefix.as_deref() else {
+                    return false;
+                };
+                !query.paths.is_empty()
+                    && query
+                        .paths
+                        .iter()
+                        .all(|path| path_under_prefix(path, query.project, query.config, prefix))
+            }
+            Some(Place::OutsidePrefix) => {
+                let Some(prefix) = self.prefix.as_deref() else {
+                    return false;
+                };
+                query
+                    .paths
+                    .iter()
+                    .any(|path| !path_under_prefix(path, query.project, query.config, prefix))
+            }
         }
     }
 }
@@ -269,6 +540,27 @@ fn has_shell_operator(command: &str) -> bool {
             '&' | '|' | ';' | '`' | '$' | '<' | '>' | '(' | ')' | '\n' | '\r'
         )
     })
+}
+
+fn path_under_prefix(path: &Path, project: &Path, config: Option<&Path>, prefix: &str) -> bool {
+    if !path_is_inside(path, project, config) {
+        return false;
+    }
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        project.join(path)
+    };
+    let Some(resolved) = resolve_inside(&full, project) else {
+        return false;
+    };
+    let Some(project_real) = canonicalize_existing(project) else {
+        return false;
+    };
+    let Ok(relative) = resolved.strip_prefix(&project_real) else {
+        return false;
+    };
+    relative.starts_with(Path::new(prefix))
 }
 
 fn path_is_inside(path: &Path, project: &Path, config: Option<&Path>) -> bool {
@@ -357,6 +649,7 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn parse_spec(
     preset: Option<&str>,
     fallback: Option<&str>,
@@ -364,6 +657,26 @@ pub(crate) fn parse_spec(
     unanswered: Option<&str>,
     rules: Vec<RawRule>,
 ) -> Result<Permissions, LuaError> {
+    let draft = parse_scope(preset, fallback, timeout, unanswered, rules, true)?;
+    Ok(Permissions {
+        scopes: vec![Scope {
+            kind: ScopeKey::Global,
+            rules: draft.rules,
+            fallback: draft.fallback,
+            timeout: draft.timeout,
+            unanswered: draft.unanswered,
+        }],
+    })
+}
+
+pub(crate) fn parse_scope(
+    preset: Option<&str>,
+    fallback: Option<&str>,
+    timeout: Option<&str>,
+    unanswered: Option<&str>,
+    rules: Vec<RawRule>,
+    defaults: bool,
+) -> Result<ScopeDraft, LuaError> {
     if rules.len() > 64 {
         return Err(LuaError::Message("too many permission rules".to_string()));
     }
@@ -372,45 +685,52 @@ pub(crate) fn parse_spec(
         None => Preset::None,
     };
     let fallback = match fallback {
-        Some(value) => parse_fallback(value)?,
-        None => Outcome::Ask,
+        Some(value) => Some(parse_fallback(value)?),
+        None if defaults => Some(Outcome::Ask),
+        None => None,
     };
     let unanswered = match unanswered {
-        Some(value) => parse_unanswered(value)?,
-        None => Decision::Deny,
+        Some(value) => Some(parse_unanswered(value)?),
+        None if defaults => Some(Decision::Deny),
+        None => None,
     };
     let timeout = match timeout {
-        Some(value) => parse_duration(value)?,
-        None => Duration::from_secs(30),
+        Some(value) => Some(parse_duration(value)?),
+        None if defaults => Some(Duration::from_secs(30)),
+        None => None,
     };
     let mut compiled = Vec::with_capacity(rules.len());
     for rule in rules {
         compiled.push(compile_raw(rule)?);
     }
-    Permissions::from_preset(preset, compiled, fallback, timeout, unanswered)
+    compiled.extend(preset.rules()?);
+    Ok(ScopeDraft {
+        rules: compiled,
+        fallback,
+        timeout,
+        unanswered,
+    })
 }
 
 pub(crate) struct RawRule {
     pub kind: String,
     pub command: Option<String>,
+    pub tool: Option<String>,
     pub inside: Option<String>,
     pub outside: Option<String>,
     pub decide: String,
 }
 
 fn compile_raw(raw: RawRule) -> Result<Rule, LuaError> {
-    if raw.inside.is_some() && raw.outside.is_some() {
-        return Err(LuaError::Message(
-            "a rule cannot set inside and outside".to_string(),
-        ));
-    }
-    let place = match (raw.inside.as_deref(), raw.outside.as_deref()) {
-        (Some("worktree"), None) => Some(Place::Inside),
-        (None, Some("worktree")) => Some(Place::Outside),
-        (None, None) => None,
+    let (place, prefix) = match (raw.inside.as_deref(), raw.outside.as_deref()) {
+        (Some("worktree"), None) => (Some(Place::Inside), None),
+        (None, Some("worktree")) => (Some(Place::Outside), None),
+        (Some(prefix), None) => (Some(Place::InsidePrefix), Some(valid_prefix(prefix)?)),
+        (None, Some(prefix)) => (Some(Place::OutsidePrefix), Some(valid_prefix(prefix)?)),
+        (None, None) => (None, None),
         _ => {
             return Err(LuaError::Message(
-                "inside and outside accept worktree".to_string(),
+                "a rule cannot set inside and outside".to_string(),
             ));
         }
     };
@@ -422,9 +742,27 @@ fn compile_raw(raw: RawRule) -> Result<Rule, LuaError> {
             .map(compile_command)
             .transpose()?
             .map(CommandGate::Pattern),
+        tool: raw.tool.as_deref().map(compile_command).transpose()?,
         place,
+        prefix,
         outcome: parse_decide(&raw.decide)?,
     })
+}
+
+fn valid_prefix(raw: &str) -> Result<String, LuaError> {
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.contains(['\0', '\\'])
+        || trimmed
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(LuaError::Message(
+            "inside and outside accept worktree or a relative path".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn parse_kind(kind: &str) -> Result<ToolKind, LuaError> {
@@ -527,6 +865,10 @@ mod tests {
             paths,
             project,
             config,
+            agent: None,
+            bot_id: None,
+            source: PermissionSource::Manual,
+            tool: None,
         }
     }
 

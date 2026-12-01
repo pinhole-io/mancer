@@ -1,5 +1,6 @@
 //! Named agents. Each thread gets its own process.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -141,14 +142,7 @@ pub(crate) fn resolve_specs(cli: &[String], lua: Vec<AgentSpec>) -> (Vec<AgentSp
         return (lua, false);
     }
     let name = agent_name_from_program(&cli[0]).unwrap_or_else(|| "agent".to_string());
-    (
-        vec![AgentSpec {
-            name,
-            argv: cli.to_vec(),
-            system: String::new(),
-        }],
-        true,
-    )
+    (vec![AgentSpec::new(name, cli.to_vec())], true)
 }
 
 pub(crate) fn plan(current: &[AgentSpec], desired: &[AgentSpec]) -> Vec<AgentStep> {
@@ -166,7 +160,11 @@ pub(crate) fn plan(current: &[AgentSpec], desired: &[AgentSpec]) -> Vec<AgentSte
                 name: spec.name.clone(),
                 argv: spec.argv.clone(),
             }),
-            Some(current) if current.argv != spec.argv || current.system != spec.system => {
+            Some(current)
+                if current.argv != spec.argv
+                    || current.system != spec.system
+                    || current.env != spec.env =>
+            {
                 steps.push(AgentStep::Restart {
                     name: spec.name.clone(),
                     argv: spec.argv.clone(),
@@ -207,14 +205,14 @@ impl Roster {
         self.from_cli
     }
 
-    pub(crate) fn system_of(&self, name: &str) -> String {
+    pub(crate) fn spec_of(&self, name: &str) -> AgentSpec {
         self.entries
             .iter()
             .map(|entry| &entry.spec)
             .chain(self.pending.iter())
             .find(|spec| spec.name == name)
-            .map(|spec| spec.system.clone())
-            .unwrap_or_default()
+            .cloned()
+            .unwrap_or_else(|| AgentSpec::new(name, Vec::new()))
     }
 
     pub(crate) fn views(&self) -> Vec<AgentView> {
@@ -631,7 +629,9 @@ pub(crate) async fn save(
         let mut next = Vec::new();
         for spec in &desired {
             if let Some(index) = kept.iter().position(|entry| entry.spec.name == spec.name) {
-                next.push(kept.swap_remove(index));
+                let mut entry = kept.swap_remove(index);
+                entry.spec = spec.clone();
+                next.push(entry);
             } else if let Some(index) = fresh.iter().position(|entry| entry.spec.name == spec.name)
             {
                 next.push(fresh.swap_remove(index));
@@ -888,28 +888,39 @@ const MODEL_ENV: &[&str] = &[
 
 const ARGV_ENV: &[&str] = &["PATH", "HOME", "USER", "LANG", "TMPDIR"];
 
-fn launch_command(argv: &[String]) -> Vec<String> {
+fn launch_command(argv: &[String], env_file: Option<&Path>) -> Vec<String> {
     let exe = std::env::current_exe().ok();
     let name = exe
         .as_ref()
         .and_then(|path| path.file_name())
         .and_then(|name| name.to_str());
     let path = exe.as_ref().map(|path| path.to_string_lossy().into_owned());
-    command_argv(name, path.as_deref(), argv, |key| std::env::var(key))
+    command_argv(
+        name,
+        path.as_deref(),
+        argv,
+        env_file.and_then(|path| path.to_str()),
+        |key| std::env::var(key),
+    )
 }
 
 fn command_argv(
     exe_name: Option<&str>,
     exe_path: Option<&str>,
     argv: &[String],
+    env_file: Option<&str>,
     lookup: fn(&str) -> Result<String, std::env::VarError>,
 ) -> Vec<String> {
     if exe_name == Some("mancerd")
         && let Some(path) = exe_path.filter(|path| !path.is_empty())
     {
-        let mut wrapped = Vec::with_capacity(argv.len() + 3);
+        let mut wrapped = Vec::with_capacity(argv.len() + 5);
         wrapped.push(path.to_string());
         wrapped.push("--clean-env".to_string());
+        if let Some(file) = env_file.filter(|file| !file.is_empty()) {
+            wrapped.push("--env-file".to_string());
+            wrapped.push(file.to_string());
+        }
         wrapped.push("--".to_string());
         wrapped.extend(argv.iter().cloned());
         return wrapped;
@@ -926,8 +937,16 @@ pub(crate) fn exec_clean_agent_env() -> ! {
     let mut args = std::env::args_os();
     let _program = args.next();
     let _flag = args.next();
-    let separator = args.next();
-    if separator.as_deref() != Some(std::ffi::OsStr::new("--")) {
+    let mut env_file = None;
+    let marker = args.next();
+    if marker.as_deref() == Some(std::ffi::OsStr::new("--env-file")) {
+        env_file = args.next();
+        let separator = args.next();
+        if separator.as_deref() != Some(std::ffi::OsStr::new("--")) {
+            eprintln!("mancerd: clean env needs -- before the command");
+            std::process::exit(1);
+        }
+    } else if marker.as_deref() != Some(std::ffi::OsStr::new("--")) {
         eprintln!("mancerd: clean env needs -- before the command");
         std::process::exit(1);
     }
@@ -935,10 +954,18 @@ pub(crate) fn exec_clean_agent_env() -> ! {
         eprintln!("mancerd: clean env needs a command");
         std::process::exit(1);
     };
+    let extra = env_file
+        .as_deref()
+        .map(Path::new)
+        .map(read_agent_env_file)
+        .unwrap_or_default();
     let mut command = std::process::Command::new(program);
     command.args(args);
     command.env_clear();
     for (key, value) in agent_environment(|key| std::env::var(key)) {
+        command.env(key, value);
+    }
+    for (key, value) in extra {
         command.env(key, value);
     }
     let error = {
@@ -947,6 +974,155 @@ pub(crate) fn exec_clean_agent_env() -> ! {
     };
     eprintln!("mancerd: the agent did not start: {error}");
     std::process::exit(1);
+}
+
+fn write_agent_env_file(env: &[(String, String)]) -> Result<PathBuf, String> {
+    for (key, value) in env {
+        if !mancer_lua::env_key_allowed(key) || value.contains('\0') || value.len() > 4 * 1024 {
+            return Err("agent env was rejected".to_string());
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let path =
+        std::env::temp_dir().join(format!("mancer-agent-env-{}-{nanos}", std::process::id()));
+    let mut body = String::from("[\n");
+    for (key, value) in env {
+        body.push_str("  [");
+        body.push_str(&json_string(key));
+        body.push(',');
+        body.push_str(&json_string(value));
+        body.push_str("],\n");
+    }
+    body.push_str("]\n");
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| format!("failed to write the agent env file: {error}"))?;
+        file.write_all(body.as_bytes())
+            .map_err(|error| format!("failed to write the agent env file: {error}"))?;
+    }
+    Ok(path)
+}
+
+fn read_agent_env_file(path: &Path) -> Vec<(String, String)> {
+    let bytes = {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x20000;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(path);
+        let Ok(file) = file else {
+            let _ = std::fs::remove_file(path);
+            return Vec::new();
+        };
+        let meta = file.metadata().ok();
+        let allowed = meta
+            .as_ref()
+            .is_some_and(|meta| meta.mode() & 0o777 == 0o600);
+        let mut bytes = Vec::new();
+        if allowed && meta.as_ref().is_some_and(|meta| meta.len() <= 256 * 1024) {
+            use std::io::Read;
+            let mut file = file;
+            let _ = file.read_to_end(&mut bytes);
+        }
+        let _ = std::fs::remove_file(path);
+        if !allowed {
+            return Vec::new();
+        }
+        bytes
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    parse_env_pairs(&text)
+        .into_iter()
+        .filter(|(key, value)| {
+            mancer_lua::env_key_allowed(key) && !value.contains('\0') && value.len() <= 4 * 1024
+        })
+        .collect()
+}
+
+fn parse_env_pairs(text: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'[' {
+            index += 1;
+            if bytes.get(index) == Some(&b'"') {
+                let Some(key) = read_json_string(bytes, &mut index) else {
+                    break;
+                };
+                if bytes.get(index) == Some(&b',') {
+                    index += 1;
+                }
+                let Some(value) = read_json_string(bytes, &mut index) else {
+                    break;
+                };
+                pairs.push((key, value));
+            }
+        } else {
+            index += 1;
+        }
+    }
+    pairs
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            ch if ch.is_control() => out.push_str(&format!("\\u{:04x}", u32::from(ch))),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn read_json_string(bytes: &[u8], index: &mut usize) -> Option<String> {
+    while bytes.get(*index).is_some_and(u8::is_ascii_whitespace) {
+        *index += 1;
+    }
+    if bytes.get(*index) != Some(&b'"') {
+        return None;
+    }
+    *index += 1;
+    let mut raw = Vec::new();
+    while let Some(byte) = bytes.get(*index).copied() {
+        *index += 1;
+        match byte {
+            b'"' => return String::from_utf8(raw).ok(),
+            b'\\' => {
+                let next = bytes.get(*index).copied()?;
+                *index += 1;
+                match next {
+                    b'"' => raw.push(b'"'),
+                    b'\\' => raw.push(b'\\'),
+                    b'n' => raw.push(b'\n'),
+                    b'r' => raw.push(b'\r'),
+                    _ => return None,
+                }
+            }
+            byte if byte < 0x20 => return None,
+            byte => raw.push(byte),
+        }
+    }
+    None
 }
 
 fn agent_environment(
@@ -1077,7 +1253,21 @@ async fn launch(
         return Err(format!("{program} is not installed"));
     };
     argv[0] = path.to_string_lossy().into_owned();
-    let argv = launch_command(&argv);
+    let env_file = if spec.env.is_empty() {
+        None
+    } else {
+        Some(write_agent_env_file(&spec.env)?)
+    };
+    if env_file.is_some()
+        && std::env::current_exe()
+            .ok()
+            .and_then(|path| path.file_name().map(|name| name.to_os_string()))
+            .as_deref()
+            != Some(std::ffi::OsStr::new("mancerd"))
+    {
+        return Err("agent env needs the mancerd clean-env wrapper".to_string());
+    }
+    let argv = launch_command(&argv, env_file.as_deref());
     let decide = Arc::clone(decide);
     let agent_name = spec.name.clone();
     let folder_cb = folder.to_path_buf();
@@ -1173,6 +1363,36 @@ fn render_catalog(specs: &[AgentSpec]) -> String {
             out.push_str(&lua_string(&spec.system));
             out.push_str(",\n");
         }
+        if let Some(model) = &spec.model {
+            out.push_str("  model = ");
+            out.push_str(&lua_string(model));
+            out.push_str(",\n");
+        }
+        if let Some(thinking) = &spec.thinking {
+            out.push_str("  thinking = ");
+            out.push_str(&lua_string(thinking));
+            out.push_str(",\n");
+        }
+        if let Some(folder) = &spec.default_folder {
+            out.push_str("  default_folder = ");
+            out.push_str(&lua_string(folder));
+            out.push_str(",\n");
+        }
+        if !spec.env.is_empty() {
+            out.push_str("  env = { ");
+            for (index, (key, value)) in spec.env.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(key);
+                out.push_str(" = ");
+                out.push_str(&lua_string(value));
+            }
+            out.push_str(" },\n");
+        }
+        if spec.require_review {
+            out.push_str("  require_review = true,\n");
+        }
         out.push_str("})\n");
     }
     out
@@ -1202,11 +1422,7 @@ mod tests {
     use super::*;
 
     fn spec(name: &str, argv: &[&str]) -> AgentSpec {
-        AgentSpec {
-            name: name.to_string(),
-            argv: argv.iter().map(|word| (*word).to_string()).collect(),
-            system: String::new(),
-        }
+        AgentSpec::new(name, argv.iter().map(|word| (*word).to_string()).collect())
     }
 
     #[test]
@@ -1235,6 +1451,28 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn plan_restarts_when_the_env_changes_and_the_catalog_keeps_lua_fields() {
+        let mut current = spec("harn", &["harn", "acp"]);
+        let mut desired = spec("harn", &["harn", "acp"]);
+        desired
+            .env
+            .push(("MANCER_EXTRA".to_string(), "1".to_string()));
+        desired.model = Some("stub-model".to_string());
+        desired.require_review = true;
+        let steps = plan(&[current.clone()], &[desired.clone()]);
+        assert!(matches!(steps[0], AgentStep::Restart { .. }));
+        current.env = desired.env.clone();
+        current.model = desired.model.clone();
+        current.require_review = true;
+        let steps = plan(&[current], &[desired.clone()]);
+        assert!(matches!(steps[0], AgentStep::Keep { .. }));
+        let catalog = render_catalog(&[desired]);
+        assert!(catalog.contains("stub-model"));
+        assert!(catalog.contains("MANCER_EXTRA"));
+        assert!(catalog.contains("require_review = true"));
     }
 
     #[test]
@@ -1339,6 +1577,7 @@ mod tests {
             Some("mancerd"),
             Some("/usr/bin/mancerd"),
             &["harn".to_string(), "acp".to_string()],
+            None,
             |_| Err(std::env::VarError::NotPresent),
         );
         assert_eq!(
@@ -1382,6 +1621,7 @@ mod tests {
             Some("mancer-daemon"),
             Some("/tmp/test"),
             &["stub".to_string()],
+            None,
             |_| Err(std::env::VarError::NotPresent),
         );
         assert_eq!(argv[0], "/usr/bin/env");

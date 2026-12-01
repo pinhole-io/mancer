@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use harn::runtime::{ToolAnswer, ToolAsk, TurnTrace};
 use mancer_acp::{PermissionAsk, UpdateKind};
-use mancer_lua::{InMemoryStore, Reload, Runtime, UpdateEffect};
+use mancer_lua::{
+    EventPayload, HookScope, InMemoryStore, Reload, Runtime, TurnEnd, UpdateEffect, UpdateInput,
+};
 use mancer_protocol::{
     BotId, CODE_TURN, Decision, MemoryMarker, RequestSource, ServerNotice, ToolKind, TurnSource,
     cap,
@@ -199,7 +201,17 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
         });
     }
 
-    let effect = match lua.prepare_prompt(&turn_key, &text, &actor, native) {
+    let (project, unattended, thread_id) = hook_fields(&exec, job_run.is_some());
+    let scope = HookScope {
+        session: turn_key.clone(),
+        agent: actor.clone(),
+        native_memory: native,
+        source: source_name(&source),
+        thread_id,
+        project,
+        unattended,
+    };
+    let effect = match lua.prepare_scoped(&scope, &text) {
         Ok(effect) => effect,
         Err(error) => {
             fail_turn(
@@ -265,6 +277,7 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
                 &lua,
                 &turn_runtime,
                 &source,
+                &scope,
                 &turn_key,
                 &agent_name,
                 &thread_id,
@@ -358,7 +371,13 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
 
     let record = format!("{text}\n{body}");
     let before = memory.writes();
-    match lua.finish_turn(&turn_key, &actor, &record, native) {
+    match lua.finish_scoped(TurnEnd {
+        scope: scope.clone(),
+        transcript: record,
+        prompt: text.clone(),
+        reply: body.clone(),
+        ok: true,
+    }) {
         Ok(finish_effect) => {
             emit_update(&hub, &source, &finish_effect);
             if memory.writes() != before {
@@ -419,6 +438,7 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
     hub.send_event(ServerNotice::TurnEnded {
         source: source.clone(),
     });
+    note_turn(&hub, &source, true, "");
     guard.release();
 
     if let Some((agent_name, thread_id, model)) = title_target
@@ -434,8 +454,9 @@ async fn run_agent_exec(
     lua: &Arc<Runtime>,
     turn_runtime: &Handle,
     source: &TurnSource,
-    turn_key: &str,
-    agent_name: &str,
+    scope: &HookScope,
+    _turn_key: &str,
+    _agent_name: &str,
     thread_id: &str,
     folder: &Path,
     brain: &Brain,
@@ -459,38 +480,45 @@ async fn run_agent_exec(
             let update_hub = Arc::clone(hub);
             let update_lua = Arc::clone(lua);
             let update_source = source.clone();
-            let update_key = turn_key.to_string();
-            let update_agent = agent_name.to_string();
+            let update_scope = scope.clone();
 
             let mut prompt_fut = Box::pin(handle.prompt_async(&prompt, move |update| {
+                let shown = observe(
+                    &update_lua,
+                    &update_hub,
+                    &update_source,
+                    &update_scope,
+                    &update,
+                    &update_failed,
+                );
                 match update.kind {
-                    UpdateKind::Assistant if !update.text.is_empty() => {
+                    UpdateKind::Assistant if !shown.is_empty() => {
                         remember_assistant(
                             &update_transcript,
                             &update_hub,
                             &update_source,
-                            &update.text,
+                            &shown,
                             live,
                         );
                     }
                     UpdateKind::ToolCall
                         if live
-                            && (!update.text.is_empty()
+                            && (!shown.is_empty()
                                 || !update.tool_input.is_empty()
                                 || !update.tool_output.is_empty()) =>
                     {
                         update_hub.send_event(ServerNotice::Tool {
                             source: update_source.clone(),
                             id: update.tool_id.clone(),
-                            text: clip(&update.text, 500),
+                            text: clip(&shown, 500),
                             input: update.tool_input.clone(),
                             output: update.tool_output.clone(),
                         });
                     }
-                    UpdateKind::Thinking if live && !update.text.is_empty() => {
+                    UpdateKind::Thinking if live && !shown.is_empty() => {
                         update_hub.send_event(ServerNotice::Thinking {
                             source: update_source.clone(),
-                            text: clip(&update.text, 8_000),
+                            text: clip(&shown, 8_000),
                         });
                     }
                     UpdateKind::Assistant
@@ -500,15 +528,6 @@ async fn run_agent_exec(
                     | UpdateKind::User
                     | UpdateKind::Other => {}
                 }
-                observe(
-                    &update_lua,
-                    &update_hub,
-                    &update_source,
-                    &update_key,
-                    &update_agent,
-                    &update,
-                    &update_failed,
-                );
             }));
 
             let output = tokio::select! {
@@ -546,8 +565,7 @@ async fn run_agent_exec(
             let update_hub = Arc::clone(hub);
             let update_lua = Arc::clone(lua);
             let update_source = source.clone();
-            let update_key = turn_key.to_string();
-            let update_agent = agent_name.to_string();
+            let update_scope = scope.clone();
 
             let prompt_fut = session.prompt(
                 prompt_text,
@@ -556,56 +574,70 @@ async fn run_agent_exec(
                         if text.is_empty() {
                             return;
                         }
+                        let update = mancer_acp::AgentUpdate::text(UpdateKind::Assistant, text);
+                        let shown = observe(
+                            &update_lua,
+                            &update_hub,
+                            &update_source,
+                            &update_scope,
+                            &update,
+                            &update_failed,
+                        );
+                        if shown.is_empty() {
+                            return;
+                        }
                         remember_assistant(
                             &update_transcript,
                             &update_hub,
                             &update_source,
-                            &text,
+                            &shown,
                             live,
-                        );
-                        let update = mancer_acp::AgentUpdate::text(UpdateKind::Assistant, text);
-                        observe(
-                            &update_lua,
-                            &update_hub,
-                            &update_source,
-                            &update_key,
-                            &update_agent,
-                            &update,
-                            &update_failed,
                         );
                     }
                     TurnTrace::Thinking(text) => {
-                        if !live || text.is_empty() {
+                        if text.is_empty() {
+                            return;
+                        }
+                        let update = mancer_acp::AgentUpdate::text(UpdateKind::Thinking, text);
+                        let shown = observe(
+                            &update_lua,
+                            &update_hub,
+                            &update_source,
+                            &update_scope,
+                            &update,
+                            &update_failed,
+                        );
+                        if !live || shown.is_empty() {
                             return;
                         }
                         update_hub.send_event(ServerNotice::Thinking {
                             source: update_source.clone(),
-                            text: clip(&text, 8_000),
+                            text: clip(&shown, 8_000),
                         });
                     }
                     TurnTrace::Tool(text) => {
                         if text.is_empty() {
                             return;
                         }
-                        if live {
-                            update_hub.send_event(ServerNotice::Tool {
-                                source: update_source.clone(),
-                                id: String::new(),
-                                text: clip(&text, 500),
-                                input: String::new(),
-                                output: String::new(),
-                            });
-                        }
                         let update = mancer_acp::AgentUpdate::text(UpdateKind::ToolCall, text);
-                        observe(
+                        let shown = observe(
                             &update_lua,
                             &update_hub,
                             &update_source,
-                            &update_key,
-                            &update_agent,
+                            &update_scope,
                             &update,
                             &update_failed,
                         );
+                        if !live || shown.is_empty() {
+                            return;
+                        }
+                        update_hub.send_event(ServerNotice::Tool {
+                            source: update_source.clone(),
+                            id: String::new(),
+                            text: clip(&shown, 500),
+                            input: String::new(),
+                            output: String::new(),
+                        });
                     }
                 },
                 move |ask| {
@@ -678,10 +710,11 @@ pub(super) fn tool_decision(
     let Some(kind) = kind_for(&ask.tool, ask.command.as_deref()) else {
         let permission = permission_from_tool(&ask, ToolKind::Execute);
         let spec = ApprovalSpec::from_acp(source, project, &permission);
-        let (timeout, unanswered) = match lua.permission_wait() {
-            Ok((wait, default_decision)) => (Some(wait), default_decision),
-            Err(_) => (Some(DEFAULT_APPROVAL_TTL), Decision::Deny),
-        };
+        let (timeout, unanswered) =
+            match lua.permission_wait_for(super::approvals::wait_scope(&spec, project)) {
+                Ok((wait, default_decision)) => (Some(wait), default_decision),
+                Err(_) => (Some(DEFAULT_APPROVAL_TTL), Decision::Deny),
+            };
         return match block_on_safe(
             handle,
             hub.request_approval_async(spec, timeout, unanswered),
@@ -749,25 +782,95 @@ fn observe(
     lua: &Runtime,
     hub: &Hub,
     source: &TurnSource,
-    turn_key: &str,
-    actor: &str,
+    scope: &HookScope,
     update: &mancer_acp::AgentUpdate,
     failed: &Mutex<Option<String>>,
-) {
+) -> String {
     if lock(failed).is_some() {
-        return;
+        return update.text.clone();
     }
-    match lua.observe_update(turn_key, actor, update.kind.as_str(), &update.text) {
+    match lua.observe_scoped(UpdateInput {
+        scope: scope.clone(),
+        kind: update.kind.as_str().to_string(),
+        text: update.text.clone(),
+        tool_id: update.tool_id.clone(),
+        tool_input: update.tool_input.clone(),
+        tool_output: update.tool_output.clone(),
+    }) {
         Ok(effect) => {
             emit_update(hub, source, &effect);
             if let Some(message) = effect.aborted {
                 *lock(failed) = Some(message);
             }
+            effect.replacement.unwrap_or_else(|| update.text.clone())
         }
         Err(error) => {
             *lock(failed) = Some(error.to_string());
+            update.text.clone()
         }
     }
+}
+
+fn hook_fields(exec: &TurnExec, job: bool) -> (String, bool, String) {
+    match exec {
+        TurnExec::Agent {
+            folder, thread_id, ..
+        } => (folder.display().to_string(), job, thread_id.clone()),
+        TurnExec::Bot {
+            folder,
+            unattended,
+            thread_id,
+            ..
+        } => (
+            folder
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            *unattended,
+            thread_id.clone(),
+        ),
+        TurnExec::Chief {
+            folder,
+            unattended,
+            thread_id,
+            ..
+        } => (
+            folder
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            *unattended,
+            thread_id.clone(),
+        ),
+    }
+}
+
+fn source_name(source: &TurnSource) -> String {
+    match source {
+        TurnSource::Agent { .. } => "agent".to_string(),
+        TurnSource::Bot { .. } => "bot".to_string(),
+        TurnSource::Chief { .. } => "chief".to_string(),
+    }
+}
+
+fn note_turn(hub: &Hub, source: &TurnSource, ok: bool, error: &str) {
+    let (agent, bot_id) = match source {
+        TurnSource::Agent { agent, .. } => (agent.clone(), String::new()),
+        TurnSource::Bot { bot_id, .. } => (String::new(), bot_id.as_str().to_string()),
+        TurnSource::Chief { .. } => (String::new(), String::new()),
+    };
+    hub.push_bus(
+        "turn.finished",
+        EventPayload {
+            source: source_name(source),
+            agent,
+            bot_id,
+            thread_id: source.thread_id().to_string(),
+            error: error.chars().take(500).collect(),
+            ok,
+            ..EventPayload::default()
+        },
+    );
 }
 
 fn emit_notes(hub: &Hub, source: &TurnSource, notes: &[mancer_lua::HookNote]) {
@@ -833,6 +936,7 @@ fn fail_turn(
         hub.send_event(ServerNotice::TurnEnded {
             source: source.clone(),
         });
+        note_turn(hub, source, false, message);
         return;
     }
     hub.send_event(ServerNotice::Error {
@@ -842,6 +946,7 @@ fn fail_turn(
     hub.send_event(ServerNotice::TurnEnded {
         source: source.clone(),
     });
+    note_turn(hub, source, false, message);
     if let Some(cid) = conn_id {
         hub.send_error(cid, Some(id), CODE_TURN, "the turn failed");
     }
