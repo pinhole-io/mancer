@@ -15,7 +15,7 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
@@ -24,7 +24,6 @@ clap = { version = "4", features = ["derive"] }
 mlua = { version = "0.10", features = ["lua54", "vendored"] }
 mancer-acp = { path = "crates/mancer-acp" }
 mancer-daemon = { path = "crates/mancer-daemon" }
-mancer-mcp = { path = "crates/mancer-mcp" }
 mancer-lua = { path = "crates/mancer-lua" }
 mancer-protocol = { path = "crates/mancer-protocol" }
 mancer-services = { path = "crates/mancer-services" }
@@ -35,7 +34,6 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "net", "process", "signal"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "ansi"] }
 
 [workspace.lints.clippy]
 expect_used = "warn"
