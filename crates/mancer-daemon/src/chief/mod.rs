@@ -50,7 +50,7 @@ const CHIEF_DRIVERS: &[&str] = &[CHIEF_LANE_ID];
 
 static CHIEF_SPEC: AgentSpec = AgentSpec {
     id: "mancer-chief",
-    prompt: "You are the resident Mancer Chief coordinating threads, autonomous microVM bots, supervised services, scheduled automations, and git review worktrees across the desk. Inspect state with read actions before mutating, delegate focused coding or browser tasks to bots or agent sessions when helpful, and report concise status. An empty sessions_list means the desk has no threads. That result is complete. Do not call the same read tool again.",
+    prompt: "You are the resident Mancer Chief coordinating threads, autonomous microVM bots, supervised services, scheduled automations, and git review worktrees across the desk. Reply directly to greetings and conversational messages without calling tools. Inspect state with read actions before mutating, delegate focused coding or browser tasks to bots or agent sessions when helpful, and report concise status. An empty sessions_list means the desk has no threads. That result is complete. Do not call the same read tool again.",
     instructions: "",
     tools: ToolPolicy {
         single_attended: ToolSet::Only(CHIEF_TOOL_NAMES),
@@ -647,7 +647,24 @@ fn resolve_chief_thread_id(thread_id: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_chief_thread_id;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use mancer_lua::{InMemoryStore, Runtime};
+    use mancer_protocol::Decision;
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    use super::{ChiefDeps, ChiefHost, resolve_chief_thread_id};
+    use crate::Settings;
+    use crate::bots::BotHost;
+    use crate::jobs::JobHost;
+    use crate::mcp::{BoxDeskFuture, SessionDesk};
+    use crate::server::Hub;
+    use crate::services::{ServiceHost, open as open_services};
+    use crate::titles::Titles;
 
     #[test]
     fn a_replaced_chief_prompt_starts_empty() {
@@ -661,5 +678,162 @@ mod tests {
         assert_eq!(resolve_chief_thread_id(Some("ct1")), "main");
         assert_eq!(resolve_chief_thread_id(Some("main")), "main");
         assert_eq!(resolve_chief_thread_id(Some("job-42")), "job-42");
+    }
+
+    struct EmptyDesk;
+
+    impl SessionDesk for EmptyDesk {
+        fn list_threads(&self) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(json!({ "threads": [] })) })
+        }
+
+        fn open_thread(&self, _id: Option<String>) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn prompt<'a>(
+            &'a self,
+            _text: &'a str,
+            _fresh: bool,
+            _worktree: bool,
+            _thread_id: Option<&'a str>,
+        ) -> BoxDeskFuture<'a, Result<Value, String>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn notify_review(&self, _id: &str) {}
+
+        fn ask_permission(&self, _ask: mancer_acp::PermissionAsk) -> BoxDeskFuture<'_, Decision> {
+            Box::pin(async { Decision::Deny })
+        }
+    }
+
+    struct LoopingSessionsResponder {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Respond for LoopingSessionsResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let round = self.calls.fetch_add(1, Ordering::SeqCst);
+            let body: Value = request.body_json().unwrap_or(Value::Null);
+            let has_tools = body.get("tools").is_some();
+
+            let sse = if has_tools {
+                let call_id = format!("call_repeat_{round}");
+                let chunk = json!({
+                    "id": format!("chatcmpl_{round}"),
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": "gpt-6-luna",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": "sessions_list",
+                                    "arguments": "{}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            } else {
+                let chunk = json!({
+                    "id": format!("chatcmpl_{round}"),
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": "gpt-6-luna",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "content": "Hey! What can I help you with?"
+                        },
+                        "finish_reason": "stop"
+                    }]
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            };
+
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse)
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_sessions_list_closes_tools_and_stops_loop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{ "id": "openai:gpt-6-luna" }]
+            })))
+            .mount(&server)
+            .await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(LoopingSessionsResponder {
+                calls: Arc::clone(&calls),
+            })
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir()?;
+        let lua = Arc::new(Runtime::open(None, Arc::new(InMemoryStore::default()))?);
+        let hub = Arc::new(Hub::new(
+            tmp.path().to_path_buf(),
+            Arc::new(Titles::open(None)),
+        ));
+        let mut settings = Settings::new(tmp.path().to_path_buf(), tmp.path().join("mancer.sock"))
+            .with_config_dir(Some(tmp.path().to_path_buf()));
+        settings.model_base_url = Some(server.uri());
+        settings.model_api_key = Some("test-key".to_string());
+
+        let bots = BotHost::open(
+            &settings,
+            Arc::clone(&lua),
+            Arc::clone(&hub),
+            None,
+            CancellationToken::new(),
+        )
+        .await?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let supervisor = open_services(&lua, true)?;
+        let services = ServiceHost::new(supervisor, None);
+
+        let chief = ChiefHost::open(
+            &settings,
+            ChiefDeps {
+                hub,
+                lua,
+                bots,
+                jobs,
+                services,
+                sessions: Arc::new(EmptyDesk),
+                porque: None,
+            },
+        )?;
+
+        let reply = chief
+            .run_prompt("main", "Hey", None, false, CancellationToken::new())
+            .await?;
+
+        assert_eq!(reply, "Hey! What can I help you with?");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "round 1 gets empty list, round 2 triggers close_tools, round 3 answers with no tools"
+        );
+        Ok(())
     }
 }

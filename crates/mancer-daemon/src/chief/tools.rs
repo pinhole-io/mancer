@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mancer_lua::{Outcome, Runtime};
 use mancer_protocol::{
@@ -64,6 +64,7 @@ pub(super) async fn register_chief_tools(
     let policy = ToolRetryPolicy {
         on_error: OnToolError::Skip,
     };
+    let reads = Arc::new(Mutex::new(ReadLoopGuard::default()));
     for kind in ChiefToolKind::ALL {
         if allow.is_some_and(|names| !names.iter().any(|name| name == kind.name())) {
             continue;
@@ -73,6 +74,7 @@ pub(super) async fn register_chief_tools(
                 Arc::new(ChiefTool {
                     kind,
                     ctx: ctx.clone(),
+                    reads: Arc::clone(&reads),
                 }),
                 policy.clone(),
             )
@@ -82,7 +84,7 @@ pub(super) async fn register_chief_tools(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ChiefToolKind {
     BotsList,
     BotsStatus,
@@ -148,11 +150,81 @@ impl ChiefToolKind {
             Self::ReviewsDiff => "reviews_diff",
         }
     }
+
+    const fn is_read_only(self) -> bool {
+        matches!(
+            self,
+            Self::BotsList
+                | Self::BotsStatus
+                | Self::SessionsList
+                | Self::AutomationsList
+                | Self::ServicesList
+                | Self::ReviewsList
+                | Self::ReviewsDiff
+        )
+    }
+}
+
+const MAX_TRACKED_READS: usize = 64;
+
+struct ReadSnapshot {
+    kind: ChiefToolKind,
+    args: Value,
+    result: Value,
+}
+
+/// Per-turn guard that stops unchanged repeated read calls by closing tools
+/// for the next model round (`superglue::chat::tool_loop::tool_round_closes`).
+#[derive(Default)]
+struct ReadLoopGuard {
+    snapshots: Vec<ReadSnapshot>,
+}
+
+impl ReadLoopGuard {
+    fn clear(&mut self) {
+        self.snapshots.clear();
+    }
+
+    /// Returns `true` when the exact `(kind, args)` call already returned the
+    /// same result in this turn with no intervening mutating tool call.
+    fn note_read(&mut self, kind: ChiefToolKind, args: &Value, result: &Value) -> bool {
+        if let Some(existing) = self
+            .snapshots
+            .iter_mut()
+            .find(|snap| snap.kind == kind && snap.args == *args)
+        {
+            if existing.result == *result {
+                return true;
+            }
+            existing.result = result.clone();
+            return false;
+        }
+        if self.snapshots.len() >= MAX_TRACKED_READS {
+            self.snapshots.remove(0);
+        }
+        self.snapshots.push(ReadSnapshot {
+            kind,
+            args: args.clone(),
+            result: result.clone(),
+        });
+        false
+    }
+}
+
+fn repeated_read_response(tool: &str, result: Value) -> Value {
+    json!({
+        "repeated": true,
+        "close_tools": true,
+        "tool": tool,
+        "result": result,
+        "message": "This read tool already returned this exact result in this turn. Answer using the result above without calling tools again.",
+    })
 }
 
 struct ChiefTool {
     kind: ChiefToolKind,
     ctx: ChiefToolContext,
+    reads: Arc<Mutex<ReadLoopGuard>>,
 }
 
 fn prop_str(description: &str) -> Value {
@@ -386,8 +458,18 @@ impl Tool for ChiefTool {
                 ChiefToolKind::ReviewsList => exec_reviews_list(&self.ctx, &arguments),
                 ChiefToolKind::ReviewsDiff => exec_reviews_diff(&self.ctx, &arguments),
             };
-            outcome
-                .map_err(|msg| ToolInvokeError::handler(msg, Some("chief_tool_error".to_owned())))
+            let value = outcome.map_err(|msg| {
+                ToolInvokeError::handler(msg, Some("chief_tool_error".to_owned()))
+            })?;
+            let mut guard = self.reads.lock().unwrap_or_else(|p| p.into_inner());
+            if !self.kind.is_read_only() {
+                guard.clear();
+                return Ok(value);
+            }
+            if guard.note_read(self.kind, &arguments, &value) {
+                return Ok(repeated_read_response(self.kind.name(), value));
+            }
+            Ok(value)
         })
     }
 }
@@ -954,5 +1036,100 @@ mod tests {
             thread_id: "main".to_owned(),
         };
         Ok(())
+    }
+
+    struct FlippingDesk {
+        threads: Mutex<Value>,
+    }
+
+    impl SessionDesk for FlippingDesk {
+        fn list_threads(&self) -> BoxDeskFuture<'_, Result<Value, String>> {
+            let value = self
+                .threads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            Box::pin(async move { Ok(value) })
+        }
+
+        fn open_thread(&self, _id: Option<String>) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn prompt<'a>(
+            &'a self,
+            _text: &'a str,
+            _fresh: bool,
+            _worktree: bool,
+            _thread_id: Option<&'a str>,
+        ) -> BoxDeskFuture<'a, Result<Value, String>> {
+            Box::pin(async { Ok(json!({ "thread": "t1", "text": "ok" })) })
+        }
+
+        fn notify_review(&self, _id: &str) {}
+
+        fn ask_permission(&self, _ask: mancer_acp::PermissionAsk) -> BoxDeskFuture<'_, Decision> {
+            Box::pin(async { Decision::Allow })
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_repeated_read_closes_tools_while_changes_and_other_reads_continue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let desk = Arc::new(FlippingDesk {
+            threads: Mutex::new(json!({ "threads": [] })),
+        });
+        let mut ctx = test_context(tmp.path()).await?;
+        ctx.sessions = Arc::clone(&desk) as Arc<dyn SessionDesk>;
+        let registry = ToolRegistry::new();
+        register_chief_tools(&registry, None, ctx).await?;
+
+        // First read returns the raw payload.
+        let first = registry.invoke("sessions_list", json!({})).await?;
+        assert_eq!(first, json!({ "threads": [] }));
+        assert!(first.get("close_tools").is_none());
+
+        // A different read tool does not trigger the repeat guard.
+        let bots = registry.invoke("bots_list", json!({})).await?;
+        assert!(bots.get("close_tools").is_none());
+
+        // Repeating the same read with an identical result closes tools for the next round.
+        let repeat = registry.invoke("sessions_list", json!({})).await?;
+        assert_eq!(repeat["repeated"], json!(true));
+        assert_eq!(repeat["close_tools"], json!(true));
+        assert_eq!(repeat["tool"], json!("sessions_list"));
+        assert_eq!(repeat["result"], json!({ "threads": [] }));
+
+        // If desk state changes, the next read returns the updated payload without closing tools.
+        *desk.threads.lock().unwrap_or_else(|p| p.into_inner()) =
+            json!({ "threads": [{ "thread_id": "t1" }] });
+        let changed = registry.invoke("sessions_list", json!({})).await?;
+        assert_eq!(changed, json!({ "threads": [{ "thread_id": "t1" }] }));
+        assert!(changed.get("close_tools").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn mutation_clears_read_loop_guard_snapshots() {
+        let mut guard = ReadLoopGuard::default();
+        assert!(!guard.note_read(
+            ChiefToolKind::SessionsList,
+            &json!({}),
+            &json!({ "threads": [] })
+        ));
+        assert!(guard.note_read(
+            ChiefToolKind::SessionsList,
+            &json!({}),
+            &json!({ "threads": [] })
+        ));
+
+        guard.clear();
+
+        assert!(!guard.note_read(
+            ChiefToolKind::SessionsList,
+            &json!({}),
+            &json!({ "threads": [] })
+        ));
     }
 }
