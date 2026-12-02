@@ -41,6 +41,9 @@ pub(super) enum DeskCall {
     Delete {
         target: TurnSource,
     },
+    Clear {
+        target: TurnSource,
+    },
 }
 
 impl DeskCall {
@@ -52,7 +55,8 @@ impl DeskCall {
         match self {
             Self::Model { target, .. }
             | Self::Thinking { target, .. }
-            | Self::Delete { target } => Some(target),
+            | Self::Delete { target }
+            | Self::Clear { target } => Some(target),
             Self::Threads | Self::Open { .. } | Self::Models { .. } | Self::Paths { .. } => None,
         }
     }
@@ -108,7 +112,7 @@ pub(super) async fn run_desk_call(
     wait_boot_async(roster).await;
 
     match call {
-        DeskCall::Threads => merged_threads_async(roster, &hub.titles),
+        DeskCall::Threads => merged_threads_async(roster, &hub.titles, Some(chief), Some(bots)),
         DeskCall::Open { target, folder } => match target {
             OpenTarget::Agent { agent, thread_id } => {
                 let (name, id, folder_path, mut value) = open_agent_thread_async(
@@ -136,9 +140,7 @@ pub(super) async fn run_desk_call(
                 serde_json::to_value(&opened).map_err(|err| err.to_string())
             }
             OpenTarget::Chief { thread_id } => {
-                let opened = chief
-                    .open_thread(thread_id.as_deref(), folder.as_deref())
-                    .await;
+                let opened = chief.open_thread(thread_id.as_deref(), folder.as_deref());
                 serde_json::to_value(&opened).map_err(|err| err.to_string())
             }
         },
@@ -153,6 +155,19 @@ pub(super) async fn run_desk_call(
             TurnSource::Chief { thread_id } => {
                 let out: DeletedThread = chief.delete_thread(&thread_id);
                 serde_json::to_value(&out).map_err(|err| err.to_string())
+            }
+        },
+        DeskCall::Clear { target } => match target {
+            TurnSource::Agent { agent, thread_id } => {
+                clear_agent_thread_async(hub, roster, Some(&agent), &thread_id).await
+            }
+            TurnSource::Bot { bot_id, thread_id } => {
+                let opened = bots.clear_thread(&bot_id, &thread_id).await?;
+                serde_json::to_value(&opened).map_err(|err| err.to_string())
+            }
+            TurnSource::Chief { thread_id } => {
+                let opened = chief.clear_thread(&thread_id);
+                serde_json::to_value(&opened).map_err(|err| err.to_string())
             }
         },
         DeskCall::Models { target } => match target {
@@ -216,9 +231,20 @@ pub(super) async fn wait_boot_async(roster: &Arc<Mutex<Roster>>) {
 pub(super) fn merged_threads_async(
     roster: &Mutex<Roster>,
     titles: &crate::titles::Titles,
+    chief: Option<&ChiefHost>,
+    bots: Option<&BotHost>,
 ) -> Result<serde_json::Value, String> {
+    let (live, saved) = {
+        let roster = lock(roster);
+        (roster.thread_rows(), roster.saved_rows())
+    };
     let mut rows = Vec::new();
-    for listed in lock(roster).thread_rows() {
+    let mut seen = std::collections::HashSet::new();
+    for listed in live.into_iter().chain(saved) {
+        let key = (listed.name.clone(), listed.id.clone());
+        if !seen.insert(key) {
+            continue;
+        }
         let title = titles
             .get(&listed.name, &listed.id)
             .unwrap_or_else(|| shown_preview(&listed.preview));
@@ -231,6 +257,12 @@ pub(super) fn merged_threads_async(
             updated_at: listed.updated_at,
             folder: (!listed.folder.is_empty()).then_some(listed.folder),
         });
+    }
+    if let Some(chief) = chief {
+        rows.extend(chief.thread_rows());
+    }
+    if let Some(bots) = bots {
+        rows.extend(bots.thread_rows());
     }
     rows.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
     let list = ThreadList { threads: rows };
@@ -283,7 +315,50 @@ pub(super) async fn open_agent_thread_async(
             if let Some(thinking) = spec.thinking.as_deref().filter(|level| !level.is_empty()) {
                 let _ = agent_set_thinking_value(&brain, thinking).await;
             }
-            agents::store_thread(roster, &name, &id, brain, &preview, &updated, &folder_path)?;
+            agents::store_thread(
+                roster,
+                &name,
+                &id,
+                brain,
+                &preview,
+                &updated,
+                &folder_path,
+                &[],
+            )?;
+            Ok((name, id, folder_path, value))
+        }
+        agents::Attach::Restore { brain, stored } => {
+            let restored = restore_value_async(&brain, &name, &stored).await;
+            let (id, preview, updated, lines, value) = match restored {
+                Ok(opened) => opened,
+                Err(message) => {
+                    agents::release_brain(brain).await;
+                    return Err(message);
+                }
+            };
+            if id.is_empty() {
+                agents::release_brain(brain).await;
+                return Err("the thread did not open".to_string());
+            }
+            if id != stored.id {
+                let _ = agents::take_thread(roster, &name, &stored.id);
+            }
+            let folder_path = if stored.folder.is_empty() {
+                path
+            } else {
+                PathBuf::from(&stored.folder)
+            };
+            brain.set_thread_id(&id);
+            agents::store_thread(
+                roster,
+                &name,
+                &id,
+                brain,
+                &preview,
+                &updated,
+                &folder_path,
+                &lines,
+            )?;
             Ok((name, id, folder_path, value))
         }
     }
@@ -311,6 +386,246 @@ async fn delete_agent_thread_async(
     }
     hub.clear_open_thread(&name, thread_id);
     Ok(serde_json::json!({ "opened": null }))
+}
+
+async fn clear_agent_thread_async(
+    hub: &Hub,
+    roster: &Arc<Mutex<Roster>>,
+    agent: Option<&str>,
+    thread_id: &str,
+) -> Result<serde_json::Value, String> {
+    let name = lock(roster).pick(agent)?;
+    let saved = lock(roster).saved_thread(&name, thread_id);
+    let folder = saved
+        .as_ref()
+        .map(|row| row.folder.clone())
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            lock(roster)
+                .thread_brain(Some(&name), thread_id)
+                .ok()
+                .map(|(_, _, folder)| folder)
+        })
+        .unwrap_or_else(|| hub.project.clone());
+    let taken = agents::take_thread(roster, &name, thread_id)?;
+    let owned = taken.is_some();
+    let brain = match taken {
+        Some(brain) => brain,
+        None => match agents::start_fresh(roster, Some(&name), &folder).await {
+            Ok((_, brain)) => brain,
+            Err(message) => {
+                if let Some(saved) = saved {
+                    agents::remember_saved(roster, saved);
+                }
+                return Err(message);
+            }
+        },
+    };
+    match replace_with_empty(&brain, &name, &folder, thread_id).await {
+        Ok((id, preview, updated, value)) => {
+            brain.set_thread_id(&id);
+            if let Err(message) = agents::store_thread(
+                roster,
+                &name,
+                &id,
+                Arc::clone(&brain),
+                &preview,
+                &updated,
+                &folder,
+                &[],
+            ) {
+                if owned {
+                    let _ = agents::store_thread(
+                        roster,
+                        &name,
+                        thread_id,
+                        brain,
+                        saved.as_ref().map(|row| row.preview.as_str()).unwrap_or(""),
+                        saved
+                            .as_ref()
+                            .map(|row| row.updated_at.as_str())
+                            .unwrap_or(""),
+                        &folder,
+                        saved.as_ref().map(|row| row.lines.as_slice()).unwrap_or(&[]),
+                    );
+                } else {
+                    agents::release_brain(brain).await;
+                    if let Some(saved) = saved {
+                        agents::remember_saved(roster, saved);
+                    }
+                }
+                return Err(message);
+            }
+            hub.replace_open_thread(&name, thread_id, &id, &folder);
+            Ok(value)
+        }
+        Err(message) => {
+            if owned {
+                let _ = agents::store_thread(
+                    roster,
+                    &name,
+                    thread_id,
+                    brain,
+                    saved.as_ref().map(|row| row.preview.as_str()).unwrap_or(""),
+                    saved
+                        .as_ref()
+                        .map(|row| row.updated_at.as_str())
+                        .unwrap_or(""),
+                    &folder,
+                    saved.as_ref().map(|row| row.lines.as_slice()).unwrap_or(&[]),
+                );
+            } else {
+                agents::release_brain(brain).await;
+                if let Some(saved) = saved {
+                    agents::remember_saved(roster, saved);
+                }
+            }
+            Err(message)
+        }
+    }
+}
+
+async fn replace_with_empty(
+    brain: &Brain,
+    name: &str,
+    folder: &Path,
+    old_id: &str,
+) -> Result<(String, String, String, serde_json::Value), String> {
+    match brain {
+        Brain::Acp { handle, .. } => {
+            let deleting = handle.clone();
+            let previous = old_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || deleting.delete(&previous)).await;
+            let (id, preview, updated, _, value) = create_value_async(brain, name, folder).await?;
+            Ok((id, preview, updated, value))
+        }
+        Brain::Harn(session) => {
+            let replaced = session.delete_thread(old_id).await.ok().flatten();
+            let view = match replaced {
+                Some(view) if view.id != old_id && view.lines.is_empty() => view,
+                _ => session
+                    .open_thread(None)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            };
+            let (model, thinking, models, levels) = model_fields_async(brain).await;
+            let lines = map_harn_lines(&view.lines);
+            let value = serde_json::to_value(resume_opened(
+                ResumeParts {
+                    name,
+                    id: &view.id,
+                    folder: &folder.display().to_string(),
+                    preview: &view.preview,
+                    updated_at: &view.updated_at,
+                    model: &model,
+                    thinking: &thinking,
+                    models: &models,
+                    levels: &levels,
+                },
+                lines,
+            ))
+            .unwrap_or_else(|_| serde_json::json!({}));
+            Ok((view.id, view.preview, view.updated_at, value))
+        }
+    }
+}
+
+async fn restore_value_async(
+    brain: &Brain,
+    name: &str,
+    stored: &agents::StoredThread,
+) -> Result<(String, String, String, Vec<mancer_protocol::TranscriptLine>, serde_json::Value), String>
+{
+    let folder = if stored.folder.is_empty() {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(&stored.folder)
+    };
+    let (id, preview, updated_at, lines) = match brain {
+        Brain::Acp { handle, .. } => {
+            let opened = handle
+                .open_async(Some(&stored.id), &folder)
+                .await
+                .map_err(|error| error.to_string())?;
+            let loaded = map_acp_lines(&opened.lines);
+            let lines = if loaded.is_empty() {
+                stored.lines.clone()
+            } else {
+                loaded
+            };
+            let preview = if opened.preview.is_empty() {
+                stored.preview.clone()
+            } else {
+                opened.preview
+            };
+            let updated_at = if opened.updated_at.is_empty() {
+                stored.updated_at.clone()
+            } else {
+                opened.updated_at
+            };
+            (opened.id, preview, updated_at, lines)
+        }
+        Brain::Harn(session) => {
+            let view = session
+                .open_thread(Some(&stored.id))
+                .await
+                .map_err(|error| error.to_string())?;
+            let loaded = map_harn_lines(&view.lines);
+            let lines = if loaded.is_empty() {
+                stored.lines.clone()
+            } else {
+                loaded
+            };
+            let preview = if view.preview.is_empty() {
+                stored.preview.clone()
+            } else {
+                view.preview
+            };
+            let updated_at = if view.updated_at.is_empty() {
+                stored.updated_at.clone()
+            } else {
+                view.updated_at
+            };
+            (view.id, preview, updated_at, lines)
+        }
+    };
+    let (model, thinking, models, levels) = model_fields_async(brain).await;
+    let value = serde_json::to_value(resume_opened(
+        ResumeParts {
+            name,
+            id: &id,
+            folder: &stored.folder,
+            preview: &preview,
+            updated_at: &updated_at,
+            model: &model,
+            thinking: &thinking,
+            models: &models,
+            levels: &levels,
+        },
+        lines.clone(),
+    ))
+    .unwrap_or_else(|_| serde_json::json!({}));
+    Ok((id, preview, updated_at, lines, value))
+}
+
+fn map_acp_lines(lines: &[mancer_acp::AcpLine]) -> Vec<mancer_protocol::TranscriptLine> {
+    lines
+        .iter()
+        .filter_map(|line| {
+            let role = match line.role.as_str() {
+                "user" => mancer_protocol::LineRole::User,
+                "assistant" => mancer_protocol::LineRole::Assistant,
+                "thinking" => mancer_protocol::LineRole::Thinking,
+                "tool" => mancer_protocol::LineRole::Tool,
+                _ => return None,
+            };
+            Some(mancer_protocol::TranscriptLine {
+                role,
+                text: line.text.clone(),
+            })
+        })
+        .collect()
 }
 
 async fn resume_value_async(name: &str, live: &agents::LiveRef) -> serde_json::Value {

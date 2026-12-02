@@ -16,7 +16,7 @@ use coven::{
 use mancer_lua::Runtime;
 use mancer_protocol::{
     BotConfig, BotId, BotList, BotSummary, DeletedThread, LiveViewOpened, ModelList, OpenedThread,
-    ServerNotice, TurnSource,
+    ServerNotice, ThreadRow, TurnSource,
 };
 use serde_json::{Value, json};
 use superglue::http::{ClientConfig, HttpClient};
@@ -550,6 +550,43 @@ impl BotHost {
             models: list.models,
             lines,
         })
+    }
+
+    pub(crate) fn thread_rows(&self) -> Vec<ThreadRow> {
+        let guard = self.threads.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut rows = Vec::new();
+        for entry in guard.values() {
+            let Ok(bot_id) = BotId::new(entry.bot_id.clone()) else {
+                continue;
+            };
+            rows.push(ThreadRow {
+                target: TurnSource::Bot {
+                    bot_id,
+                    thread_id: entry.thread_id.clone(),
+                },
+                title: if entry.title.is_empty() {
+                    entry.bot_id.clone()
+                } else {
+                    entry.title.clone()
+                },
+                updated_at: entry.updated_at.clone(),
+                folder: entry.folder.clone(),
+            });
+        }
+        rows
+    }
+
+    pub(crate) async fn clear_thread(
+        &self,
+        bot_id: &BotId,
+        thread_id: &str,
+    ) -> Result<OpenedThread, String> {
+        let coven_id = to_coven_id(bot_id)?;
+        self.store
+            .clear_thread(&coven_id, thread_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        self.open_thread(bot_id, Some(thread_id), None).await
     }
 
     pub(crate) fn delete_thread(&self, bot_id: &BotId, thread_id: &str) -> DeletedThread {

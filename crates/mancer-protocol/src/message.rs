@@ -19,6 +19,7 @@ pub const METHOD_MODEL: &str = "session/model";
 pub const METHOD_THINKING: &str = "session/thinking";
 pub const METHOD_PATHS: &str = "session/paths";
 pub const METHOD_DELETE: &str = "session/delete";
+pub const METHOD_CLEAR: &str = "session/clear";
 pub const METHOD_SERVICE_LIST: &str = "service/list";
 pub const METHOD_SERVICE_LOGS: &str = "service/logs";
 pub const METHOD_SERVICE_START: &str = "service/start";

@@ -84,10 +84,7 @@ async fn launch_queued_job_async(parts: SharedParts, ask: crate::jobs::JobAsk) {
     let target_raw = ask.agent.trim();
     if target_raw == "chief" {
         let thread_id = format!("job-{}", ask.run);
-        let _ = parts
-            .chief
-            .open_thread(Some(&thread_id), folder.to_str())
-            .await;
+        let _ = parts.chief.open_thread(Some(&thread_id), folder.to_str());
         let source = TurnSource::Chief {
             thread_id: thread_id.clone(),
         };
@@ -215,6 +212,7 @@ async fn launch_queued_job_async(parts: SharedParts, ask: crate::jobs::JobAsk) {
         "",
         "",
         &folder,
+        &[],
     ) {
         report_job_start_failure(&parts.hub, &parts.jobs, ask.run, &ask.name, &message);
         return;
@@ -414,6 +412,20 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
             &parts.bots,
             &parts.chief,
             DeskCall::Delete { target },
+        ),
+        ClientFrame::Clear {
+            id,
+            session_id,
+            target,
+        } => desk(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            &parts.roster,
+            &parts.bots,
+            &parts.chief,
+            DeskCall::Clear { target },
         ),
         ClientFrame::ConfigGet {
             id,

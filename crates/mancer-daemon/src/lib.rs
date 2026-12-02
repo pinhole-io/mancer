@@ -14,6 +14,7 @@ mod review;
 mod server;
 mod services;
 mod terminal;
+mod thread_index;
 mod titles;
 
 use std::path::{Path, PathBuf};

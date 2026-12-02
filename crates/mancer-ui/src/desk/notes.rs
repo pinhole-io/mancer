@@ -139,6 +139,7 @@ impl Desk {
                 }
                 Note::CallFailed(message) => self.fail_call(message),
                 Note::Deleted { target, opened } => self.deleted(target, opened),
+                Note::Cleared { previous, opened } => self.cleared(previous, opened),
                 Note::Agents(section) => self.show_agents(section, cx),
                 Note::Features(flags) => {
                     let changed = self.features != flags;
@@ -558,6 +559,20 @@ impl Desk {
         self.sync_workspace_after_target_change();
     }
 
+    pub(super) fn cleared(&mut self, previous: TurnSource, opened: OpenedThread) {
+        self.runs.remove(&previous);
+        self.thread.seen.remove(&previous);
+        self.thread.threads.retain(|row| row.target != previous);
+        self.queued = None;
+        self.lines.clear();
+        self.tools.clear();
+        self.tool_open = None;
+        self.open_tool = None;
+        self.agent_open = None;
+        self.thinking_open.clear();
+        self.show_thread(opened);
+    }
+
     pub(super) fn adopt(&mut self, opened: OpenedThread) {
         self.picking = false;
         self.retargeting = false;
@@ -583,7 +598,7 @@ impl Desk {
             &self.bots,
         );
         let updated_at = opened.updated_at;
-        if matches!(target, TurnSource::Agent { .. }) {
+        {
             if let Some(prev) = previous.as_ref()
                 && let Some(row) = self
                     .thread
@@ -699,7 +714,7 @@ impl Desk {
         }
 
         let updated_at = opened.updated_at;
-        if matches!(target, TurnSource::Agent { .. }) {
+        {
             if let Some(row) = self
                 .thread
                 .threads
@@ -745,6 +760,9 @@ impl Desk {
             self.link.delete(retire_target);
         }
         self.sync_workspace_after_target_change();
+        if matches!(target, TurnSource::Chief { .. }) {
+            self.link.models(target);
+        }
     }
 
     fn align_open_title(&mut self) {
@@ -1350,7 +1368,6 @@ pub(super) fn record_takeover_requested(
 fn keep_titles(current: &[ThreadRow], incoming: Vec<ThreadRow>) -> Vec<ThreadRow> {
     let rows: Vec<ThreadRow> = incoming
         .into_iter()
-        .filter(|row| matches!(row.target, TurnSource::Agent { .. }))
         .map(|mut row| {
             if !real_title(&row.title)
                 && let Some(old) = current.iter().find(|old| old.target == row.target)
@@ -1372,9 +1389,7 @@ fn keep_titles(current: &[ThreadRow], incoming: Vec<ThreadRow>) -> Vec<ThreadRow
         .collect();
     let mut held = Vec::new();
     for old in current {
-        if !matches!(old.target, TurnSource::Agent { .. })
-            || rows.iter().any(|row| row.target == old.target)
-        {
+        if rows.iter().any(|row| row.target == old.target) {
             continue;
         }
         if old.updated_at.is_empty() {
@@ -1527,6 +1542,22 @@ mod tests {
         assert!(is_marker("<!-- mancer-memory"));
         assert!(real_title("Nick says hello"));
         assert!(!real_title("New thread"));
+    }
+
+    #[test]
+    fn keep_titles_keeps_a_saved_chief_thread() {
+        let incoming = vec![ThreadRow {
+            target: TurnSource::Chief {
+                thread_id: "main".into(),
+            },
+            title: "Chief".into(),
+            updated_at: "2026-12-02T18:38:33Z".into(),
+            folder: Some("/work".into()),
+        }];
+        let rows = keep_titles(&[], incoming);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Chief");
+        assert!(matches!(rows[0].target, TurnSource::Chief { .. }));
     }
 
     #[test]

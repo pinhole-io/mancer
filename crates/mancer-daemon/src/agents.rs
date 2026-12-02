@@ -9,6 +9,9 @@ use mancer_acp::{AgentHandle, McpCommand, PermissionAsk};
 use mancer_lua::AgentSpec;
 use mancer_protocol::{Decision, LineRole, TranscriptLine, agent_name_from_program, cap};
 
+pub(crate) use crate::thread_index::StoredThread;
+use crate::thread_index::ThreadIndex;
+
 pub(crate) enum Brain {
     Acp {
         handle: AgentHandle,
@@ -62,6 +65,10 @@ pub(crate) struct LiveRef {
 pub(crate) enum Attach {
     Resume(LiveRef),
     Fresh { brain: Arc<Brain> },
+    Restore {
+        brain: Arc<Brain>,
+        stored: StoredThread,
+    },
 }
 
 pub(crate) struct ListedThread {
@@ -141,6 +148,7 @@ pub(crate) struct Roster {
     decide: Decide,
     boot: Arc<Boot>,
     mcp: Option<McpCommand>,
+    index: ThreadIndex,
 }
 
 pub(crate) fn resolve_specs(cli: &[String], lua: Vec<AgentSpec>) -> (Vec<AgentSpec>, bool) {
@@ -199,11 +207,12 @@ impl Roster {
             pending: specs,
             from_cli,
             applying: true,
-            config_dir,
+            config_dir: config_dir.clone(),
             project,
             decide,
             boot: Boot::pending(),
             mcp,
+            index: ThreadIndex::open(config_dir.as_deref()),
         }
     }
 
@@ -251,6 +260,25 @@ impl Roster {
             }
         }
         rows
+    }
+
+    pub(crate) fn saved_thread(&self, agent: &str, id: &str) -> Option<StoredThread> {
+        self.index.get(agent, id)
+    }
+
+    /// Threads saved on disk that are not running in this process.
+    pub(crate) fn saved_rows(&self) -> Vec<ListedThread> {
+        self.index
+            .list()
+            .into_iter()
+            .map(|row| ListedThread {
+                name: row.agent,
+                id: row.id,
+                preview: row.preview,
+                updated_at: row.updated_at,
+                folder: row.folder,
+            })
+            .collect()
     }
 
     pub(crate) fn pick(&self, requested: Option<&str>) -> Result<String, String> {
@@ -389,7 +417,7 @@ pub(crate) async fn attach(
         return Err("agents are updating".to_string());
     }
     if let Some(id) = thread_id.filter(|id| !id.is_empty()) {
-        let live = {
+        let (live, stored, launch_args) = {
             let roster = lock(roster);
             let entry = roster
                 .entries
@@ -399,7 +427,7 @@ pub(crate) async fn attach(
             if !entry.error.is_empty() {
                 return Err(entry.error.clone());
             }
-            entry
+            let live = entry
                 .threads
                 .iter()
                 .find(|live| live.id == id)
@@ -410,12 +438,33 @@ pub(crate) async fn attach(
                     updated_at: live.updated_at.clone(),
                     folder: live.folder.clone(),
                     lines: live.lines.clone(),
-                })
+                });
+            let stored = roster.index.get(name, id);
+            let launch_args = (
+                entry.spec.clone(),
+                roster.project.clone(),
+                Arc::clone(&roster.decide),
+                roster.mcp.clone(),
+            );
+            (live, stored, launch_args)
         };
-        return match live {
-            Some(live) => Ok(Attach::Resume(live)),
-            None => Err("that thread is not running".to_string()),
+        if let Some(live) = live {
+            return Ok(Attach::Resume(live));
+        }
+        let Some(stored) = stored else {
+            return Err("that thread is not running".to_string());
         };
+        let (spec, project, decide, mcp) = launch_args;
+        let saved_folder = if stored.folder.is_empty() {
+            project.clone()
+        } else {
+            PathBuf::from(&stored.folder)
+        };
+        let brain = launch(&spec, &project, &saved_folder, &decide, mcp).await?;
+        return Ok(Attach::Restore {
+            brain: Arc::new(brain),
+            stored,
+        });
     }
     let (spec, project, decide, mcp) = {
         let roster = lock(roster);
@@ -451,7 +500,7 @@ pub(crate) async fn start_fresh(
     let name = lock(roster).pick(requested)?;
     match attach(roster, &name, None, folder).await? {
         Attach::Fresh { brain } => Ok((name, brain)),
-        Attach::Resume(_) => Err("the thread did not open".to_string()),
+        Attach::Resume(_) | Attach::Restore { .. } => Err("the thread did not open".to_string()),
     }
 }
 
@@ -463,44 +512,59 @@ pub(crate) fn store_thread(
     preview: &str,
     updated_at: &str,
     folder: &Path,
+    lines: &[TranscriptLine],
 ) -> Result<(), String> {
     if id.is_empty() {
         return Err("the thread did not open".to_string());
     }
     brain.set_thread_id(id);
     let mut roster = lock(roster);
-    let entry = roster
-        .entries
-        .iter_mut()
-        .find(|entry| entry.spec.name == name)
-        .ok_or_else(|| format!("unknown agent {name}"))?;
-    if let Some(live) = entry.threads.iter_mut().find(|live| live.id == id) {
-        if !preview.is_empty() {
-            live.preview = preview.to_string();
-        }
-        if !updated_at.is_empty() {
-            live.updated_at = updated_at.to_string();
-        }
-        if live.folder.is_empty() {
-            live.folder = folder.display().to_string();
-        }
-        return Ok(());
-    }
-    if entry.threads.len() >= MAX_LIVE_THREADS {
-        return Err(format!("{name} already has {MAX_LIVE_THREADS} threads"));
-    }
-    entry.threads.push(LiveThread {
-        id: id.to_string(),
-        brain,
-        preview: preview.to_string(),
-        updated_at: if updated_at.is_empty() {
-            utc_stamp()
+    let snap = {
+        let entry = roster
+            .entries
+            .iter_mut()
+            .find(|entry| entry.spec.name == name)
+            .ok_or_else(|| format!("unknown agent {name}"))?;
+        if let Some(live) = entry.threads.iter_mut().find(|live| live.id == id) {
+            if !preview.is_empty() {
+                live.preview = preview.to_string();
+            }
+            if !updated_at.is_empty() {
+                live.updated_at = updated_at.to_string();
+            }
+            if live.folder.is_empty() {
+                live.folder = folder.display().to_string();
+            }
+            if !lines.is_empty() {
+                live.lines = lines.to_vec();
+            }
+            Some(stored_from(name, live))
         } else {
-            updated_at.to_string()
-        },
-        folder: folder.display().to_string(),
-        lines: Vec::new(),
-    });
+            if entry.threads.len() >= MAX_LIVE_THREADS {
+                return Err(format!("{name} already has {MAX_LIVE_THREADS} threads"));
+            }
+            entry.threads.push(LiveThread {
+                id: id.to_string(),
+                brain,
+                preview: preview.to_string(),
+                updated_at: if updated_at.is_empty() {
+                    utc_stamp()
+                } else {
+                    updated_at.to_string()
+                },
+                folder: folder.display().to_string(),
+                lines: lines.to_vec(),
+            });
+            entry
+                .threads
+                .iter()
+                .find(|live| live.id == id)
+                .map(|live| stored_from(name, live))
+        }
+    };
+    if let Some(snap) = snap {
+        roster.index.upsert(snap);
+    }
     Ok(())
 }
 
@@ -515,23 +579,27 @@ pub(crate) fn note_completed_turn(
     assistant: &str,
 ) {
     let mut roster = lock(roster);
-    let Some(entry) = roster
-        .entries
-        .iter_mut()
-        .find(|entry| entry.spec.name == name)
-    else {
-        return;
+    let snap = {
+        let Some(entry) = roster
+            .entries
+            .iter_mut()
+            .find(|entry| entry.spec.name == name)
+        else {
+            return;
+        };
+        let Some(live) = entry.threads.iter_mut().find(|live| live.id == id) else {
+            return;
+        };
+        push_completed_turn(
+            &mut live.lines,
+            &mut live.preview,
+            &mut live.updated_at,
+            user,
+            assistant,
+        );
+        stored_from(name, live)
     };
-    let Some(live) = entry.threads.iter_mut().find(|live| live.id == id) else {
-        return;
-    };
-    push_completed_turn(
-        &mut live.lines,
-        &mut live.preview,
-        &mut live.updated_at,
-        user,
-        assistant,
-    );
+    roster.index.upsert(snap);
 }
 
 fn push_completed_turn(
@@ -577,21 +645,40 @@ fn clip_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
+pub(crate) fn remember_saved(roster: &Mutex<Roster>, row: StoredThread) {
+    lock(roster).index.upsert(row);
+}
+
 pub(crate) fn take_thread(
     roster: &Mutex<Roster>,
     name: &str,
     id: &str,
 ) -> Result<Option<Arc<Brain>>, String> {
     let mut roster = lock(roster);
-    let entry = roster
-        .entries
-        .iter_mut()
-        .find(|entry| entry.spec.name == name)
-        .ok_or_else(|| format!("unknown agent {name}"))?;
-    let Some(index) = entry.threads.iter().position(|live| live.id == id) else {
-        return Ok(None);
+    let brain = {
+        let entry = roster
+            .entries
+            .iter_mut()
+            .find(|entry| entry.spec.name == name)
+            .ok_or_else(|| format!("unknown agent {name}"))?;
+        match entry.threads.iter().position(|live| live.id == id) {
+            Some(index) => Some(entry.threads.remove(index).brain),
+            None => None,
+        }
     };
-    Ok(Some(entry.threads.remove(index).brain))
+    roster.index.remove(name, id);
+    Ok(brain)
+}
+
+fn stored_from(name: &str, live: &LiveThread) -> StoredThread {
+    StoredThread {
+        agent: name.to_string(),
+        id: live.id.clone(),
+        preview: live.preview.clone(),
+        updated_at: live.updated_at.clone(),
+        folder: live.folder.clone(),
+        lines: live.lines.clone(),
+    }
 }
 
 pub(crate) fn install_missing(
@@ -1760,5 +1847,38 @@ mod tests {
             bulky.last().map(|line| line.role),
             Some(LineRole::Assistant)
         );
+    }
+
+    #[test]
+    fn saved_threads_return_after_the_roster_reopens() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let index = crate::thread_index::ThreadIndex::open(Some(dir.path()));
+        index.upsert(StoredThread {
+            agent: "harn".to_string(),
+            id: "t1".to_string(),
+            preview: "hi".to_string(),
+            updated_at: "2026-12-02T18:00:00Z".to_string(),
+            folder: dir.path().display().to_string(),
+            lines: vec![TranscriptLine {
+                role: LineRole::User,
+                text: "hi".to_string(),
+            }],
+        });
+        drop(index);
+        let decide: Decide = Arc::new(|_, _, _, _| Decision::Allow);
+        let roster = Roster::pending(
+            Vec::new(),
+            false,
+            Some(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+            decide,
+            None,
+        );
+        let rows = roster.saved_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "harn");
+        assert_eq!(rows[0].id, "t1");
+        let full = roster.saved_thread("harn", "t1").expect("saved thread");
+        assert_eq!(full.lines[0].text, "hi");
     }
 }

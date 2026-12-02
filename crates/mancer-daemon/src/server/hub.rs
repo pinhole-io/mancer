@@ -1,7 +1,7 @@
 //! Concurrent connection registry, active turn registry, and non-blocking frame fan-out.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -272,6 +272,19 @@ impl Hub {
 
     pub(super) fn open_thread(&self) -> String {
         lock(&self.view).open_thread.clone()
+    }
+
+    pub(super) fn replace_open_thread(&self, agent: &str, old: &str, new_thread: &str, folder: &Path) {
+        let mut view = lock(&self.view);
+        let watching =
+            view.open_agent == agent && (view.open_thread == old || view.open_thread.is_empty());
+        if watching || view.open_thread == old {
+            view.open_agent = agent.to_string();
+            view.open_thread = new_thread.to_string();
+            if folder.is_dir() {
+                view.open_folder = folder.to_path_buf();
+            }
+        }
     }
 
     pub(super) fn clear_open_thread(&self, agent: &str, thread: &str) {

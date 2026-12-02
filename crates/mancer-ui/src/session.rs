@@ -71,6 +71,10 @@ pub(crate) enum Note {
         target: TurnSource,
         opened: Option<OpenedThread>,
     },
+    Cleared {
+        previous: TurnSource,
+        opened: OpenedThread,
+    },
     Agents(AgentSection),
     Bots(Vec<BotSummary>),
     BotSaved(BotSummary),
@@ -176,6 +180,9 @@ pub(crate) enum Command {
         query: String,
     },
     Delete {
+        target: TurnSource,
+    },
+    Clear {
         target: TurnSource,
     },
     ConfigGet,
@@ -390,6 +397,10 @@ impl Link {
 
     pub(crate) fn delete(&self, target: TurnSource) {
         let _ = self.commands.send(Command::Delete { target });
+    }
+
+    pub(crate) fn clear(&self, target: TurnSource) {
+        let _ = self.commands.send(Command::Clear { target });
     }
 
     pub(crate) fn config_get(&self) {
@@ -920,6 +931,13 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
         },
         Command::Delete { target } => match client.delete_thread(&session, &target) {
             Ok(opened) => Note::Deleted { target, opened },
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::Clear { target } => match client.clear_thread(&session, &target) {
+            Ok(opened) => Note::Cleared {
+                previous: target,
+                opened,
+            },
             Err(error) => Note::CallFailed(error.to_string()),
         },
         Command::ConfigGet => match client.config_get(&session) {

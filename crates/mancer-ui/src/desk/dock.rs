@@ -1784,6 +1784,7 @@ impl Render for SettingsPanel {
                         term: desk.terminal_open && has_folder,
                         git: desk.git_open && has_folder,
                     },
+                    false,
                 ))
                 .child(settings::view(
                     cx,

@@ -160,7 +160,7 @@ pub(crate) async fn resolve_model_list_best_effort(
     assemble_model_list(models, configured_model, configured_thinking)
 }
 
-fn assemble_model_list(
+pub(crate) fn assemble_model_list(
     mut models: Vec<String>,
     configured_model: Option<&str>,
     configured_thinking: Option<&str>,

@@ -140,6 +140,21 @@ Result:
 
 `opened` holds the replacement `OpenedThread` when one is opened, or `null`.
 
+### `session/clear`
+
+Params:
+
+```json
+{
+  "session_id": "...",
+  "target": { "kind": "chief", "thread_id": "main" }
+}
+```
+
+Result: one `OpenedThread` for the same chat, with `lines` empty.
+
+The call drops the saved transcript for that target. A running turn is rejected. An agent clear can open a new thread id in the same folder. The result uses that id.
+
 ### `session/models`
 
 Params:

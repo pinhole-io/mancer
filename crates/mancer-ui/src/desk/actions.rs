@@ -872,6 +872,16 @@ impl Desk {
         .detach();
     }
 
+    pub(super) fn clear_chat(&mut self) {
+        let Some(target) = self.thread.target.clone() else {
+            return;
+        };
+        if self.opening || self.is_target_busy(&target) {
+            return;
+        }
+        self.link.clear(target);
+    }
+
     pub(super) fn delete_thread(&mut self, target: TurnSource) {
         if self.is_target_busy(&target) {
             return;

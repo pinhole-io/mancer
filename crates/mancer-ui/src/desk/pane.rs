@@ -36,6 +36,7 @@ pub(super) fn thread_head(
     choices: Vec<NewChatChoice>,
     has_folder: bool,
     toggles: PaneToggles,
+    can_clear: bool,
 ) -> Div {
     let settings_on = pane == Pane::Settings;
     let desk_handle = cx.entity();
@@ -83,7 +84,18 @@ pub(super) fn thread_head(
                 menu
             });
 
-        actions = actions.child(new_chat_btn);
+        actions = actions.child(new_chat_btn).child(
+            Button::new("clear-chat")
+                .label("Clear")
+                .xsmall()
+                .ghost()
+                .disabled(!can_clear)
+                .tooltip("Clear this chat")
+                .on_click(cx.listener(|desk, _, _, cx| {
+                    desk.clear_chat();
+                    cx.notify();
+                })),
+        );
 
         if has_folder {
             actions = actions

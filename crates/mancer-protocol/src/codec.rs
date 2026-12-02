@@ -12,7 +12,8 @@ use crate::message::{
     MAX_FS_BYTES, MAX_HOST_FOLDER, MAX_TERMINAL_WRITE, METHOD_APPROVAL_LIST, METHOD_BOT_DELETE,
     METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER,
     METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
-    METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_FEATURES_GET, METHOD_FEATURES_SET,
+    METHOD_CLEAR, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_FEATURES_GET,
+    METHOD_FEATURES_SET,
     METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_BRANCHES, METHOD_GIT_CHECKOUT,
     METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_FETCH,
     METHOD_GIT_GENERATE_COMMIT_MESSAGE, METHOD_GIT_GRAPH, METHOD_GIT_PULL, METHOD_GIT_PUSH,
@@ -89,6 +90,11 @@ pub enum ClientFrame {
         query: String,
     },
     Delete {
+        id: u64,
+        session_id: SessionId,
+        target: TurnSource,
+    },
+    Clear {
         id: u64,
         session_id: SessionId,
         target: TurnSource,
@@ -602,6 +608,14 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
         },
         METHOD_DELETE => match target_params(&params) {
             Ok((session_id, target)) => ClientFrame::Delete {
+                id,
+                session_id,
+                target,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_CLEAR => match target_params(&params) {
+            Ok((session_id, target)) => ClientFrame::Clear {
                 id,
                 session_id,
                 target,

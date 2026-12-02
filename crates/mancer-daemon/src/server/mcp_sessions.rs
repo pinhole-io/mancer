@@ -34,7 +34,7 @@ pub(super) struct McpSessions {
 
 impl SessionDesk for McpSessions {
     fn list_threads(&self) -> BoxDeskFuture<'_, Result<serde_json::Value, String>> {
-        Box::pin(async move { merged_threads_async(&self.roster, &self.hub.titles) })
+        Box::pin(async move { merged_threads_async(&self.roster, &self.hub.titles, None, None) })
     }
 
     fn open_thread(
@@ -146,6 +146,7 @@ async fn run_mcp_prompt(
             "",
             "",
             &base_folder,
+            &[],
         )?;
         (agent, thread, brain, base_folder)
     } else {

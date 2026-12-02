@@ -34,7 +34,7 @@ use crate::bots::BotHost;
 use crate::jobs::JobHost;
 use crate::mcp::SessionDesk;
 use crate::models::{
-    build_completer, provider_credentials, resolve_model_list_best_effort,
+    assemble_model_list, build_completer, provider_credentials, resolve_model_list_best_effort,
     resolve_model_list_strict,
 };
 use crate::server::Hub;
@@ -163,7 +163,7 @@ impl ChiefHost {
         }))
     }
 
-    pub(crate) async fn open_thread(
+    pub(crate) fn open_thread(
         &self,
         thread_id: Option<&str>,
         folder: Option<&str>,
@@ -210,13 +210,11 @@ impl ChiefHost {
             )
         };
 
-        let list = resolve_model_list_best_effort(
-            &self.http,
-            &self.settings,
+        let list = assemble_model_list(
+            Vec::new(),
             (!model.trim().is_empty()).then_some(model.as_str()),
             (!thinking.trim().is_empty()).then_some(thinking.as_str()),
-        )
-        .await;
+        );
 
         OpenedThread {
             target: TurnSource::Chief { thread_id: tid },
@@ -229,6 +227,46 @@ impl ChiefHost {
             models: list.models,
             lines: opened_lines,
         }
+    }
+
+    pub(crate) fn thread_rows(&self) -> Vec<mancer_protocol::ThreadRow> {
+        let guard = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        guard
+            .threads
+            .values()
+            .map(|entry| mancer_protocol::ThreadRow {
+                target: TurnSource::Chief {
+                    thread_id: entry.id.clone(),
+                },
+                title: if entry.title.is_empty() {
+                    "Chief".to_string()
+                } else {
+                    entry.title.clone()
+                },
+                updated_at: entry.updated_at.clone(),
+                folder: entry.folder.clone(),
+            })
+            .collect()
+    }
+
+    /// Drops the visible transcript and the model history for one chief thread.
+    pub(crate) fn clear_thread(&self, thread_id: &str) -> OpenedThread {
+        let tid = resolve_chief_thread_id(Some(thread_id));
+        let folder = {
+            let mut guard = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(entry) = guard.threads.get_mut(&tid) {
+                entry.lines.clear();
+                entry.transcript.clear();
+                entry.updated_at = utc_stamp();
+            }
+            let folder = guard
+                .threads
+                .get(&tid)
+                .and_then(|entry| entry.folder.clone());
+            save_state(&self.state_path, &guard);
+            folder
+        };
+        self.open_thread(Some(&tid), folder.as_deref())
     }
 
     pub(crate) fn delete_thread(&self, thread_id: &str) -> DeletedThread {
@@ -834,6 +872,147 @@ mod tests {
             3,
             "round 1 gets empty list, round 2 triggers close_tools, round 3 answers with no tools"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_thread_uses_saved_model_without_fetching_catalog()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{ "id": "openai:gpt-6-luna" }]
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir()?;
+        let lua = Arc::new(Runtime::open(None, Arc::new(InMemoryStore::default()))?);
+        let hub = Arc::new(Hub::new(
+            tmp.path().to_path_buf(),
+            Arc::new(Titles::open(None)),
+        ));
+        let mut settings = Settings::new(tmp.path().to_path_buf(), tmp.path().join("mancer.sock"))
+            .with_config_dir(Some(tmp.path().to_path_buf()));
+        settings.model_base_url = Some(server.uri());
+        settings.model_api_key = Some("test-key".to_string());
+
+        let bots = BotHost::open(
+            &settings,
+            Arc::clone(&lua),
+            Arc::clone(&hub),
+            None,
+            CancellationToken::new(),
+        )
+        .await?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let supervisor = open_services(&lua, true)?;
+        let services = ServiceHost::new(supervisor, None);
+
+        let chief = ChiefHost::open(
+            &settings,
+            ChiefDeps {
+                hub,
+                lua,
+                bots,
+                jobs,
+                services,
+                sessions: Arc::new(EmptyDesk),
+                porque: None,
+            },
+        )?;
+
+        let opened = chief.open_thread(None, None);
+        assert!(!opened.model.is_empty());
+        assert_eq!(opened.models, vec![opened.model.clone()]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn saved_chief_chat_returns_after_reopen_and_clear_stays_empty()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let chief_dir = tmp.path().join("chief");
+        std::fs::create_dir_all(&chief_dir)?;
+        std::fs::write(
+            chief_dir.join("state.json"),
+            r#"{
+  "model": "",
+  "thinking": "",
+  "threads": [{
+    "id": "main",
+    "title": "Chief",
+    "updated_at": "2026-12-02T18:38:33Z",
+    "folder": "/work",
+    "lines": [
+      {"role": "user", "text": "hi"},
+      {"role": "assistant", "text": "Hi! How can I help?"}
+    ],
+    "transcript": [
+      {"role": "user", "content": "hi"},
+      {"role": "assistant", "content": "Hi! How can I help?"}
+    ]
+  }]
+}"#,
+        )?;
+        let lua = Arc::new(Runtime::open(None, Arc::new(InMemoryStore::default()))?);
+        let hub = Arc::new(Hub::new(
+            tmp.path().to_path_buf(),
+            Arc::new(Titles::open(None)),
+        ));
+        let settings = Settings::new(tmp.path().to_path_buf(), tmp.path().join("mancer.sock"))
+            .with_config_dir(Some(tmp.path().to_path_buf()));
+        let bots = BotHost::open(
+            &settings,
+            Arc::clone(&lua),
+            Arc::clone(&hub),
+            None,
+            CancellationToken::new(),
+        )
+        .await?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let supervisor = open_services(&lua, true)?;
+        let services = ServiceHost::new(supervisor, None);
+        let chief = ChiefHost::open(
+            &settings,
+            ChiefDeps {
+                hub: Arc::clone(&hub),
+                lua: Arc::clone(&lua),
+                bots: Arc::clone(&bots),
+                jobs: Arc::clone(&jobs),
+                services,
+                sessions: Arc::new(EmptyDesk),
+                porque: None,
+            },
+        )?;
+        let rows = chief.thread_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Chief");
+        let opened = chief.open_thread(None, None);
+        assert_eq!(opened.lines.len(), 2);
+        assert_eq!(opened.lines[0].text, "hi");
+        let cleared = chief.clear_thread("main");
+        assert!(cleared.lines.is_empty());
+
+        let supervisor = open_services(&lua, true)?;
+        let services = ServiceHost::new(supervisor, None);
+        let again = ChiefHost::open(
+            &settings,
+            ChiefDeps {
+                hub,
+                lua,
+                bots,
+                jobs,
+                services,
+                sessions: Arc::new(EmptyDesk),
+                porque: None,
+            },
+        )?;
+        let opened = again.open_thread(None, None);
+        assert!(opened.lines.is_empty());
+        assert_eq!(again.thread_rows().len(), 1);
         Ok(())
     }
 }

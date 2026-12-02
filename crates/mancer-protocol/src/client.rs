@@ -18,7 +18,8 @@ use crate::message::{
     DeletedThread, FeatureFlags, FsFile, FsListing, FsWritten, JobList, JobSave, LiveViewOpened,
     METHOD_APPROVAL_LIST, METHOD_BOT_DELETE, METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW,
     METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL,
-    METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_FEATURES_GET,
+    METHOD_CLEAR, METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE,
+    METHOD_FEATURES_GET,
     METHOD_FEATURES_SET, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_BRANCHES,
     METHOD_GIT_CHECKOUT, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_FETCH,
     METHOD_GIT_GENERATE_COMMIT_MESSAGE, METHOD_GIT_GRAPH, METHOD_GIT_PULL, METHOD_GIT_PUSH,
@@ -230,6 +231,21 @@ impl Client {
         let deleted: DeletedThread = serde_json::from_value(value)
             .map_err(|source| ProtocolError::Json(source.to_string()))?;
         Ok(deleted.opened)
+    }
+
+    pub fn clear_thread(
+        &self,
+        session: &SessionId,
+        target: &TurnSource,
+    ) -> Result<OpenedThread, ProtocolError> {
+        let value = self.call(
+            METHOD_CLEAR,
+            json!({
+                "session_id": session.as_str(),
+                "target": target,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
     }
 
     pub fn config_get(&self, session: &SessionId) -> Result<AgentSection, ProtocolError> {
@@ -1250,6 +1266,7 @@ mod tests {
             | ClientFrame::Thinking { id, .. }
             | ClientFrame::Paths { id, .. }
             | ClientFrame::Delete { id, .. }
+            | ClientFrame::Clear { id, .. }
             | ClientFrame::ServiceList { id, .. }
             | ClientFrame::ServiceLogs { id, .. }
             | ClientFrame::ServiceStart { id, .. }

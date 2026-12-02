@@ -33,11 +33,7 @@ impl Desk {
         let can_pick_folder = self.can_pick_folder();
         let active_bot = self.active_bot_id();
 
-        let model_label: SharedString = if self.model.is_empty() {
-            "model".into()
-        } else {
-            self.model.clone().into()
-        };
+        let model_label = model_chip_label(self.opening, &self.model);
         let thinking_level: SharedString = if self.thinking.is_empty() {
             "none".into()
         } else {
@@ -68,6 +64,7 @@ impl Desk {
                     term: self.terminal_open && has_folder,
                     git: self.git_open && has_folder,
                 },
+                self.thread.target.is_some() && !self.opening && !self.is_current_busy(),
             ));
 
         if !self.lua_issues.is_empty() {
@@ -230,5 +227,31 @@ impl Desk {
         }
 
         main.into_any_element()
+    }
+}
+
+fn model_chip_label(opening: bool, model: &str) -> SharedString {
+    if opening {
+        "loading".into()
+    } else if model.is_empty() {
+        "model".into()
+    } else {
+        model.to_string().into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_chip_label;
+
+    #[test]
+    fn model_chip_label_shows_loading_while_opening() {
+        assert_eq!(model_chip_label(true, ""), "loading");
+        assert_eq!(model_chip_label(true, "openai:gpt-6-luna"), "loading");
+        assert_eq!(model_chip_label(false, ""), "model");
+        assert_eq!(
+            model_chip_label(false, "openai:gpt-6-luna"),
+            "openai:gpt-6-luna"
+        );
     }
 }
