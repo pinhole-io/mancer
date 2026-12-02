@@ -17,8 +17,8 @@ use gpui_kit::component::diff::{Diff, DiffFile, DiffParseOptions};
 use gpui_kit::component::dock::{
     AnyDrag, BasePanel, BasePanelView, DockArea, DockAreaRenderer, DockAreaState, DockContext,
     DockEvent, DockLayout, DockPlacement, DockSkin, DockToggleEvent, DragPanel, DropIndicator,
-    NodeId, Panel, PanelControl, PanelEvent, PanelHandle, PanelId, PanelState, PanelStyle,
-    TabGroupContext, TabGroupRenderer, panel_handle, register_panel,
+    NodeId, Panel, PanelControl, PanelEvent, PanelHandle, PanelId, PanelInfo, PanelState,
+    PanelStyle, TabGroupContext, TabGroupRenderer, panel_handle, register_panel,
 };
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::status_bar::StatusBar;
@@ -44,15 +44,13 @@ use super::services::service_pane_body;
 use super::settings::{self, Pane};
 use super::{Desk, DeskEvent, DiffSource, ResetLayout, ToggleCode, ToggleGit, ToggleTerminal};
 
-const LAYOUT_VERSION: usize = 1;
+/// 2: a file opens as a center tab. The right dock is the tree, not an editor.
+const LAYOUT_VERSION: usize = 2;
 const LEFT_DOCK_WIDTH: f32 = 260.;
-const RIGHT_DOCK_WIDTH: f32 = 620.;
+const RIGHT_DOCK_WIDTH: f32 = 280.;
 const BOTTOM_DOCK_HEIGHT: f32 = 220.;
 const THREADS_SPLIT_HEIGHT: f32 = 420.;
 const OPS_SPLIT_HEIGHT: f32 = 240.;
-const FILES_SPLIT_WIDTH: f32 = 220.;
-const EDITOR_SPLIT_WIDTH: f32 = 400.;
-const GIT_SPLIT_WIDTH: f32 = 280.;
 
 pub(super) struct DeskGlobal(pub(super) Entity<Desk>);
 
@@ -91,9 +89,10 @@ pub(super) fn register_all_panels(cx: &mut App) {
         let desk = cx.global::<DeskGlobal>().0.clone();
         panel_handle(cx.new(|cx| FilesPanel::new(desk, cx)))
     });
-    register_panel(cx, EditorPanel::NAME, |_, _, cx| {
+    register_panel(cx, FilePanel::NAME, |context, _, cx| {
+        let (path, folder) = file_tab_state(context.info());
         let desk = cx.global::<DeskGlobal>().0.clone();
-        panel_handle(cx.new(|cx| EditorPanel::new(desk, cx)))
+        panel_handle(cx.new(|cx| FilePanel::new(desk, path, folder, cx)))
     });
     register_panel(cx, TerminalPanel::NAME, |_, _, cx| {
         let desk = cx.global::<DeskGlobal>().0.clone();
@@ -167,19 +166,11 @@ impl MancerWorkspace {
                 open_or_focus_settings(area, &desk, window, cx);
             }
         });
-        let (right_open, bottom_open, has_files, has_git) = {
-            let area = dock_area.read(cx);
-            (
-                area.is_dock_open(DockPlacement::Right),
-                area.is_dock_open(DockPlacement::Bottom),
-                find_panel_by_name(area, FilesPanel::NAME, cx).is_some(),
-                find_panel_by_name(area, GitPanel::NAME, cx).is_some(),
-            )
-        };
         desk.update(cx, |desk, cx| {
-            desk.code_open = has_folder && right_open && (has_files || !has_git);
-            desk.git_open = has_folder && right_open && has_git;
-            desk.terminal_open = has_folder && bottom_open;
+            let area = dock_area.read(cx);
+            desk.code_open = has_folder && panel_is_showing(&area, FilesPanel::NAME, cx);
+            desk.git_open = has_folder && panel_is_showing(&area, GitPanel::NAME, cx);
+            desk.terminal_open = has_folder && panel_is_showing(&area, TerminalPanel::NAME, cx);
             if desk.code_open {
                 desk.sync_code_folder();
             }
@@ -191,7 +182,7 @@ impl MancerWorkspace {
             }
         });
         dock_area.update(cx, |area, cx| {
-            apply_right_layout(area, &desk, window, cx);
+            apply_workspace_panels(area, &desk, window, cx);
         });
 
         let mut subscriptions = Vec::new();
@@ -271,6 +262,13 @@ impl MancerWorkspace {
                     open_or_focus_diff(area, &desk, window, cx);
                 });
             }
+            DeskEvent::OpenFile(path) => {
+                let desk = self.desk.clone();
+                let path = path.clone();
+                self.dock_area.update(cx, |area, cx| {
+                    open_or_focus_file(area, &desk, &path, window, cx);
+                });
+            }
             DeskEvent::CloseDialog => {
                 window.close_dialog(cx);
             }
@@ -318,7 +316,7 @@ impl MancerWorkspace {
                     cx.notify();
                 });
                 area.update(cx, |area, cx| {
-                    apply_right_layout(area, &self.desk, window, cx);
+                    apply_workspace_panels(area, &self.desk, window, cx);
                 });
             }
             DockPlacement::Bottom => {
@@ -341,19 +339,12 @@ impl MancerWorkspace {
     }
 
     fn sync_docks_from_desk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (has_folder, code_open, git_open, terminal_open) = {
-            let desk = self.desk.read(cx);
-            (
-                desk.active_folder().is_some(),
-                desk.code_open,
-                desk.git_open,
-                desk.terminal_open,
-            )
-        };
-        let want_right = has_folder && (code_open || git_open);
-        let want_bottom = has_folder && terminal_open;
         self.dock_area.update(cx, |area, cx| {
-            apply_right_layout(area, &self.desk, window, cx);
+            apply_workspace_panels(area, &self.desk, window, cx);
+            // A dock stays open only while it still holds a panel. Dragging the
+            // last panel out closes the empty dock instead of snapping it back.
+            let want_right = !area.is_empty(DockPlacement::Right, cx);
+            let want_bottom = !area.is_empty(DockPlacement::Bottom, cx);
             set_dock_open(area, DockPlacement::Right, want_right, window, cx);
             set_dock_open(area, DockPlacement::Bottom, want_bottom, window, cx);
         });
@@ -544,11 +535,10 @@ impl MancerWorkspace {
 impl Render for MancerWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (want_right, want_bottom) = {
-            let desk = self.desk.read(cx);
-            let has_folder = desk.active_folder().is_some();
+            let area = self.dock_area.read(cx);
             (
-                has_folder && (desk.code_open || desk.git_open),
-                has_folder && desk.terminal_open,
+                !area.is_empty(DockPlacement::Right, cx),
+                !area.is_empty(DockPlacement::Bottom, cx),
             )
         };
         let (is_right, is_bottom) = {
@@ -613,7 +603,6 @@ fn build_default_layout(
     let services_panel = cx.new(|cx| ServicesPanel::new(desk.clone(), cx));
     let chat_panel = cx.new(|cx| ChatPanel::new(desk.clone(), cx));
     let files_panel = cx.new(|cx| FilesPanel::new(desk.clone(), cx));
-    let editor_panel = cx.new(|cx| EditorPanel::new(desk.clone(), cx));
     let terminal_panel = cx.new(|cx| TerminalPanel::new(desk.clone(), cx));
 
     let center_layout = DockLayout::tabs().panel_view(panel_handle(chat_panel), cx);
@@ -629,15 +618,7 @@ fn build_default_layout(
                 .panel_view(panel_handle(services_panel), cx),
             Some(px(OPS_SPLIT_HEIGHT)),
         );
-    let right_layout = DockLayout::h_split()
-        .child(
-            DockLayout::tabs().panel_view(panel_handle(files_panel), cx),
-            Some(px(FILES_SPLIT_WIDTH)),
-        )
-        .child(
-            DockLayout::tabs().panel_view(panel_handle(editor_panel), cx),
-            Some(px(EDITOR_SPLIT_WIDTH)),
-        );
+    let right_layout = DockLayout::tabs().panel_view(panel_handle(files_panel), cx);
     let bottom_layout = DockLayout::tabs().panel_view(panel_handle(terminal_panel), cx);
 
     area.set_center(center_layout, window, cx);
@@ -719,68 +700,109 @@ fn set_dock_open(
     }
 }
 
-fn apply_right_layout(
+/// Add a missing tool panel, or remove one the user turned off.
+///
+/// An existing panel stays where the user dragged it.
+fn apply_workspace_panels(
     area: &mut DockArea,
     desk: &Entity<Desk>,
     window: &mut Window,
     cx: &mut Context<DockArea>,
 ) {
-    let (code, git) = {
+    let (code, git, terminal) = {
         let desk = desk.read(cx);
-        (desk.code_open, desk.git_open)
+        (desk.code_open, desk.git_open, desk.terminal_open)
     };
-    let has_files = find_panel_by_name(area, FilesPanel::NAME, cx).is_some();
-    let has_editor = find_panel_by_name(area, EditorPanel::NAME, cx).is_some();
-    let has_git = find_panel_by_name(area, GitPanel::NAME, cx).is_some();
-    let ready = match (code, git) {
-        (true, true) => has_files && has_editor && has_git,
-        (false, true) => has_git && !has_files && !has_editor,
-        (true, false) | (false, false) => has_files && has_editor && !has_git,
-    };
-    if ready {
-        return;
+    let desk_files = desk.clone();
+    sync_panel(
+        area,
+        code,
+        FilesPanel::NAME,
+        DockPlacement::Right,
+        px(RIGHT_DOCK_WIDTH),
+        move |cx| cx.new(|cx| FilesPanel::new(desk_files.clone(), cx)),
+        window,
+        cx,
+    );
+    let desk_git = desk.clone();
+    sync_panel(
+        area,
+        git,
+        GitPanel::NAME,
+        DockPlacement::Right,
+        px(RIGHT_DOCK_WIDTH),
+        move |cx| cx.new(|cx| GitPanel::new(desk_git.clone(), cx)),
+        window,
+        cx,
+    );
+    let desk_term = desk.clone();
+    sync_panel(
+        area,
+        terminal,
+        TerminalPanel::NAME,
+        DockPlacement::Bottom,
+        px(BOTTOM_DOCK_HEIGHT),
+        move |cx| cx.new(|cx| TerminalPanel::new(desk_term.clone(), cx)),
+        window,
+        cx,
+    );
+}
+
+fn sync_panel<P>(
+    area: &mut DockArea,
+    want: bool,
+    name: &str,
+    placement: DockPlacement,
+    size: Pixels,
+    make: impl FnOnce(&mut Context<DockArea>) -> Entity<P>,
+    window: &mut Window,
+    cx: &mut Context<DockArea>,
+) where
+    P: Panel,
+{
+    let present = find_panel_by_name(area, name, cx).is_some();
+    if want && !present {
+        let panel = make(cx);
+        let had_dock = area.layout(placement).is_some();
+        area.add_panel_view(panel_handle(panel), placement, Some(size), window, cx);
+        if !had_dock {
+            area.set_dock_size(placement, size, window, cx);
+            area.set_dock_collapsible(placement, true, window, cx);
+        }
+    } else if !want && present {
+        let entity = find_panel_by_name(area, name, cx).and_then(|id| {
+            area.panel(id)
+                .and_then(|panel| panel.view().downcast::<P>().ok())
+        });
+        if let Some(entity) = entity {
+            area.remove_panel(entity, window, cx);
+        }
     }
-    let open = area.is_dock_open(DockPlacement::Right);
-    let size = area.dock_size(DockPlacement::Right);
-    let layout = if git && !code {
-        let panel = cx.new(|cx| GitPanel::new(desk.clone(), cx));
-        DockLayout::tabs().panel_view(panel_handle(panel), cx)
-    } else if code && git {
-        let files = cx.new(|cx| FilesPanel::new(desk.clone(), cx));
-        let editor = cx.new(|cx| EditorPanel::new(desk.clone(), cx));
-        let git_panel = cx.new(|cx| GitPanel::new(desk.clone(), cx));
-        DockLayout::h_split()
-            .child(
-                DockLayout::tabs().panel_view(panel_handle(files), cx),
-                Some(px(FILES_SPLIT_WIDTH)),
-            )
-            .child(
-                DockLayout::tabs().panel_view(panel_handle(editor), cx),
-                Some(px(EDITOR_SPLIT_WIDTH)),
-            )
-            .child(
-                DockLayout::tabs().panel_view(panel_handle(git_panel), cx),
-                Some(px(GIT_SPLIT_WIDTH)),
-            )
-    } else {
-        let files = cx.new(|cx| FilesPanel::new(desk.clone(), cx));
-        let editor = cx.new(|cx| EditorPanel::new(desk.clone(), cx));
-        DockLayout::h_split()
-            .child(
-                DockLayout::tabs().panel_view(panel_handle(files), cx),
-                Some(px(FILES_SPLIT_WIDTH)),
-            )
-            .child(
-                DockLayout::tabs().panel_view(panel_handle(editor), cx),
-                Some(px(EDITOR_SPLIT_WIDTH)),
-            )
-    };
-    area.set_dock(DockPlacement::Right, layout, window, cx);
-    if let Some(size) = size {
-        area.set_dock_size(DockPlacement::Right, size, window, cx);
+}
+
+/// True when `name` is on screen: the center, or an open dock.
+fn panel_is_showing(area: &DockArea, name: &str, cx: &App) -> bool {
+    for placement in [
+        DockPlacement::Center,
+        DockPlacement::Left,
+        DockPlacement::Right,
+        DockPlacement::Bottom,
+    ] {
+        let Some(tree) = area.layout(placement) else {
+            continue;
+        };
+        let here = tree.panels().any(|id| {
+            area.panel(id)
+                .is_some_and(|panel| panel.panel_name(cx) == name)
+        });
+        if !here {
+            continue;
+        }
+        if placement == DockPlacement::Center || area.is_dock_open(placement) {
+            return true;
+        }
     }
-    area.set_dock_collapsible(DockPlacement::Right, true, window, cx);
-    set_dock_open(area, DockPlacement::Right, open, window, cx);
+    false
 }
 
 fn find_panel_by_name(area: &DockArea, name: &str, cx: &App) -> Option<PanelId> {
@@ -816,6 +838,65 @@ fn open_or_focus_settings(
     }
     let panel = cx.new(|cx| SettingsPanel::new(desk.clone(), cx));
     area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
+}
+
+fn open_or_focus_file(
+    area: &mut DockArea,
+    desk: &Entity<Desk>,
+    path: &str,
+    window: &mut Window,
+    cx: &mut Context<DockArea>,
+) {
+    if path.is_empty() {
+        return;
+    }
+    if let Some(id) = find_file_panel(area, path, cx) {
+        area.select_panel(id, window, cx);
+        return;
+    }
+    let folder = desk.read(cx).active_folder().unwrap_or("").to_string();
+    let panel = cx.new(|cx| FilePanel::new(desk.clone(), path.to_string(), folder, cx));
+    area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
+}
+
+fn find_file_panel(area: &DockArea, path: &str, cx: &App) -> Option<PanelId> {
+    for placement in [
+        DockPlacement::Center,
+        DockPlacement::Left,
+        DockPlacement::Right,
+        DockPlacement::Bottom,
+    ] {
+        let Some(tree) = area.layout(placement) else {
+            continue;
+        };
+        for id in tree.panels() {
+            let Some(panel) = area.panel(id) else {
+                continue;
+            };
+            let Ok(file) = panel.view().downcast::<FilePanel>() else {
+                continue;
+            };
+            if file.read(cx).path() == path {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn file_tab_state(info: &PanelInfo) -> (String, String) {
+    let PanelInfo::Panel(value) = info else {
+        return (String::new(), String::new());
+    };
+    let path = value
+        .get("path")
+        .and_then(|item| item.as_str())
+        .unwrap_or("");
+    let folder = value
+        .get("folder")
+        .and_then(|item| item.as_str())
+        .unwrap_or("");
+    (path.to_string(), folder.to_string())
 }
 
 fn open_or_focus_diff(
@@ -1078,7 +1159,7 @@ impl MancerTabGroupRenderer {
         let handle = PanelHandle::of(panel);
         let title_style = handle.and_then(|handle| handle.title_style(cx));
         let drag = group
-            .is_draggable()
+            .is_droppable()
             .then(|| group.drag_panel(ix, cx))
             .flatten();
 
@@ -1169,7 +1250,7 @@ impl MancerTabGroupRenderer {
                 let panel = &group.panels()[ix];
                 let handle = PanelHandle::of(panel);
                 let drag = group
-                    .is_draggable()
+                    .is_droppable()
                     .then(|| group.drag_panel(ix, cx))
                     .flatten();
 
@@ -1896,9 +1977,59 @@ define_desk_panel!(
     inner_padding = false
 );
 
+impl FilesPanel {
+    fn heading(&self, cx: &App) -> String {
+        let root = self.desk.read(cx).tree.root.trim();
+        if root.is_empty() {
+            return "Files".to_string();
+        }
+        std::path::Path::new(root)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(root)
+            .to_string()
+    }
+}
+
 impl Panel for FilesPanel {
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        "Files"
+    fn tab_name(&self, cx: &App) -> Option<SharedString> {
+        Some(self.heading(cx).into())
+    }
+
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.heading(cx)
+    }
+
+    fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        Some(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    Button::new("tree-refresh")
+                        .icon(IconName::RotateCw)
+                        .xsmall()
+                        .ghost()
+                        .tooltip("Refresh")
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.desk.update(cx, |desk, cx| {
+                                desk.refresh_tree(cx);
+                                cx.notify();
+                            });
+                        })),
+                )
+                .child(
+                    Button::new("code-pane-close")
+                        .icon(IconName::Close)
+                        .xsmall()
+                        .ghost()
+                        .tooltip("Close")
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.desk.update(cx, |desk, cx| desk.close_code(cx));
+                        })),
+                ),
+        )
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -1929,17 +2060,134 @@ impl Render for FilesPanel {
     }
 }
 
-define_desk_panel!(
-    EditorPanel,
-    panel_name = "mancer-editor",
-    closable = false,
-    title_bar = true,
-    inner_padding = false
-);
+/// One file, shown as a tab in the center next to the thread and settings.
+pub(super) struct FilePanel {
+    desk: Entity<Desk>,
+    path: String,
+    folder: String,
+    read_sent: bool,
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
 
-impl Panel for EditorPanel {
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        "Editor"
+impl FilePanel {
+    pub(super) const NAME: &'static str = "mancer-file";
+
+    pub(super) fn new(
+        desk: Entity<Desk>,
+        path: String,
+        folder: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor = desk.read(cx).editor.clone();
+        let subscriptions = vec![
+            cx.observe(&desk, |_, _, cx| cx.notify()),
+            cx.observe(&editor, |_, _, cx| cx.notify()),
+        ];
+        Self {
+            desk,
+            path,
+            folder,
+            read_sent: false,
+            focus_handle: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
+        let path = self.path.clone();
+        if path.is_empty() {
+            return;
+        }
+        let known = self.desk.read(cx).editor.read(cx).contains(&path);
+        if known {
+            return;
+        }
+        let folder = if self.folder.is_empty() {
+            self.desk.read(cx).active_folder().unwrap_or("").to_string()
+        } else {
+            self.folder.clone()
+        };
+        if folder.is_empty() || self.read_sent {
+            return;
+        }
+        self.read_sent = true;
+        self.desk.update(cx, |desk, _| {
+            desk.link.fs_read(folder, path);
+        });
+    }
+}
+
+impl Focusable for FilePanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<PanelEvent> for FilePanel {}
+
+impl BasePanel for FilePanel {
+    fn panel_name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn closable(&self, _: &App) -> bool {
+        true
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn dump(&self, _: &App) -> PanelState {
+        let mut state = PanelState::new(Self::NAME);
+        state.info = PanelInfo::panel(serde_json::json!({
+            "path": self.path,
+            "folder": self.folder,
+        }));
+        state
+    }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !active {
+            return;
+        }
+        self.ensure_loaded(cx);
+        let path = self.path.clone();
+        self.desk.update(cx, |desk, cx| {
+            desk.editor
+                .update(cx, |editor, cx| editor.focus_path(&path, cx));
+        });
+    }
+
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let path = self.path.clone();
+        self.desk.update(cx, |desk, cx| {
+            desk.editor
+                .update(cx, |editor, cx| editor.close_path(&path, cx));
+        });
+    }
+}
+
+impl Panel for FilePanel {
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        let name = self.path.rsplit('/').next().unwrap_or(self.path.as_str());
+        if name.is_empty() {
+            Some("File".into())
+        } else {
+            Some(name.to_string().into())
+        }
+    }
+
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.path.is_empty() {
+            return "File".to_string();
+        }
+        self.desk.read(cx).editor.read(cx).tab_title(&self.path)
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -1951,10 +2199,11 @@ impl Panel for EditorPanel {
     }
 }
 
-impl Render for EditorPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Render for FilePanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let path = self.path.clone();
         let editor = self.desk.read(cx).editor.clone();
-        div().size_full().child(editor)
+        editor.update(cx, |editor, cx| editor.view_for_path(&path, window, cx))
     }
 }
 
@@ -2117,7 +2366,7 @@ mod tests {
     use gpui_kit::TestAppContext;
     use gpui_kit::base::Root;
     use gpui_kit::component::dock::{
-        DockAreaState, DockPlacement, DockSkin, PanelInfo, PanelState,
+        DockArea, DockAreaState, DockPlacement, DockSkin, PanelInfo, PanelState,
     };
     use gpui_kit::{AppContext as _, Entity, px, size};
     use mancer_protocol::{GitRepoInfo, GitRepoKind, ReviewRow};
@@ -2290,7 +2539,9 @@ index 1111111..2222222 100644
             let settings = cx.new(|cx| super::SettingsPanel::new(desk.clone(), cx));
             let diff = cx.new(|cx| super::DiffPanel::new(desk.clone(), cx));
             let files = cx.new(|cx| super::FilesPanel::new(desk.clone(), cx));
-            let editor = cx.new(|cx| super::EditorPanel::new(desk.clone(), cx));
+            let file = cx.new(|cx| {
+                super::FilePanel::new(desk.clone(), "src/main.rs".to_string(), String::new(), cx)
+            });
             let terminal = cx.new(|cx| super::TerminalPanel::new(desk.clone(), cx));
             let git = cx.new(|cx| super::GitPanel::new(desk.clone(), cx));
 
@@ -2305,7 +2556,7 @@ index 1111111..2222222 100644
             assert!(!settings.read(cx).zoomable(cx));
             assert!(!diff.read(cx).zoomable(cx));
             assert!(!files.read(cx).zoomable(cx));
-            assert!(!editor.read(cx).zoomable(cx));
+            assert!(!file.read(cx).zoomable(cx));
             assert!(!terminal.read(cx).zoomable(cx));
             assert!(!git.read(cx).zoomable(cx));
 
@@ -2317,7 +2568,7 @@ index 1111111..2222222 100644
             assert!(settings.read(cx).zoom_control(cx).is_none());
             assert!(diff.read(cx).zoom_control(cx).is_none());
             assert!(files.read(cx).zoom_control(cx).is_none());
-            assert!(editor.read(cx).zoom_control(cx).is_none());
+            assert!(file.read(cx).zoom_control(cx).is_none());
             assert!(terminal.read(cx).zoom_control(cx).is_none());
             assert!(git.read(cx).zoom_control(cx).is_none());
 
@@ -2330,6 +2581,63 @@ index 1111111..2222222 100644
             assert!(!area.read(cx).is_zoomed());
         });
         assert!(cx.debug_bounds("dock-tab-bar-zoom-control").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_file_adds_a_center_tab_beside_the_thread(cx: &mut TestAppContext) {
+        let (desk, workspace, cx) = init_test_workspace(cx);
+        let area = workspace.read_with(cx, |ws, _| ws.dock_area.clone());
+
+        cx.update(|window, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.thread.folder = Some("/tmp/mancer-test".to_string());
+                desk.toggle_code(&ToggleCode, window, cx);
+                desk.editor.update(cx, |editor, cx| {
+                    editor.open_file("src/main.rs", "fn main() {}\n", "v1", cx);
+                    editor.set_folder("src/main.rs", "/tmp/mancer-test");
+                });
+                cx.emit(super::DeskEvent::OpenFile("src/main.rs".into()));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let center = panel_names(&area, DockPlacement::Center, cx);
+            let right = panel_names(&area, DockPlacement::Right, cx);
+            assert!(center.contains(&"mancer-chat"), "{center:?}");
+            assert!(center.contains(&"mancer-file"), "{center:?}");
+            assert!(right.contains(&"mancer-files"), "{right:?}");
+            assert!(!right.contains(&"mancer-file"), "{right:?}");
+            assert!(!center.contains(&"mancer-files"), "{center:?}");
+        });
+
+        // A second open of the same path focuses the tab. It does not add another.
+        cx.update(|_, cx| {
+            desk.update(cx, |_desk, cx| {
+                cx.emit(super::DeskEvent::OpenFile("src/main.rs".into()));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let center = panel_names(&area, DockPlacement::Center, cx);
+            assert_eq!(
+                center.iter().filter(|name| **name == "mancer-file").count(),
+                1
+            );
+        });
+    }
+
+    fn panel_names(
+        area: &Entity<DockArea>,
+        placement: DockPlacement,
+        cx: &gpui_kit::App,
+    ) -> Vec<&'static str> {
+        let area = area.read(cx);
+        let Some(tree) = area.layout(placement) else {
+            return Vec::new();
+        };
+        tree.panels()
+            .filter_map(|id| area.panel(id).map(|panel| panel.panel_name(cx)))
+            .collect()
     }
 
     #[gpui_kit::test]

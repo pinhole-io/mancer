@@ -1,4 +1,6 @@
 //! File tree, code editor, terminal, and git panes.
+//!
+//! The tree stays in the right dock. An open file is a center tab.
 
 mod editor;
 mod git;

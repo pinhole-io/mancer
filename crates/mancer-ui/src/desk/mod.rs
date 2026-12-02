@@ -238,6 +238,8 @@ pub(super) enum DeskEvent {
     CloseSettings,
     SyncFeatures,
     OpenDiff,
+    /// Show `path` as a tab in the center, next to the thread and settings.
+    OpenFile(String),
     CloseDialog,
     NotifySuccess(SharedString),
     NotifyError(SharedString),

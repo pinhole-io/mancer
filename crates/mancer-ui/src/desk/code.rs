@@ -141,22 +141,26 @@ impl Desk {
     }
 
     pub(super) fn on_editor(&mut self, event: &EditorEvent, cx: &mut Context<Self>) {
-        let Some(folder) = self.active_folder().map(str::to_owned) else {
-            if matches!(event, EditorEvent::PaneClosed) {
-                cx.notify();
-            }
-            return;
-        };
+        let active = self.active_folder().map(str::to_owned);
         match event {
             EditorEvent::Save {
                 path,
                 text,
                 version,
+                folder,
             } => {
+                let Some(folder) = file_folder(active.as_deref(), folder) else {
+                    return;
+                };
                 self.link
                     .fs_write(folder, path.clone(), text.clone(), version.clone());
             }
-            EditorEvent::Reload { path } => self.link.fs_read(folder, path.clone()),
+            EditorEvent::Reload { path, folder } => {
+                let Some(folder) = file_folder(active.as_deref(), folder) else {
+                    return;
+                };
+                self.link.fs_read(folder, path.clone());
+            }
             EditorEvent::PaneClosed => cx.notify(),
         }
     }
@@ -203,5 +207,14 @@ impl Desk {
                 cx.emit(DeskEvent::SyncDocks);
             }
         }
+    }
+}
+
+/// Folder a file buffer belongs to. The saved folder wins over the active thread.
+fn file_folder(active: Option<&str>, saved: &str) -> Option<String> {
+    if !saved.is_empty() {
+        Some(saved.to_string())
+    } else {
+        active.map(str::to_string)
     }
 }

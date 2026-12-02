@@ -228,9 +228,13 @@ impl Desk {
                     entries,
                 } => self.on_listed(root, path, entries, cx),
                 Note::FsRead(file) => {
+                    let folder = self.active_folder().unwrap_or("").to_string();
+                    let path = file.path.clone();
                     self.editor.update(cx, |editor, cx| {
-                        editor.open_file(&file.path, &file.text, &file.version, cx);
+                        editor.open_file(&path, &file.text, &file.version, cx);
+                        editor.set_folder(&path, &folder);
                     });
+                    cx.emit(DeskEvent::OpenFile(path));
                 }
                 Note::FsWritten(written) => {
                     self.editor.update(cx, |editor, cx| {

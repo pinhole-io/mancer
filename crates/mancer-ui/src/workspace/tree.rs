@@ -2,9 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpui::{App, Context, Entity, SharedString, div, prelude::*, px};
+use gpui::{App, Context, Entity, div, prelude::*, px};
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -140,56 +139,14 @@ fn build_tree_items(
 }
 
 pub(crate) fn view(cx: &mut Context<Desk>, file_tree: &FileTree) -> impl gpui::IntoElement {
-    let title: SharedString = folder_name(&file_tree.root).into();
     let count = file_tree.children.get("").map_or(0, Vec::len);
     let desk = cx.entity();
 
+    // The dock title is the only header. It is also the drag handle.
     let mut body = v_flex()
         .overflow_hidden()
         .bg(cx.theme().background)
-        .size_full()
-        .child(
-            h_flex()
-                .h(px(36.))
-                .min_h(px(36.))
-                .max_h(px(36.))
-                .px_2()
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().foreground)
-                        .truncate()
-                        .child(title),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            Button::new("tree-refresh")
-                                .icon(IconName::RotateCw)
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(|desk, _, _, cx| {
-                                    desk.refresh_tree(cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("code-pane-close")
-                                .icon(IconName::Close)
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(|desk, _, _, cx| {
-                                    desk.close_code(cx);
-                                })),
-                        ),
-                ),
-        );
+        .size_full();
 
     if !file_tree.error.is_empty() {
         body = body.child(
@@ -295,19 +252,6 @@ pub(crate) fn view(cx: &mut Context<Desk>, file_tree: &FileTree) -> impl gpui::I
     }
 
     body
-}
-
-fn folder_name(path: &str) -> String {
-    let path = path.trim();
-    if path.is_empty() {
-        return "folder".to_string();
-    }
-    std::path::Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(path)
-        .to_string()
 }
 
 #[cfg(test)]

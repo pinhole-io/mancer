@@ -1,16 +1,16 @@
-//! Code editor backed by `gpui-kit` `Editor`, `TabBar`, `ContextMenu`, `Alert`, and `StatusBar`.
+//! Code editor backed by `gpui-kit` `Editor`, `Alert`, and `StatusBar`.
+//!
+//! Each open file is a tab in the center dock. This type keeps the buffer.
 
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Window,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Window,
     actions, div, prelude::*, px,
 };
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, TabSize};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::status_bar::StatusBar;
-use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 
 actions!(mancer_editor, [SaveFile]);
 
@@ -19,11 +19,15 @@ pub(crate) enum EditorEvent {
         path: String,
         text: String,
         version: Option<String>,
+        /// Host folder the file was opened from. Empty means the active folder.
+        folder: String,
     },
     Reload {
         path: String,
+        /// Host folder the file was opened from. Empty means the active folder.
+        folder: String,
     },
-    /// The last file tab closed. The editor pane should leave the layout.
+    /// The last file tab closed.
     PaneClosed,
 }
 
@@ -64,6 +68,8 @@ impl EditorOptions {
 
 struct FileTab {
     path: String,
+    /// Host folder this buffer belongs to. A later thread must not inherit it.
+    folder: String,
     version: String,
     dirty: bool,
     pending: Option<String>,
@@ -76,6 +82,7 @@ impl FileTab {
     fn open(path: &str, text: &str, version: &str) -> Self {
         Self {
             path: path.to_string(),
+            folder: String::new(),
             version: version.to_string(),
             dirty: false,
             pending: None,
@@ -156,6 +163,56 @@ impl CodeEditor {
         self.status.clear();
         self.wants_focus = true;
         cx.notify();
+    }
+
+    pub(crate) fn contains(&self, path: &str) -> bool {
+        self.tabs.iter().any(|tab| tab.path == path)
+    }
+
+    pub(crate) fn tab_title(&self, path: &str) -> String {
+        let name = tab_name(path);
+        if self.tabs.iter().any(|tab| tab.path == path && tab.dirty) {
+            format!("{name} *")
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// Remember the host folder a buffer was read from.
+    pub(crate) fn set_folder(&mut self, path: &str, folder: &str) {
+        if folder.is_empty() {
+            return;
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == path) {
+            tab.folder = folder.to_string();
+        }
+    }
+
+    pub(crate) fn folder_of(&self, path: &str) -> String {
+        self.tabs
+            .iter()
+            .find(|tab| tab.path == path)
+            .map(|tab| tab.folder.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn focus_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.path == path) else {
+            return;
+        };
+        if self.active != index {
+            self.active = index;
+            self.conflict = None;
+        }
+        self.wants_focus = true;
+        cx.notify();
+    }
+
+    pub(crate) fn close_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.path == path) else {
+            return;
+        };
+        self.close_index(index, TabCut::One, cx);
     }
 
     pub(crate) fn note_written(&mut self, path: &str, version: &str, cx: &mut Context<Self>) {
@@ -263,12 +320,14 @@ impl CodeEditor {
         }
     }
 
-    fn save(&mut self, overwrite: bool, cx: &mut Context<Self>) {
-        let Some(index) = self.tabs.get(self.active).map(|_| self.active) else {
+    fn save_path(&mut self, path: &str, overwrite: bool, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.path == path) else {
             return;
         };
+        self.active = index;
         let text = self.tabs[index].current_text(cx);
         let path = self.tabs[index].path.clone();
+        let folder = self.tabs[index].folder.clone();
         let version = (!overwrite).then(|| self.tabs[index].version.clone());
         self.tabs[index].pending = Some(text.clone());
         self.status = "saving".to_string();
@@ -276,6 +335,7 @@ impl CodeEditor {
             path,
             text,
             version,
+            folder,
         });
         cx.notify();
     }
@@ -293,75 +353,26 @@ impl CodeEditor {
     }
 }
 
-impl Render for CodeEditor {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl CodeEditor {
+    /// Draw one open file. The center dock supplies the tab.
+    pub(crate) fn view_for_path(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         self.sync_tabs(window, cx);
 
-        let count = self.tabs.len();
-        let editor_entity = cx.entity();
-        let mut bar = TabBar::new("editor-tabs")
-            .h(px(36.))
-            .small()
-            .selected_index(self.active)
-            .on_click(cx.listener(|editor, index: &usize, _, cx| {
-                if *index < editor.tabs.len() {
-                    editor.active = *index;
-                    editor.conflict = None;
-                    editor.wants_focus = true;
-                    cx.notify();
-                }
-            }));
-
-        for (index, tab) in self.tabs.iter().enumerate() {
-            let title: SharedString = if tab.dirty {
-                format!("{} *", tab_name(&tab.path))
-            } else {
-                tab_name(&tab.path).to_string()
-            }
-            .into();
-            let entity_for_ctx = editor_entity.clone();
-            let label_with_menu = div()
-                .id(SharedString::from(format!("tab-label-{index}")))
-                .truncate()
-                .child(title)
-                .context_menu(move |mut menu, _, _| {
-                    let commands = [
-                        (TabCut::One, "Close", true),
-                        (TabCut::Others, "Close others", count > 1),
-                        (TabCut::Left, "Close to the left", index > 0),
-                        (TabCut::Right, "Close to the right", index + 1 < count),
-                        (TabCut::All, "Close all", count > 0),
-                    ];
-                    for (cut, label, enabled) in commands {
-                        if !enabled {
-                            continue;
-                        }
-                        let editor = entity_for_ctx.clone();
-                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                            editor.update(cx, |ed, cx| ed.close_index(index, cut, cx));
-                        }));
-                    }
-                    menu
-                });
-
-            let close_btn = Button::new(SharedString::from(format!("tab-close-{index}")))
-                .icon(IconName::Close)
-                .xsmall()
-                .ghost()
-                .on_click(cx.listener(move |editor, _, _, cx| {
-                    editor.close_index(index, TabCut::One, cx);
-                }));
-
-            bar = bar.child(Tab::new().child(label_with_menu).suffix(close_btn));
-        }
-
+        let save_path = path.to_string();
         let active_editor = self
-            .tab()
-            .and_then(|tab| tab.state.as_ref())
+            .tabs
+            .iter()
+            .find(|tab| tab.path == path)
+            .and_then(|tab| tab.state.clone())
             .map(|state| {
                 crate::clipboard::primary_input(
                     state.clone(),
-                    Editor::new(state)
+                    Editor::new(&state)
                         .appearance(false)
                         .bordered(false)
                         .size_full(),
@@ -370,6 +381,11 @@ impl Render for CodeEditor {
                 .into_any_element()
             })
             .unwrap_or_else(|| {
+                let label = if path.is_empty() {
+                    "Pick a file to view."
+                } else {
+                    "Loading..."
+                };
                 div()
                     .flex_1()
                     .flex()
@@ -377,37 +393,40 @@ impl Render for CodeEditor {
                     .justify_center()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Pick a file to view.")
+                    .child(label)
                     .into_any_element()
             });
 
         let mut root = v_flex()
             .key_context("CodeEditor")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|editor, _: &SaveFile, _, cx| {
-                editor.save(false, cx);
+            .on_action(cx.listener(move |editor, _: &SaveFile, _, cx| {
+                editor.save_path(&save_path, false, cx);
             }))
             .overflow_hidden()
             .bg(cx.theme().background)
-            .size_full()
-            .child(bar);
+            .size_full();
 
-        if let Some(conflict) = self.conflict.clone() {
-            root = root.child(conflict_bar(cx, conflict));
+        if self.conflict.as_deref() == Some(path) {
+            root = root.child(conflict_bar(cx, path.to_string()));
         }
 
         root.child(div().flex_1().min_h(px(0.)).w_full().child(active_editor))
-            .child(status_bar(self, cx))
+            .child(status_bar(self, path, cx))
+            .into_any_element()
+    }
+}
+
+impl Render for CodeEditor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let path = self.tab().map(|tab| tab.path.clone()).unwrap_or_default();
+        self.view_for_path(&path, window, cx)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TabCut {
+enum TabCut {
     One,
-    Others,
-    Left,
-    Right,
-    All,
 }
 
 fn tab_name(path: &str) -> &str {
@@ -444,18 +463,6 @@ fn close_tabs(tabs: &mut Vec<FileTab>, active: &mut usize, index: usize, cut: Ta
         TabCut::One => {
             tabs.remove(index);
         }
-        TabCut::Others => {
-            tabs.retain(|tab| Some(&tab.path) == clicked_path.as_ref());
-        }
-        TabCut::Left => {
-            tabs.drain(..index);
-        }
-        TabCut::Right => {
-            tabs.truncate(index + 1);
-        }
-        TabCut::All => {
-            tabs.clear();
-        }
     }
     *active = tabs
         .iter()
@@ -472,7 +479,8 @@ fn close_tabs(tabs: &mut Vec<FileTab>, active: &mut usize, index: usize, cut: Ta
 }
 
 fn conflict_bar(cx: &mut Context<CodeEditor>, path: String) -> impl IntoElement {
-    let reload = path;
+    let reload = path.clone();
+    let overwrite_path = path;
     h_flex()
         .w_full()
         .items_center()
@@ -496,8 +504,10 @@ fn conflict_bar(cx: &mut Context<CodeEditor>, path: String) -> impl IntoElement 
                 .ghost()
                 .on_click(cx.listener(move |editor, _, _, cx| {
                     editor.force.push(reload.clone());
+                    let folder = editor.folder_of(&reload);
                     cx.emit(EditorEvent::Reload {
                         path: reload.clone(),
+                        folder,
                     });
                 })),
         )
@@ -506,13 +516,16 @@ fn conflict_bar(cx: &mut Context<CodeEditor>, path: String) -> impl IntoElement 
                 .label("Overwrite")
                 .xsmall()
                 .danger()
-                .on_click(cx.listener(|editor, _, _, cx| editor.save(true, cx))),
+                .on_click(cx.listener(move |editor, _, _, cx| {
+                    editor.save_path(&overwrite_path, true, cx);
+                })),
         )
 }
 
-fn status_bar(editor: &CodeEditor, cx: &App) -> impl IntoElement {
-    let (path, line, column, language) = editor
-        .tab()
+fn status_bar(editor: &CodeEditor, path: &str, cx: &App) -> impl IntoElement {
+    let tab = editor.tabs.iter().find(|tab| tab.path == path);
+    let dirty = tab.is_some_and(|tab| tab.dirty);
+    let (path, line, column, language) = tab
         .map(|tab| {
             let (line, col) = tab
                 .state
@@ -526,7 +539,7 @@ fn status_bar(editor: &CodeEditor, cx: &App) -> impl IntoElement {
         })
         .unwrap_or_else(|| (String::new(), 1, 1, "text"));
     let state_text = if editor.status.is_empty() {
-        if editor.tab().is_some_and(|tab| tab.dirty) {
+        if dirty {
             "edited".to_string()
         } else {
             String::new()
@@ -633,7 +646,7 @@ mod tests {
 
         // Save emits EditorEvent::Save with updated text.
         cx.update(|_, cx| {
-            editor.update(cx, |ed, cx| ed.save(false, cx));
+            editor.update(cx, |ed, cx| ed.save_path("src/main.rs", false, cx));
         });
         cx.run_until_parked();
         assert_eq!(
@@ -675,21 +688,19 @@ mod tests {
     }
 
     #[test]
-    fn close_left_keeps_the_clicked_file() {
+    fn close_one_keeps_the_other_files() {
         let mut tabs = vec![
             FileTab::open("a.rs", "a\n", "0"),
             FileTab::open("b.rs", "b\n", "0"),
             FileTab::open("c.rs", "c\n", "0"),
         ];
         let mut active = 0;
-        assert!(close_tabs(&mut tabs, &mut active, 1, TabCut::Left));
+        assert!(close_tabs(&mut tabs, &mut active, 1, TabCut::One));
         assert_eq!(
             tabs.iter().map(|tab| tab.path.as_str()).collect::<Vec<_>>(),
-            ["b.rs", "c.rs"]
+            ["a.rs", "c.rs"]
         );
         assert_eq!(active, 0);
-        assert!(close_tabs(&mut tabs, &mut active, 0, TabCut::All));
-        assert!(tabs.is_empty());
     }
 
     #[test]

@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use gpui::{
-    Anchor, AnyElement, Context, Entity, Focusable as _, MouseButton, SharedString, div, prelude::*,
-    px,
+    Anchor, AnyElement, Context, Entity, Focusable as _, MouseButton, SharedString, div,
+    prelude::*, px,
 };
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
