@@ -51,10 +51,14 @@ impl Desk {
             if self.code_open {
                 self.sync_code_folder();
             }
+            if self.git_open {
+                self.refresh_git();
+            }
             self.link.reviews(folder);
         } else {
             self.code_open = false;
             self.terminal_open = false;
+            self.git_open = false;
             self.mention = None;
             self.path_query = None;
             self.paths.clear();

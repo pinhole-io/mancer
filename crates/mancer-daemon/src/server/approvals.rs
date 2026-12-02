@@ -129,6 +129,7 @@ impl Hub {
         } else {
             decision
         };
+        self.note_signal(crate::porque::approval_signal(&pending.request, effective));
         let _ = pending.tx.send(effective);
         self.send_result(conn_id, id, &serde_json::json!({}));
         self.send_event(ServerNotice::ApprovalResolved {
@@ -199,6 +200,7 @@ impl Hub {
                     request_id: expiry_id,
                     decision: effective_unanswered,
                 });
+                expiry_hub.note_signal(crate::porque::ignored_approval_signal(&entry.request));
                 expiry_hub.push_bus(
                     "permission.expired",
                     event_payload(&entry.request.source, &entry.request.title),

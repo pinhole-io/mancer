@@ -35,14 +35,14 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, rems, size,
 };
 
-use super::pane::thread_head;
+use super::pane::{PaneToggles, thread_head};
 use super::rail::{
     JobView, RailList, ReviewView, ServiceView, job_pane_body, review_diff_body, review_pane_body,
     target_short_label, threads_panel_body,
 };
 use super::services::service_pane_body;
 use super::settings::{self, Pane};
-use super::{Desk, DeskEvent, ResetLayout, ToggleCode, ToggleTerminal};
+use super::{Desk, DeskEvent, DiffSource, ResetLayout, ToggleCode, ToggleGit, ToggleTerminal};
 
 const LAYOUT_VERSION: usize = 1;
 const LEFT_DOCK_WIDTH: f32 = 260.;
@@ -52,6 +52,7 @@ const THREADS_SPLIT_HEIGHT: f32 = 420.;
 const OPS_SPLIT_HEIGHT: f32 = 240.;
 const FILES_SPLIT_WIDTH: f32 = 220.;
 const EDITOR_SPLIT_WIDTH: f32 = 400.;
+const GIT_SPLIT_WIDTH: f32 = 280.;
 
 pub(super) struct DeskGlobal(pub(super) Entity<Desk>);
 
@@ -97,6 +98,10 @@ pub(super) fn register_all_panels(cx: &mut App) {
     register_panel(cx, TerminalPanel::NAME, |_, _, cx| {
         let desk = cx.global::<DeskGlobal>().0.clone();
         panel_handle(cx.new(|cx| TerminalPanel::new(desk, cx)))
+    });
+    register_panel(cx, GitPanel::NAME, |_, _, cx| {
+        let desk = cx.global::<DeskGlobal>().0.clone();
+        panel_handle(cx.new(|cx| GitPanel::new(desk, cx)))
     });
 }
 
@@ -162,17 +167,31 @@ impl MancerWorkspace {
                 open_or_focus_settings(area, &desk, window, cx);
             }
         });
-        let right_open = dock_area.read(cx).is_dock_open(DockPlacement::Right);
-        let bottom_open = dock_area.read(cx).is_dock_open(DockPlacement::Bottom);
+        let (right_open, bottom_open, has_files, has_git) = {
+            let area = dock_area.read(cx);
+            (
+                area.is_dock_open(DockPlacement::Right),
+                area.is_dock_open(DockPlacement::Bottom),
+                find_panel_by_name(area, FilesPanel::NAME, cx).is_some(),
+                find_panel_by_name(area, GitPanel::NAME, cx).is_some(),
+            )
+        };
         desk.update(cx, |desk, cx| {
-            desk.code_open = has_folder && right_open;
+            desk.code_open = has_folder && right_open && (has_files || !has_git);
+            desk.git_open = has_folder && right_open && has_git;
             desk.terminal_open = has_folder && bottom_open;
             if desk.code_open {
                 desk.sync_code_folder();
             }
+            if desk.git_open {
+                desk.refresh_git();
+            }
             if desk.terminal_open {
                 desk.terminal.update(cx, |term, cx| term.open_if_needed(cx));
             }
+        });
+        dock_area.update(cx, |area, cx| {
+            apply_right_layout(area, &desk, window, cx);
         });
 
         let mut subscriptions = Vec::new();
@@ -284,11 +303,22 @@ impl MancerWorkspace {
                     return;
                 }
                 self.desk.update(cx, |desk, cx| {
-                    desk.code_open = open;
-                    if open {
+                    if !open {
+                        desk.code_open = false;
+                        desk.git_open = false;
+                    } else if !desk.code_open && !desk.git_open {
+                        desk.code_open = true;
+                        desk.sync_code_folder();
+                    } else if desk.code_open {
                         desk.sync_code_folder();
                     }
+                    if open && desk.git_open {
+                        desk.refresh_git();
+                    }
                     cx.notify();
+                });
+                area.update(cx, |area, cx| {
+                    apply_right_layout(area, &self.desk, window, cx);
                 });
             }
             DockPlacement::Bottom => {
@@ -311,17 +341,19 @@ impl MancerWorkspace {
     }
 
     fn sync_docks_from_desk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (has_folder, code_open, terminal_open) = {
+        let (has_folder, code_open, git_open, terminal_open) = {
             let desk = self.desk.read(cx);
             (
                 desk.active_folder().is_some(),
                 desk.code_open,
+                desk.git_open,
                 desk.terminal_open,
             )
         };
-        let want_right = has_folder && code_open;
+        let want_right = has_folder && (code_open || git_open);
         let want_bottom = has_folder && terminal_open;
         self.dock_area.update(cx, |area, cx| {
+            apply_right_layout(area, &self.desk, window, cx);
             set_dock_open(area, DockPlacement::Right, want_right, window, cx);
             set_dock_open(area, DockPlacement::Bottom, want_bottom, window, cx);
         });
@@ -358,6 +390,13 @@ impl MancerWorkspace {
         self.sync_docks_from_desk(window, cx);
     }
 
+    fn on_toggle_git(&mut self, action: &ToggleGit, window: &mut Window, cx: &mut Context<Self>) {
+        self.desk.update(cx, |desk, cx| {
+            desk.toggle_git(action, window, cx);
+        });
+        self.sync_docks_from_desk(window, cx);
+    }
+
     fn on_reset_layout(&mut self, _: &ResetLayout, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_layout(window, cx);
     }
@@ -369,6 +408,7 @@ impl MancerWorkspace {
         self.desk.update(cx, |desk, cx| {
             desk.code_open = false;
             desk.terminal_open = false;
+            desk.git_open = false;
             desk.pane = Pane::Chat;
             cx.notify();
         });
@@ -380,7 +420,7 @@ impl MancerWorkspace {
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (target_label, folder_label, has_folder) = {
+        let (target_label, folder_label, has_folder, code_on, git_on) = {
             let desk = self.desk.read(cx);
             let target = desk
                 .thread
@@ -389,7 +429,14 @@ impl MancerWorkspace {
                 .map(target_short_label)
                 .unwrap_or_else(|| "new".to_string());
             let folder = desk.active_folder().map(str::to_owned);
-            (target, folder, desk.active_folder().is_some())
+            let has_folder = desk.active_folder().is_some();
+            (
+                target,
+                folder,
+                has_folder,
+                has_folder && desk.code_open,
+                has_folder && desk.git_open,
+            )
         };
         let area = self.dock_area.read(cx);
         let left_open = area.is_dock_open(DockPlacement::Left);
@@ -424,6 +471,7 @@ impl MancerWorkspace {
 
         let area_for_left = dock_area.clone();
         let desk_for_code = desk_handle.clone();
+        let desk_for_git = desk_handle.clone();
         let desk_for_term = desk_handle.clone();
         let workspace_for_reset = workspace.clone();
 
@@ -444,11 +492,24 @@ impl MancerWorkspace {
                 .label("Code")
                 .xsmall()
                 .ghost()
-                .selected(right_open)
+                .selected(code_on && right_open)
                 .disabled(!has_folder)
                 .on_click(move |_, window, cx| {
                     desk_for_code.update(cx, |desk, cx| {
                         desk.toggle_code(&ToggleCode, window, cx);
+                    });
+                }),
+        )
+        .right(
+            Button::new("status-toggle-git")
+                .label("Git")
+                .xsmall()
+                .ghost()
+                .selected(git_on && right_open)
+                .disabled(!has_folder)
+                .on_click(move |_, window, cx| {
+                    desk_for_git.update(cx, |desk, cx| {
+                        desk.toggle_git(&ToggleGit, window, cx);
                     });
                 }),
         )
@@ -486,7 +547,7 @@ impl Render for MancerWorkspace {
             let desk = self.desk.read(cx);
             let has_folder = desk.active_folder().is_some();
             (
-                has_folder && desk.code_open,
+                has_folder && (desk.code_open || desk.git_open),
                 has_folder && desk.terminal_open,
             )
         };
@@ -517,6 +578,7 @@ impl Render for MancerWorkspace {
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(Self::on_toggle_code))
             .on_action(cx.listener(Self::on_toggle_terminal))
+            .on_action(cx.listener(Self::on_toggle_git))
             .on_action(cx.listener(Self::on_reset_layout))
             .on_mouse_down(MouseButton::Middle, |_, window, cx| {
                 if crate::clipboard::paste_primary_to_focused_input(window, cx) {
@@ -655,6 +717,70 @@ fn set_dock_open(
     if area.is_dock_open(placement) != open {
         area.toggle_dock(placement, window, cx);
     }
+}
+
+fn apply_right_layout(
+    area: &mut DockArea,
+    desk: &Entity<Desk>,
+    window: &mut Window,
+    cx: &mut Context<DockArea>,
+) {
+    let (code, git) = {
+        let desk = desk.read(cx);
+        (desk.code_open, desk.git_open)
+    };
+    let has_files = find_panel_by_name(area, FilesPanel::NAME, cx).is_some();
+    let has_editor = find_panel_by_name(area, EditorPanel::NAME, cx).is_some();
+    let has_git = find_panel_by_name(area, GitPanel::NAME, cx).is_some();
+    let ready = match (code, git) {
+        (true, true) => has_files && has_editor && has_git,
+        (false, true) => has_git && !has_files && !has_editor,
+        (true, false) | (false, false) => has_files && has_editor && !has_git,
+    };
+    if ready {
+        return;
+    }
+    let open = area.is_dock_open(DockPlacement::Right);
+    let size = area.dock_size(DockPlacement::Right);
+    let layout = if git && !code {
+        let panel = cx.new(|cx| GitPanel::new(desk.clone(), cx));
+        DockLayout::tabs().panel_view(panel_handle(panel), cx)
+    } else if code && git {
+        let files = cx.new(|cx| FilesPanel::new(desk.clone(), cx));
+        let editor = cx.new(|cx| EditorPanel::new(desk.clone(), cx));
+        let git_panel = cx.new(|cx| GitPanel::new(desk.clone(), cx));
+        DockLayout::h_split()
+            .child(
+                DockLayout::tabs().panel_view(panel_handle(files), cx),
+                Some(px(FILES_SPLIT_WIDTH)),
+            )
+            .child(
+                DockLayout::tabs().panel_view(panel_handle(editor), cx),
+                Some(px(EDITOR_SPLIT_WIDTH)),
+            )
+            .child(
+                DockLayout::tabs().panel_view(panel_handle(git_panel), cx),
+                Some(px(GIT_SPLIT_WIDTH)),
+            )
+    } else {
+        let files = cx.new(|cx| FilesPanel::new(desk.clone(), cx));
+        let editor = cx.new(|cx| EditorPanel::new(desk.clone(), cx));
+        DockLayout::h_split()
+            .child(
+                DockLayout::tabs().panel_view(panel_handle(files), cx),
+                Some(px(FILES_SPLIT_WIDTH)),
+            )
+            .child(
+                DockLayout::tabs().panel_view(panel_handle(editor), cx),
+                Some(px(EDITOR_SPLIT_WIDTH)),
+            )
+    };
+    area.set_dock(DockPlacement::Right, layout, window, cx);
+    if let Some(size) = size {
+        area.set_dock_size(DockPlacement::Right, size, window, cx);
+    }
+    area.set_dock_collapsible(DockPlacement::Right, true, window, cx);
+    set_dock_open(area, DockPlacement::Right, open, window, cx);
 }
 
 fn find_panel_by_name(area: &DockArea, name: &str, cx: &App) -> Option<PanelId> {
@@ -1299,6 +1425,7 @@ impl Render for ThreadsPanel {
             let chat_active_bot = (desk.pane == Pane::Chat)
                 .then_some(active_bot.as_ref())
                 .flatten();
+            let choices = desk.new_chat_choices();
             threads_panel_body(
                 cx,
                 RailList {
@@ -1314,6 +1441,7 @@ impl Render for ThreadsPanel {
                     phase: desk.phase,
                 },
                 desk.search.clone(),
+                &choices,
             )
             .into_any_element()
         })
@@ -1570,8 +1698,11 @@ impl Render for SettingsPanel {
                     Pane::Settings,
                     menu_choices,
                     has_folder,
-                    desk.code_open && has_folder,
-                    desk.terminal_open && has_folder,
+                    PaneToggles {
+                        code: desk.code_open && has_folder,
+                        term: desk.terminal_open && has_folder,
+                        git: desk.git_open && has_folder,
+                    },
                 ))
                 .child(settings::view(
                     cx,
@@ -1600,6 +1731,12 @@ impl Panel for DiffPanel {
 
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let desk = self.desk.read(cx);
+        if desk.diff_source == DiffSource::Git {
+            if desk.git.diff_title.is_empty() {
+                return "Git Diff".to_string();
+            }
+            return format!("Diff: {}", desk.git.diff_title);
+        }
         if let Some(id) = desk.review.review_id.as_deref()
             && let Some(row) = desk.review.reviews.iter().find(|r| r.id == id)
         {
@@ -1620,6 +1757,9 @@ impl Panel for DiffPanel {
 impl Render for DiffPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.desk.update(cx, |desk, cx| {
+            if desk.diff_source == DiffSource::Git {
+                return git_diff_view(desk, cx);
+            }
             let Some(id) = desk.review.review_id.clone() else {
                 return div()
                     .size_full()
@@ -1861,6 +2001,117 @@ impl Render for TerminalPanel {
     }
 }
 
+fn git_diff_view(desk: &mut Desk, cx: &mut Context<Desk>) -> AnyElement {
+    let title = if desk.git.diff_title.is_empty() {
+        "Diff".to_string()
+    } else {
+        desk.git.diff_title.clone()
+    };
+    let mut body = div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .child(div().text_sm().font_semibold().child(title));
+    if !desk.git.diff_error.is_empty() {
+        body = body.child(Alert::error("git-diff-error", desk.git.diff_error.clone()).small());
+    }
+    let mut hasher = DefaultHasher::new();
+    desk.git.diff_text.hash(&mut hasher);
+    desk.git.diff_title.hash(&mut hasher);
+    let sig = hasher.finish();
+    if sig != desk.git.diff_synced_sig {
+        desk.git.diff_synced_sig = sig;
+        if desk.git.diff_text.trim().is_empty() {
+            desk.git
+                .diff_state
+                .update(cx, |state, cx| state.set_files(Vec::new(), cx));
+            desk.git.diff_parse_error = None;
+        } else {
+            match DiffFile::parse_with(
+                &desk.git.diff_text,
+                DiffParseOptions::new().truncated_hunks(true),
+            ) {
+                Ok(files) if !files.is_empty() => {
+                    desk.git
+                        .diff_state
+                        .update(cx, |state, cx| state.set_files(files, cx));
+                    desk.git.diff_parse_error = None;
+                }
+                Ok(_) => {
+                    desk.git
+                        .diff_state
+                        .update(cx, |state, cx| state.set_files(Vec::new(), cx));
+                    desk.git.diff_parse_error = Some("No diff hunks found.".to_string());
+                }
+                Err(err) => {
+                    desk.git
+                        .diff_state
+                        .update(cx, |state, cx| state.set_files(Vec::new(), cx));
+                    desk.git.diff_parse_error = Some(err.to_string());
+                }
+            }
+        }
+    }
+    let viewer: AnyElement = if desk.git.diff_text.trim().is_empty() {
+        div()
+            .p_3()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child("Select a changed file or a commit.")
+            .into_any_element()
+    } else if let Some(error) = desk.git.diff_parse_error.clone() {
+        div()
+            .p_3()
+            .text_xs()
+            .child(error)
+            .child(desk.git.diff_text.clone())
+            .into_any_element()
+    } else {
+        Diff::new(&desk.git.diff_state)
+            .line_number(true)
+            .syntax_highlight(true)
+            .size_full()
+            .into_any_element()
+    };
+    body.child(div().flex_1().min_h(px(0.)).w_full().child(viewer))
+        .into_any_element()
+}
+
+define_desk_panel!(
+    GitPanel,
+    panel_name = "mancer-git",
+    closable = false,
+    title_bar = true,
+    inner_padding = false
+);
+
+impl Panel for GitPanel {
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        Some("Git".into())
+    }
+
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        "Source Control"
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        None
+    }
+}
+
+impl Render for GitPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.desk
+            .update(cx, |desk, cx| desk.render_git_panel(window, cx))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::TestAppContext;
@@ -1869,13 +2120,13 @@ mod tests {
         DockAreaState, DockPlacement, DockSkin, PanelInfo, PanelState,
     };
     use gpui_kit::{AppContext as _, Entity, px, size};
-    use mancer_protocol::ReviewRow;
+    use mancer_protocol::{GitRepoInfo, GitRepoKind, ReviewRow};
 
     use super::{
         DeskGlobal, LAYOUT_VERSION, MancerWorkspace, load_layout_state, register_all_panels,
         save_layout_state,
     };
-    use crate::desk::{Desk, ToggleCode, ToggleTerminal};
+    use crate::desk::{Desk, DiffSource, ToggleCode, ToggleGit, ToggleTerminal};
     use crate::session::Link;
 
     fn init_test_workspace(
@@ -2041,6 +2292,7 @@ index 1111111..2222222 100644
             let files = cx.new(|cx| super::FilesPanel::new(desk.clone(), cx));
             let editor = cx.new(|cx| super::EditorPanel::new(desk.clone(), cx));
             let terminal = cx.new(|cx| super::TerminalPanel::new(desk.clone(), cx));
+            let git = cx.new(|cx| super::GitPanel::new(desk.clone(), cx));
 
             assert!(!threads.read(cx).title_bar(cx));
             assert!(!chat.read(cx).title_bar(cx));
@@ -2055,6 +2307,7 @@ index 1111111..2222222 100644
             assert!(!files.read(cx).zoomable(cx));
             assert!(!editor.read(cx).zoomable(cx));
             assert!(!terminal.read(cx).zoomable(cx));
+            assert!(!git.read(cx).zoomable(cx));
 
             assert!(threads.read(cx).zoom_control(cx).is_none());
             assert!(reviews.read(cx).zoom_control(cx).is_none());
@@ -2066,6 +2319,7 @@ index 1111111..2222222 100644
             assert!(files.read(cx).zoom_control(cx).is_none());
             assert!(editor.read(cx).zoom_control(cx).is_none());
             assert!(terminal.read(cx).zoom_control(cx).is_none());
+            assert!(git.read(cx).zoom_control(cx).is_none());
 
             window.draw(cx).clear(cx);
         });
@@ -2076,6 +2330,88 @@ index 1111111..2222222 100644
             assert!(!area.read(cx).is_zoomed());
         });
         assert!(cx.debug_bounds("dock-tab-bar-zoom-control").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn toggle_git_opens_the_right_dock_only_with_a_folder(cx: &mut TestAppContext) {
+        let (desk, workspace, cx) = init_test_workspace(cx);
+        let area = workspace.read_with(cx, |ws, _| ws.dock_area.clone());
+
+        cx.update(|window, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.toggle_git(&ToggleGit, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(!area.read(cx).is_dock_open(DockPlacement::Right));
+        });
+
+        cx.update(|window, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.thread.folder = Some("/tmp/mancer-test".to_string());
+                desk.git.repos = vec![
+                    GitRepoInfo {
+                        repo: String::new(),
+                        path: "/tmp/mancer-test".to_string(),
+                        name: "mancer-test".to_string(),
+                        kind: GitRepoKind::Root,
+                    },
+                    GitRepoInfo {
+                        repo: "harn/one".to_string(),
+                        path: "/tmp/mancer-test/harn/one".to_string(),
+                        name: "one".to_string(),
+                        kind: GitRepoKind::Nested,
+                    },
+                ];
+                desk.git.folder = "/tmp/mancer-test".to_string();
+                desk.toggle_git(&ToggleGit, window, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(area.read(cx).is_dock_open(DockPlacement::Right));
+        });
+        assert!(cx.debug_bounds("git-repo-root").is_some());
+        assert!(cx.debug_bounds("git-workspaces").is_some());
+        assert!(cx.debug_bounds("git-repo-harn/one").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn diff_panel_keeps_review_state_when_showing_a_git_diff(cx: &mut TestAppContext) {
+        let (desk, _workspace, cx) = init_test_workspace(cx);
+        let sample_diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 1111111..2222222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ pub fn greet() -> &'static str {
+-    \"old\"
++    \"new\"
+ }
+";
+        cx.update(|window, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.review.review_diff = "unparseable plain diff output".to_string();
+                desk.git.diff_text = sample_diff.to_string();
+                desk.git.diff_title = "src/lib.rs".to_string();
+                desk.diff_source = DiffSource::Git;
+                cx.emit(super::DeskEvent::OpenDiff);
+            });
+            let _ = window;
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let desk_ref = desk.read(cx);
+            assert_eq!(desk_ref.review.diff_state.read(cx).files().len(), 0);
+            assert_eq!(desk_ref.review.diff_synced_sig, 0);
+            assert!(desk_ref.git.diff_parse_error.is_none());
+            assert_eq!(desk_ref.git.diff_state.read(cx).files().len(), 1);
+        });
     }
 
     #[test]

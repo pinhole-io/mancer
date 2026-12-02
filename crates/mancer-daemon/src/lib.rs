@@ -5,6 +5,7 @@ mod bots;
 mod chief;
 mod features;
 mod fs;
+mod git;
 mod jobs;
 mod mcp;
 mod models;

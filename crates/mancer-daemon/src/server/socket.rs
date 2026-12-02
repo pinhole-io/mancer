@@ -123,6 +123,7 @@ async fn listen(
         settings.config_dir.as_deref(),
     ));
     let hub = Arc::new(Hub::new(project.clone(), titles));
+    hub.attach_porque(porque.clone());
     let turn_runtime = Handle::current();
 
     let on_permission: agents::Decide = Arc::new({

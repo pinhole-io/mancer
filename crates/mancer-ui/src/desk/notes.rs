@@ -257,6 +257,13 @@ impl Desk {
                     self.terminal
                         .update(cx, |terminal, cx| terminal.mark_failed(message, cx));
                 }
+                Note::GitRepos { folder, repos } => self.on_git_repos(folder, repos),
+                Note::GitStatus(status) => self.on_git_status(status),
+                Note::GitDiff(diff) => self.on_git_diff(diff),
+                Note::GitBranches(list) => self.on_git_branches(list),
+                Note::GitGraph(graph) => self.on_git_graph(graph),
+                Note::GitMessage(message) => self.on_git_message(message),
+                Note::GitFailed { repo, message } => self.on_git_failed(repo, message),
             }
         }
     }

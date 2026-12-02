@@ -5,6 +5,7 @@ mod bot_builder;
 mod bots;
 mod code;
 mod dock;
+mod git;
 mod notes;
 mod pane;
 mod rail;
@@ -42,7 +43,8 @@ use mancer_protocol::{
 use crate::mention::Mention;
 use crate::session::Link;
 use crate::workspace::{
-    CodeEditor, EditorEvent, FileTree, SaveFile, SendInterrupt, TerminalEvent, TerminalView,
+    CodeEditor, EditorEvent, FileTree, GitState, SaveFile, SendInterrupt, TerminalEvent,
+    TerminalView,
 };
 use bot_builder::BotBuilderPane;
 use settings::{AgentDraft, Pane, Section};
@@ -241,7 +243,16 @@ pub(super) enum DeskEvent {
     NotifyError(SharedString),
 }
 
-actions!(mancer_desk, [ToggleCode, ToggleTerminal, ResetLayout]);
+actions!(
+    mancer_desk,
+    [ToggleCode, ToggleTerminal, ToggleGit, ResetLayout]
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiffSource {
+    Review,
+    Git,
+}
 
 pub(super) struct JobFields {
     pub(super) name: Entity<InputState>,
@@ -374,6 +385,9 @@ pub(super) struct Desk {
     pane: Pane,
     code_open: bool,
     terminal_open: bool,
+    git_open: bool,
+    diff_source: DiffSource,
+    pub(crate) git: GitState,
     tree: FileTree,
     editor: Entity<CodeEditor>,
     terminal: Entity<TerminalView>,
@@ -707,6 +721,7 @@ pub(crate) fn app_key_bindings(cx: &gpui::App) -> Vec<KeyBinding> {
     [
         bind_key("secondary-b", Box::new(ToggleCode), None, cx),
         bind_key("secondary-`", Box::new(ToggleTerminal), None, cx),
+        bind_key("secondary-shift-g", Box::new(ToggleGit), None, cx),
         bind_key("secondary-s", Box::new(SaveFile), Some("CodeEditor"), cx),
         // Standard CUA and hardware clipboard keys for gpui-kit inputs.
         bind_key("ctrl-insert", Box::new(Copy), Some("Input"), cx),

@@ -14,7 +14,8 @@ use super::bots::{
     approval_is_focused, background_attention_banners, bot_header_bar, focused_approval_cards,
 };
 use super::pane::{
-    PanelState, agent_start, center_row, folder_label, input_panel, thread_column, thread_head,
+    PaneToggles, PanelState, agent_start, center_row, folder_label, input_panel, thread_column,
+    thread_head,
 };
 use super::settings::Pane;
 use super::transcript::{has_conversation, render_transcript_row};
@@ -62,8 +63,11 @@ impl Desk {
                 Pane::Chat,
                 menu_choices,
                 has_folder,
-                self.code_open && has_folder,
-                self.terminal_open && has_folder,
+                PaneToggles {
+                    code: self.code_open && has_folder,
+                    term: self.terminal_open && has_folder,
+                    git: self.git_open && has_folder,
+                },
             ));
 
         if !self.lua_issues.is_empty() {

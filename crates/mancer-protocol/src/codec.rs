@@ -4,22 +4,28 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::error::{CODE_INVALID, CODE_METHOD, CODE_PARAMS, CODE_PARSE, ProtocolError};
+use crate::git::{
+    MAX_COMMIT_MESSAGE, MAX_GIT_PATHS, valid_commit_message, valid_git_ref, valid_git_sha,
+};
 use crate::message::{
     AgentConfig, BotConfig, BotId, Decision, FeatureFlags, JobSave, MAX_AGENT_ARGS, MAX_AGENTS,
     MAX_FS_BYTES, MAX_HOST_FOLDER, MAX_TERMINAL_WRITE, METHOD_APPROVAL_LIST, METHOD_BOT_DELETE,
     METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER,
     METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
     METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_FEATURES_GET, METHOD_FEATURES_SET,
-    METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_LIST, METHOD_JOB_PAUSE,
-    METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL,
-    METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
-    METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST,
-    METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
-    METHOD_SERVICE_STOP, METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN,
-    METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREADS, OpenTarget,
-    RequestId, ServerNotice, SessionId, TurnSource, valid_agent_name, valid_agent_word,
-    valid_host_folder, valid_job_target, valid_terminal_grid, valid_terminal_id, valid_thread_id,
-    valid_workspace_path,
+    METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_BRANCHES, METHOD_GIT_CHECKOUT,
+    METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_FETCH,
+    METHOD_GIT_GENERATE_COMMIT_MESSAGE, METHOD_GIT_GRAPH, METHOD_GIT_PULL, METHOD_GIT_PUSH,
+    METHOD_GIT_REPOS, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_SYNC, METHOD_GIT_UNSTAGE,
+    METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN,
+    METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT,
+    METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS,
+    METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART,
+    METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START, METHOD_TERMINAL_CLOSE,
+    METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING,
+    METHOD_THREADS, OpenTarget, RequestId, ServerNotice, SessionId, TurnSource, valid_agent_name,
+    valid_agent_word, valid_host_folder, valid_job_target, valid_terminal_grid, valid_terminal_id,
+    valid_thread_id, valid_workspace_path,
 };
 use crate::socket::{MAX_FRAME_BYTES, set_mode};
 
@@ -270,6 +276,107 @@ pub enum ClientFrame {
         id: u64,
         session_id: SessionId,
         terminal_id: String,
+    },
+    GitRepos {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+    },
+    GitStatus {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
+    },
+    GitStage {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
+        paths: Vec<String>,
+    },
+    GitUnstage {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
+        paths: Vec<String>,
+    },
+    GitDiscard {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
+        paths: Vec<String>,
+    },
+    GitDiff {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
+        path: String,
+        staged: bool,
+        sha: String,
+    },
+    GitCommit {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
+        message: String,
+        amend: bool,
+        stage_all: bool,
+    },
+    GitSync {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
+    },
+    GitFetch {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
+    },
+    GitPull {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
+    },
+    GitPush {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
+    },
+    GitBranches {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
+    },
+    GitCheckout {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
+        name: String,
+        create: bool,
+    },
+    GitGraph {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
+        filter: String,
+    },
+    GitGenerateCommitMessage {
+        id: u64,
+        session_id: SessionId,
+        folder: String,
+        repo: String,
     },
     Reject {
         id: Option<u64>,
@@ -781,6 +888,152 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 id,
                 session_id,
                 terminal_id,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_REPOS => match folder_params(&params) {
+            Ok((session_id, folder)) => ClientFrame::GitRepos {
+                id,
+                session_id,
+                folder,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_STATUS => match git_repo_params(&params) {
+            Ok((session_id, folder, repo)) => ClientFrame::GitStatus {
+                id,
+                session_id,
+                folder,
+                repo,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_STAGE => match git_paths_params(&params) {
+            Ok((session_id, folder, repo, paths)) => ClientFrame::GitStage {
+                id,
+                session_id,
+                folder,
+                repo,
+                paths,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_UNSTAGE => match git_paths_params(&params) {
+            Ok((session_id, folder, repo, paths)) => ClientFrame::GitUnstage {
+                id,
+                session_id,
+                folder,
+                repo,
+                paths,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_DISCARD => match git_paths_params(&params) {
+            Ok((session_id, folder, repo, paths)) => ClientFrame::GitDiscard {
+                id,
+                session_id,
+                folder,
+                repo,
+                paths,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_DIFF => match git_diff_params(&params) {
+            Ok((session_id, folder, repo, path, staged, sha)) => ClientFrame::GitDiff {
+                id,
+                session_id,
+                folder,
+                repo,
+                path,
+                staged,
+                sha,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_COMMIT => match git_commit_params(&params) {
+            Ok((session_id, folder, repo, message, amend, stage_all)) => ClientFrame::GitCommit {
+                id,
+                session_id,
+                folder,
+                repo,
+                message,
+                amend,
+                stage_all,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_SYNC => match git_repo_params(&params) {
+            Ok((session_id, folder, repo)) => ClientFrame::GitSync {
+                id,
+                session_id,
+                folder,
+                repo,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_FETCH => match git_repo_params(&params) {
+            Ok((session_id, folder, repo)) => ClientFrame::GitFetch {
+                id,
+                session_id,
+                folder,
+                repo,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_PULL => match git_repo_params(&params) {
+            Ok((session_id, folder, repo)) => ClientFrame::GitPull {
+                id,
+                session_id,
+                folder,
+                repo,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_PUSH => match git_repo_params(&params) {
+            Ok((session_id, folder, repo)) => ClientFrame::GitPush {
+                id,
+                session_id,
+                folder,
+                repo,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_BRANCHES => match git_repo_params(&params) {
+            Ok((session_id, folder, repo)) => ClientFrame::GitBranches {
+                id,
+                session_id,
+                folder,
+                repo,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_CHECKOUT => match git_checkout_params(&params) {
+            Ok((session_id, folder, repo, name, create)) => ClientFrame::GitCheckout {
+                id,
+                session_id,
+                folder,
+                repo,
+                name,
+                create,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_GRAPH => match git_graph_params(&params) {
+            Ok((session_id, folder, repo, filter)) => ClientFrame::GitGraph {
+                id,
+                session_id,
+                folder,
+                repo,
+                filter,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_GIT_GENERATE_COMMIT_MESSAGE => match git_repo_params(&params) {
+            Ok((session_id, folder, repo)) => ClientFrame::GitGenerateCommitMessage {
+                id,
+                session_id,
+                folder,
+                repo,
             },
             Err(message) => reject_params(id, message),
         },
@@ -1335,6 +1588,130 @@ fn required_bool(params: &Value, key: &str) -> Result<bool, String> {
         .ok_or_else(|| format!("missing {key}"))
 }
 
+fn git_repo_params(params: &Value) -> Result<(SessionId, String, String), String> {
+    let (session_id, folder) = folder_params(params)?;
+    let repo = params
+        .get("repo")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !valid_workspace_path(&repo) {
+        return Err("invalid repo".to_string());
+    }
+    Ok((session_id, folder, repo))
+}
+
+fn git_paths_params(params: &Value) -> Result<(SessionId, String, String, Vec<String>), String> {
+    let (session_id, folder, repo) = git_repo_params(params)?;
+    let paths = match params.get("paths") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            if items.len() > MAX_GIT_PATHS {
+                return Err("too many paths".to_string());
+            }
+            let mut paths = Vec::new();
+            for item in items {
+                let path = item
+                    .as_str()
+                    .ok_or_else(|| "invalid path".to_string())?
+                    .to_string();
+                if path.is_empty() || !valid_workspace_path(&path) {
+                    return Err("invalid path".to_string());
+                }
+                paths.push(path);
+            }
+            paths
+        }
+        Some(_) => return Err("invalid paths".to_string()),
+    };
+    Ok((session_id, folder, repo, paths))
+}
+
+fn git_diff_params(
+    params: &Value,
+) -> Result<(SessionId, String, String, String, bool, String), String> {
+    let (session_id, folder, repo) = git_repo_params(params)?;
+    let path = params
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !path.is_empty() && !valid_workspace_path(&path) {
+        return Err("invalid workspace path".to_string());
+    }
+    let sha = params
+        .get("sha")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !sha.is_empty() && !valid_git_sha(&sha) {
+        return Err("invalid commit".to_string());
+    }
+    let staged = optional_bool(params, "staged")?;
+    Ok((session_id, folder, repo, path, staged, sha))
+}
+
+fn git_commit_params(
+    params: &Value,
+) -> Result<(SessionId, String, String, String, bool, bool), String> {
+    let (session_id, folder, repo) = git_repo_params(params)?;
+    let message = required_str(params, "message")?;
+    if message.len() > MAX_COMMIT_MESSAGE || !valid_commit_message(&message) {
+        return Err("invalid commit message".to_string());
+    }
+    Ok((
+        session_id,
+        folder,
+        repo,
+        message,
+        optional_bool(params, "amend")?,
+        optional_bool(params, "stage_all")?,
+    ))
+}
+
+fn git_checkout_params(
+    params: &Value,
+) -> Result<(SessionId, String, String, String, bool), String> {
+    let (session_id, folder, repo) = git_repo_params(params)?;
+    let name = required_str(params, "name")?;
+    if !valid_git_ref(&name) {
+        return Err("invalid branch".to_string());
+    }
+    Ok((
+        session_id,
+        folder,
+        repo,
+        name,
+        optional_bool(params, "create")?,
+    ))
+}
+
+fn git_graph_params(params: &Value) -> Result<(SessionId, String, String, String), String> {
+    let (session_id, folder, repo) = git_repo_params(params)?;
+    let filter = params
+        .get("filter")
+        .and_then(Value::as_str)
+        .unwrap_or("auto")
+        .to_string();
+    if filter == "auto" || filter == "all" {
+        return Ok((session_id, folder, repo, filter));
+    }
+    if let Some(name) = filter.strip_prefix("branch:")
+        && valid_git_ref(name)
+    {
+        return Ok((session_id, folder, repo, filter));
+    }
+    Err("invalid graph filter".to_string())
+}
+
+fn optional_bool(params: &Value, key: &str) -> Result<bool, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("invalid {key}")),
+    }
+}
+
 fn required_str(params: &Value, key: &str) -> Result<String, String> {
     params
         .get(key)
@@ -1660,6 +2037,67 @@ mod tests {
             other => {
                 return Err(ProtocolError::Message(format!(
                     "bot/save failed: {other:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn git_frames_reject_a_bad_ref_and_accept_a_status_call() -> Result<(), ProtocolError> {
+        let status = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":21,"method":"git/status","params":{"session_id":"s1","folder":"/tmp/proj","repo":"projects/mancer"}}"#,
+        );
+        match status {
+            ClientFrame::GitStatus {
+                id: 21,
+                repo,
+                folder,
+                ..
+            } if repo == "projects/mancer" && folder == "/tmp/proj" => {}
+            other => {
+                return Err(ProtocolError::Message(format!(
+                    "git/status failed: {other:?}"
+                )));
+            }
+        }
+        let escape = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":22,"method":"git/status","params":{"session_id":"s1","folder":"/tmp/proj","repo":"../other"}}"#,
+        );
+        if !matches!(
+            escape,
+            ClientFrame::Reject {
+                code: CODE_PARAMS,
+                ..
+            }
+        ) {
+            return Err(ProtocolError::Message(
+                "a parent repo path was accepted".to_string(),
+            ));
+        }
+        let checkout = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":23,"method":"git/checkout","params":{"session_id":"s1","folder":"/tmp/proj","repo":"","name":"-rf","create":true}}"#,
+        );
+        if !matches!(
+            checkout,
+            ClientFrame::Reject {
+                code: CODE_PARAMS,
+                ..
+            }
+        ) {
+            return Err(ProtocolError::Message(
+                "a flag branch name was accepted".to_string(),
+            ));
+        }
+        let graph = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":24,"method":"git/graph","params":{"session_id":"s1","folder":"/tmp/proj","filter":"branch:main"}}"#,
+        );
+        match graph {
+            ClientFrame::GitGraph { filter, repo, .. }
+                if filter == "branch:main" && repo.is_empty() => {}
+            other => {
+                return Err(ProtocolError::Message(format!(
+                    "git/graph failed: {other:?}"
                 )));
             }
         }

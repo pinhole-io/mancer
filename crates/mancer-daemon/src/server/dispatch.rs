@@ -12,6 +12,7 @@ use mancer_protocol::{
 use crate::agents;
 use crate::bots::BotHost;
 use crate::fs::{self, FsOp};
+use crate::git::{self, GitOp};
 use crate::jobs::{JobDraft, JobHost, JobOp};
 use crate::review::{self, ReviewOp};
 use crate::services::{self, ServiceHost, ServiceOp};
@@ -768,6 +769,180 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
                 );
             }
         }
+        ClientFrame::GitRepos {
+            id,
+            session_id,
+            folder,
+        } => git_call(hub, conn_id, id, &session_id, folder, GitOp::Repos),
+        ClientFrame::GitStatus {
+            id,
+            session_id,
+            folder,
+            repo,
+        } => git_call(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            folder,
+            GitOp::Status { repo },
+        ),
+        ClientFrame::GitStage {
+            id,
+            session_id,
+            folder,
+            repo,
+            paths,
+        } => git_call(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            folder,
+            GitOp::Stage { repo, paths },
+        ),
+        ClientFrame::GitUnstage {
+            id,
+            session_id,
+            folder,
+            repo,
+            paths,
+        } => git_call(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            folder,
+            GitOp::Unstage { repo, paths },
+        ),
+        ClientFrame::GitDiscard {
+            id,
+            session_id,
+            folder,
+            repo,
+            paths,
+        } => git_call(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            folder,
+            GitOp::Discard { repo, paths },
+        ),
+        ClientFrame::GitDiff {
+            id,
+            session_id,
+            folder,
+            repo,
+            path,
+            staged,
+            sha,
+        } => git_call(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            folder,
+            GitOp::Diff {
+                repo,
+                path,
+                staged,
+                sha,
+            },
+        ),
+        ClientFrame::GitCommit {
+            id,
+            session_id,
+            folder,
+            repo,
+            message,
+            amend,
+            stage_all,
+        } => git_call(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            folder,
+            GitOp::Commit {
+                repo,
+                message,
+                amend,
+                stage_all,
+            },
+        ),
+        ClientFrame::GitSync {
+            id,
+            session_id,
+            folder,
+            repo,
+        } => git_call(hub, conn_id, id, &session_id, folder, GitOp::Sync { repo }),
+        ClientFrame::GitFetch {
+            id,
+            session_id,
+            folder,
+            repo,
+        } => git_call(hub, conn_id, id, &session_id, folder, GitOp::Fetch { repo }),
+        ClientFrame::GitPull {
+            id,
+            session_id,
+            folder,
+            repo,
+        } => git_call(hub, conn_id, id, &session_id, folder, GitOp::Pull { repo }),
+        ClientFrame::GitPush {
+            id,
+            session_id,
+            folder,
+            repo,
+        } => git_call(hub, conn_id, id, &session_id, folder, GitOp::Push { repo }),
+        ClientFrame::GitBranches {
+            id,
+            session_id,
+            folder,
+            repo,
+        } => git_call(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            folder,
+            GitOp::Branches { repo },
+        ),
+        ClientFrame::GitCheckout {
+            id,
+            session_id,
+            folder,
+            repo,
+            name,
+            create,
+        } => git_call(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            folder,
+            GitOp::Checkout { repo, name, create },
+        ),
+        ClientFrame::GitGraph {
+            id,
+            session_id,
+            folder,
+            repo,
+            filter,
+        } => git_call(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            folder,
+            GitOp::Graph { repo, filter },
+        ),
+        ClientFrame::GitGenerateCommitMessage {
+            id,
+            session_id,
+            folder,
+            repo,
+        } => git_generate_call(hub, conn_id, id, &session_id, folder, repo),
         ClientFrame::FsList {
             id,
             session_id,
@@ -960,6 +1135,7 @@ fn dispatch_cancel(
     }
     let hub = Arc::clone(&parts.hub);
     let bots = Arc::clone(&parts.bots);
+    hub.note_signal(Some(crate::porque::cancelled_turn_signal(&target)));
     tokio::spawn(async move {
         if let Some((_tok, acp_cancel)) = hub.cancel_turn_source(&target)
             && let Some((handle, tid)) = acp_cancel
@@ -1062,6 +1238,58 @@ enum TerminalCall {
     Close {
         terminal_id: String,
     },
+}
+
+fn git_call(
+    hub: &Arc<Hub>,
+    conn_id: ConnId,
+    id: u64,
+    session: &SessionId,
+    folder: String,
+    op: GitOp,
+) {
+    if let Err((code, message)) = hub.check_session(conn_id, session) {
+        hub.send_error(conn_id, Some(id), code, message);
+        return;
+    }
+    let root = PathBuf::from(folder);
+    let worker = Arc::clone(hub);
+    tokio::task::spawn_blocking(move || match git::run(&root, op) {
+        Ok(value) => worker.send_result(conn_id, id, &value),
+        Err(message) => worker.send_error(conn_id, Some(id), CODE_INTERNAL, &message),
+    });
+}
+
+fn git_generate_call(
+    hub: &Arc<Hub>,
+    conn_id: ConnId,
+    id: u64,
+    session: &SessionId,
+    folder: String,
+    repo: String,
+) {
+    if let Err((code, message)) = hub.check_session(conn_id, session) {
+        hub.send_error(conn_id, Some(id), code, message);
+        return;
+    }
+    let worker = Arc::clone(hub);
+    tokio::spawn(async move {
+        let root = PathBuf::from(folder);
+        let repo_key = repo.clone();
+        let diff = tokio::task::spawn_blocking(move || git::message_diff(&root, &repo_key)).await;
+        let message = match diff {
+            Ok(Ok(text)) => git::ask_commit_message(&text).await,
+            Ok(Err(message)) => Err(message),
+            Err(_) => Err("the commit message call stopped".to_string()),
+        };
+        match message {
+            Ok(text) => {
+                let value = serde_json::json!({ "repo": repo, "message": text });
+                worker.send_result(conn_id, id, &value);
+            }
+            Err(message) => worker.send_error(conn_id, Some(id), CODE_INTERNAL, &message),
+        }
+    });
 }
 
 fn fs_call(

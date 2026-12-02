@@ -12,22 +12,26 @@ use serde_json::{Value, json};
 
 use crate::codec::{ServerLine, decode_server_line, encode_request, read_frame, write_frame};
 use crate::error::ProtocolError;
+use crate::git::{GitBranchList, GitCommitMessage, GitDiff, GitGraph, GitRepoList, GitStatus};
 use crate::message::{
     AgentConfig, AgentSection, ApprovalList, BotConfig, BotId, BotList, BotSummary, Decision,
     DeletedThread, FeatureFlags, FsFile, FsListing, FsWritten, JobList, JobSave, LiveViewOpened,
     METHOD_APPROVAL_LIST, METHOD_BOT_DELETE, METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW,
     METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL,
     METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_FEATURES_GET,
-    METHOD_FEATURES_SET, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_LIST,
-    METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE,
-    METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT,
-    METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST,
-    METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
-    METHOD_SERVICE_STOP, METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN,
-    METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREADS, ModelList,
-    OpenTarget, OpenedThread, PathList, PermissionRequest, RequestId, ReviewDiff, ReviewList,
-    ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId, SessionStarted,
-    TerminalOpened, ThreadList, ThreadRow, TurnSource,
+    METHOD_FEATURES_SET, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_BRANCHES,
+    METHOD_GIT_CHECKOUT, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_FETCH,
+    METHOD_GIT_GENERATE_COMMIT_MESSAGE, METHOD_GIT_GRAPH, METHOD_GIT_PULL, METHOD_GIT_PUSH,
+    METHOD_GIT_REPOS, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_SYNC, METHOD_GIT_UNSTAGE,
+    METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN,
+    METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT,
+    METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS,
+    METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART,
+    METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START, METHOD_TERMINAL_CLOSE,
+    METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING,
+    METHOD_THREADS, ModelList, OpenTarget, OpenedThread, PathList, PermissionRequest, RequestId,
+    ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus,
+    SessionId, SessionStarted, TerminalOpened, ThreadList, ThreadRow, TurnSource,
 };
 
 enum Pending {
@@ -429,6 +433,253 @@ impl Client {
             json!({ "session_id": session.as_str(), "folder": folder, "id": id }),
         )?;
         Ok(())
+    }
+
+    /// Repositories under `folder`, including the repository that contains it.
+    pub fn git_repos(
+        &self,
+        session: &SessionId,
+        folder: &str,
+    ) -> Result<GitRepoList, ProtocolError> {
+        let value = self.call(
+            METHOD_GIT_REPOS,
+            json!({ "session_id": session.as_str(), "folder": folder }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    /// Branch and file status for one repository key.
+    pub fn git_status(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+    ) -> Result<GitStatus, ProtocolError> {
+        self.git_status_call(METHOD_GIT_STATUS, session, folder, repo, json!({}))
+    }
+
+    /// Stage `paths`. An empty list stages every change.
+    pub fn git_stage(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+        paths: &[String],
+    ) -> Result<GitStatus, ProtocolError> {
+        self.git_paths_call(METHOD_GIT_STAGE, session, folder, repo, paths)
+    }
+
+    /// Unstage `paths`. An empty list unstages every change.
+    pub fn git_unstage(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+        paths: &[String],
+    ) -> Result<GitStatus, ProtocolError> {
+        self.git_paths_call(METHOD_GIT_UNSTAGE, session, folder, repo, paths)
+    }
+
+    /// Restore tracked files and delete untracked files.
+    pub fn git_discard(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+        paths: &[String],
+    ) -> Result<GitStatus, ProtocolError> {
+        self.git_paths_call(METHOD_GIT_DISCARD, session, folder, repo, paths)
+    }
+
+    /// Diff one worktree path, or one commit when `sha` is set.
+    pub fn git_diff(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+        path: &str,
+        staged: bool,
+        sha: &str,
+    ) -> Result<GitDiff, ProtocolError> {
+        let value = self.call(
+            METHOD_GIT_DIFF,
+            json!({
+                "session_id": session.as_str(),
+                "folder": folder,
+                "repo": repo,
+                "path": path,
+                "staged": staged,
+                "sha": sha,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    /// Commit staged changes. `stage_all` stages the worktree first.
+    pub fn git_commit(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+        message: &str,
+        amend: bool,
+        stage_all: bool,
+    ) -> Result<GitStatus, ProtocolError> {
+        let value = self.call(
+            METHOD_GIT_COMMIT,
+            json!({
+                "session_id": session.as_str(),
+                "folder": folder,
+                "repo": repo,
+                "message": message,
+                "amend": amend,
+                "stage_all": stage_all,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    /// Fetch, fast-forward, then push.
+    pub fn git_sync(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+    ) -> Result<GitStatus, ProtocolError> {
+        self.git_status_call(METHOD_GIT_SYNC, session, folder, repo, json!({}))
+    }
+
+    /// Fetch remotes for one repository.
+    pub fn git_fetch(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+    ) -> Result<GitStatus, ProtocolError> {
+        self.git_status_call(METHOD_GIT_FETCH, session, folder, repo, json!({}))
+    }
+
+    /// Fast-forward the current branch.
+    pub fn git_pull(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+    ) -> Result<GitStatus, ProtocolError> {
+        self.git_status_call(METHOD_GIT_PULL, session, folder, repo, json!({}))
+    }
+
+    /// Push the current branch.
+    pub fn git_push(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+    ) -> Result<GitStatus, ProtocolError> {
+        self.git_status_call(METHOD_GIT_PUSH, session, folder, repo, json!({}))
+    }
+
+    /// Local and remote branches.
+    pub fn git_branches(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+    ) -> Result<GitBranchList, ProtocolError> {
+        let value = self.call(
+            METHOD_GIT_BRANCHES,
+            json!({ "session_id": session.as_str(), "folder": folder, "repo": repo }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    /// Switch to `name`, or create it when `create` is set.
+    pub fn git_checkout(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+        name: &str,
+        create: bool,
+    ) -> Result<GitStatus, ProtocolError> {
+        let value = self.call(
+            METHOD_GIT_CHECKOUT,
+            json!({
+                "session_id": session.as_str(),
+                "folder": folder,
+                "repo": repo,
+                "name": name,
+                "create": create,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    /// Commit graph. `filter` is `auto`, `all`, or `branch:<name>`.
+    pub fn git_graph(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+        filter: &str,
+    ) -> Result<GitGraph, ProtocolError> {
+        let value = self.call(
+            METHOD_GIT_GRAPH,
+            json!({
+                "session_id": session.as_str(),
+                "folder": folder,
+                "repo": repo,
+                "filter": filter,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    /// Ask the model for a commit message from the current diff.
+    pub fn git_generate_commit_message(
+        &self,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+    ) -> Result<GitCommitMessage, ProtocolError> {
+        let value = self.call(
+            METHOD_GIT_GENERATE_COMMIT_MESSAGE,
+            json!({ "session_id": session.as_str(), "folder": folder, "repo": repo }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    fn git_status_call(
+        &self,
+        method: &str,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+        extra: serde_json::Value,
+    ) -> Result<GitStatus, ProtocolError> {
+        let mut params = json!({
+            "session_id": session.as_str(),
+            "folder": folder,
+            "repo": repo,
+        });
+        if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                params.insert(key.clone(), value.clone());
+            }
+        }
+        let value = self.call(method, params)?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    fn git_paths_call(
+        &self,
+        method: &str,
+        session: &SessionId,
+        folder: &str,
+        repo: &str,
+        paths: &[String],
+    ) -> Result<GitStatus, ProtocolError> {
+        self.git_status_call(method, session, folder, repo, json!({ "paths": paths }))
     }
 
     pub fn jobs(&self, session: &SessionId) -> Result<JobList, ProtocolError> {
@@ -1032,7 +1283,22 @@ mod tests {
             | ClientFrame::TerminalOpen { id, .. }
             | ClientFrame::TerminalWrite { id, .. }
             | ClientFrame::TerminalResize { id, .. }
-            | ClientFrame::TerminalClose { id, .. } => Some(*id),
+            | ClientFrame::TerminalClose { id, .. }
+            | ClientFrame::GitRepos { id, .. }
+            | ClientFrame::GitStatus { id, .. }
+            | ClientFrame::GitStage { id, .. }
+            | ClientFrame::GitUnstage { id, .. }
+            | ClientFrame::GitDiscard { id, .. }
+            | ClientFrame::GitDiff { id, .. }
+            | ClientFrame::GitCommit { id, .. }
+            | ClientFrame::GitSync { id, .. }
+            | ClientFrame::GitFetch { id, .. }
+            | ClientFrame::GitPull { id, .. }
+            | ClientFrame::GitPush { id, .. }
+            | ClientFrame::GitBranches { id, .. }
+            | ClientFrame::GitCheckout { id, .. }
+            | ClientFrame::GitGraph { id, .. }
+            | ClientFrame::GitGenerateCommitMessage { id, .. } => Some(*id),
             ClientFrame::Reject { id, .. } => *id,
         }
     }

@@ -2,14 +2,20 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use gpui::{AnyElement, Context, Entity, MouseButton, SharedString, div, prelude::*, px};
+use gpui::{
+    Anchor, AnyElement, Context, Entity, Focusable as _, MouseButton, SharedString, div, prelude::*,
+    px,
+};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use mancer_protocol::{
     BotId, BotSummary, JobStatus, OpenTarget, PermissionRequest, ReviewRow, ServiceStatus,
     ThreadRow, TurnSource,
@@ -64,6 +70,7 @@ pub(super) fn threads_panel_body(
     cx: &mut Context<Desk>,
     list: RailList<'_>,
     search: Entity<InputState>,
+    choices: &[NewChatChoice],
 ) -> impl IntoElement {
     let RailList {
         rows,
@@ -220,12 +227,19 @@ pub(super) fn threads_panel_body(
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .child(
-                    div()
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
                         .px_1()
-                        .text_xs()
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(threads_title),
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(threads_title),
+                        )
+                        .child(new_thread_menu(choices, cx)),
                 )
                 .child(crate::clipboard::primary_input(
                     search.clone(),
@@ -245,6 +259,36 @@ pub(super) fn threads_panel_body(
         .child(chief_row)
         .child(bots_section)
         .child(threads)
+}
+
+fn new_thread_menu(choices: &[NewChatChoice], cx: &mut Context<Desk>) -> impl IntoElement {
+    let choices = choices.to_vec();
+    let desk_handle = cx.entity();
+    Button::new("thread-new")
+        .icon(IconName::Plus)
+        .label("New")
+        .dropdown_caret(true)
+        .xsmall()
+        .ghost()
+        .tooltip("Start a new thread")
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+            if choices.is_empty() {
+                menu = menu.item(PopupMenuItem::new("No targets saved").disabled(true));
+            } else {
+                for choice in choices.clone() {
+                    let desk = desk_handle.clone();
+                    let label: SharedString = choice.menu_label().into();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        desk.update(cx, |desk, cx| {
+                            desk.choose_new_chat(choice.clone());
+                            desk.composer.focus_handle(cx).focus(window, cx);
+                            cx.notify();
+                        });
+                    }));
+                }
+            }
+            menu
+        })
 }
 
 pub(super) struct ReviewView<'a> {

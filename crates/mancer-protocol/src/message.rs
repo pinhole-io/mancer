@@ -54,6 +54,21 @@ pub const METHOD_TERMINAL_OPEN: &str = "terminal/open";
 pub const METHOD_TERMINAL_WRITE: &str = "terminal/write";
 pub const METHOD_TERMINAL_RESIZE: &str = "terminal/resize";
 pub const METHOD_TERMINAL_CLOSE: &str = "terminal/close";
+pub const METHOD_GIT_REPOS: &str = "git/repos";
+pub const METHOD_GIT_STATUS: &str = "git/status";
+pub const METHOD_GIT_STAGE: &str = "git/stage";
+pub const METHOD_GIT_UNSTAGE: &str = "git/unstage";
+pub const METHOD_GIT_DISCARD: &str = "git/discard";
+pub const METHOD_GIT_DIFF: &str = "git/diff";
+pub const METHOD_GIT_COMMIT: &str = "git/commit";
+pub const METHOD_GIT_SYNC: &str = "git/sync";
+pub const METHOD_GIT_FETCH: &str = "git/fetch";
+pub const METHOD_GIT_PULL: &str = "git/pull";
+pub const METHOD_GIT_PUSH: &str = "git/push";
+pub const METHOD_GIT_BRANCHES: &str = "git/branches";
+pub const METHOD_GIT_CHECKOUT: &str = "git/checkout";
+pub const METHOD_GIT_GRAPH: &str = "git/graph";
+pub const METHOD_GIT_GENERATE_COMMIT_MESSAGE: &str = "git/generate_commit_message";
 
 /// Most bytes in one workspace path.
 pub const MAX_FS_PATH: usize = 1_024;

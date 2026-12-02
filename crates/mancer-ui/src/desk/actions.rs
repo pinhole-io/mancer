@@ -151,6 +151,7 @@ impl Desk {
             job_fields,
             bot_fields,
             link,
+            window,
             cx,
         )
     }
@@ -164,6 +165,7 @@ impl Desk {
         job_fields: JobFields,
         bot_fields: BotBuilderFields,
         link: Link,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let editor = cx.new(CodeEditor::new);
@@ -267,6 +269,9 @@ impl Desk {
             },
             code_open: false,
             terminal_open: false,
+            git_open: false,
+            diff_source: DiffSource::Review,
+            git: GitState::new(window, cx),
             tree,
             editor,
             terminal,
@@ -990,6 +995,7 @@ impl Desk {
         self.review.review_id = Some(id.clone());
         self.review.review_diff.clear();
         self.review.review_error.clear();
+        self.diff_source = DiffSource::Review;
         self.link.review_diff(folder, id);
         cx.emit(DeskEvent::OpenDiff);
     }

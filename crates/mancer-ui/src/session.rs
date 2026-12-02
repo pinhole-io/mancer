@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use mancer_protocol::{
     AgentConfig, AgentSection, BotConfig, BotId, BotSummary, Client, Decision, FeatureFlags,
-    FsEntry, FsFile, FsWritten, JobList, JobSave, LiveViewOpened, ModelList, OpenTarget,
-    OpenedThread, PermissionRequest, RequestId, ReviewRow, ServerNotice, ServiceStatus, SessionId,
-    ThreadRow, TurnSource, valid_host_folder,
+    FsEntry, FsFile, FsWritten, GitBranchList, GitCommitMessage, GitDiff, GitGraph, GitRepoInfo,
+    GitStatus, JobList, JobSave, LiveViewOpened, ModelList, OpenTarget, OpenedThread,
+    PermissionRequest, RequestId, ReviewRow, ServerNotice, ServiceStatus, SessionId, ThreadRow,
+    TurnSource, valid_host_folder,
 };
 
 pub(crate) struct Loaded {
@@ -114,6 +115,19 @@ pub(crate) enum Note {
     TerminalFailed(String),
     Features(FeatureFlags),
     FeaturesFailed(String),
+    GitRepos {
+        folder: String,
+        repos: Vec<GitRepoInfo>,
+    },
+    GitStatus(GitStatus),
+    GitDiff(GitDiff),
+    GitBranches(GitBranchList),
+    GitGraph(GitGraph),
+    GitMessage(GitCommitMessage),
+    GitFailed {
+        repo: String,
+        message: String,
+    },
 }
 
 #[derive(Clone)]
@@ -235,6 +249,77 @@ pub(crate) enum Command {
         rows: u16,
     },
     TerminalClose(String),
+    GitRepos {
+        folder: String,
+    },
+    GitStatus {
+        folder: String,
+        repo: String,
+    },
+    GitStage {
+        folder: String,
+        repo: String,
+        paths: Vec<String>,
+    },
+    GitUnstage {
+        folder: String,
+        repo: String,
+        paths: Vec<String>,
+    },
+    GitDiscard {
+        folder: String,
+        repo: String,
+        paths: Vec<String>,
+    },
+    GitDiff {
+        folder: String,
+        repo: String,
+        path: String,
+        staged: bool,
+        sha: String,
+    },
+    GitCommit {
+        folder: String,
+        repo: String,
+        message: String,
+        amend: bool,
+        stage_all: bool,
+    },
+    GitSync {
+        folder: String,
+        repo: String,
+    },
+    GitFetch {
+        folder: String,
+        repo: String,
+    },
+    GitPull {
+        folder: String,
+        repo: String,
+    },
+    GitPush {
+        folder: String,
+        repo: String,
+    },
+    GitBranches {
+        folder: String,
+        repo: String,
+    },
+    GitCheckout {
+        folder: String,
+        repo: String,
+        name: String,
+        create: bool,
+    },
+    GitGraph {
+        folder: String,
+        repo: String,
+        filter: String,
+    },
+    GitGenerate {
+        folder: String,
+        repo: String,
+    },
 }
 
 pub(crate) struct Slot {
@@ -455,6 +540,113 @@ impl Link {
 
     pub(crate) fn terminal_close(&self, terminal_id: String) {
         let _ = self.commands.send(Command::TerminalClose(terminal_id));
+    }
+
+    pub(crate) fn git_repos(&self, folder: String) {
+        let _ = self.commands.send(Command::GitRepos { folder });
+    }
+
+    pub(crate) fn git_status(&self, folder: String, repo: String) {
+        let _ = self.commands.send(Command::GitStatus { folder, repo });
+    }
+
+    pub(crate) fn git_stage(&self, folder: String, repo: String, paths: Vec<String>) {
+        let _ = self.commands.send(Command::GitStage {
+            folder,
+            repo,
+            paths,
+        });
+    }
+
+    pub(crate) fn git_unstage(&self, folder: String, repo: String, paths: Vec<String>) {
+        let _ = self.commands.send(Command::GitUnstage {
+            folder,
+            repo,
+            paths,
+        });
+    }
+
+    pub(crate) fn git_discard(&self, folder: String, repo: String, paths: Vec<String>) {
+        let _ = self.commands.send(Command::GitDiscard {
+            folder,
+            repo,
+            paths,
+        });
+    }
+
+    pub(crate) fn git_diff(
+        &self,
+        folder: String,
+        repo: String,
+        path: String,
+        staged: bool,
+        sha: String,
+    ) {
+        let _ = self.commands.send(Command::GitDiff {
+            folder,
+            repo,
+            path,
+            staged,
+            sha,
+        });
+    }
+
+    pub(crate) fn git_commit(
+        &self,
+        folder: String,
+        repo: String,
+        message: String,
+        amend: bool,
+        stage_all: bool,
+    ) {
+        let _ = self.commands.send(Command::GitCommit {
+            folder,
+            repo,
+            message,
+            amend,
+            stage_all,
+        });
+    }
+
+    pub(crate) fn git_sync(&self, folder: String, repo: String) {
+        let _ = self.commands.send(Command::GitSync { folder, repo });
+    }
+
+    pub(crate) fn git_fetch(&self, folder: String, repo: String) {
+        let _ = self.commands.send(Command::GitFetch { folder, repo });
+    }
+
+    pub(crate) fn git_pull(&self, folder: String, repo: String) {
+        let _ = self.commands.send(Command::GitPull { folder, repo });
+    }
+
+    pub(crate) fn git_push(&self, folder: String, repo: String) {
+        let _ = self.commands.send(Command::GitPush { folder, repo });
+    }
+
+    pub(crate) fn git_branches(&self, folder: String, repo: String) {
+        let _ = self.commands.send(Command::GitBranches { folder, repo });
+    }
+
+    pub(crate) fn git_checkout(&self, folder: String, repo: String, name: String, create: bool) {
+        let _ = self.commands.send(Command::GitCheckout {
+            folder,
+            repo,
+            name,
+            create,
+        });
+    }
+
+    pub(crate) fn git_graph(&self, folder: String, repo: String, filter: String) {
+        let _ = self.commands.send(Command::GitGraph {
+            folder,
+            repo,
+            filter,
+        });
+    }
+
+    pub(crate) fn git_generate(&self, folder: String, repo: String) {
+        let _ = self.commands.send(Command::GitGenerate { folder, repo });
     }
 }
 
@@ -952,8 +1144,136 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
                 Err(error) => Note::TerminalFailed(error.to_string()),
             }
         }
+        Command::GitRepos { folder } => match client.git_repos(&session, &folder) {
+            Ok(list) => Note::GitRepos {
+                folder,
+                repos: list.repos,
+            },
+            Err(error) => Note::GitFailed {
+                repo: String::new(),
+                message: error.to_string(),
+            },
+        },
+        Command::GitStatus { folder, repo } => {
+            let result = client.git_status(&session, &folder, &repo);
+            git_status_note(repo, result)
+        }
+        Command::GitStage {
+            folder,
+            repo,
+            paths,
+        } => {
+            let result = client.git_stage(&session, &folder, &repo, &paths);
+            git_status_note(repo, result)
+        }
+        Command::GitUnstage {
+            folder,
+            repo,
+            paths,
+        } => {
+            let result = client.git_unstage(&session, &folder, &repo, &paths);
+            git_status_note(repo, result)
+        }
+        Command::GitDiscard {
+            folder,
+            repo,
+            paths,
+        } => {
+            let result = client.git_discard(&session, &folder, &repo, &paths);
+            git_status_note(repo, result)
+        }
+        Command::GitDiff {
+            folder,
+            repo,
+            path,
+            staged,
+            sha,
+        } => match client.git_diff(&session, &folder, &repo, &path, staged, &sha) {
+            Ok(diff) => Note::GitDiff(diff),
+            Err(error) => Note::GitFailed {
+                repo,
+                message: error.to_string(),
+            },
+        },
+        Command::GitCommit {
+            folder,
+            repo,
+            message,
+            amend,
+            stage_all,
+        } => {
+            let result = client.git_commit(&session, &folder, &repo, &message, amend, stage_all);
+            git_status_note(repo, result)
+        }
+        Command::GitSync { folder, repo } => {
+            let result = client.git_sync(&session, &folder, &repo);
+            git_status_note(repo, result)
+        }
+        Command::GitFetch { folder, repo } => {
+            let result = client.git_fetch(&session, &folder, &repo);
+            git_status_note(repo, result)
+        }
+        Command::GitPull { folder, repo } => {
+            let result = client.git_pull(&session, &folder, &repo);
+            git_status_note(repo, result)
+        }
+        Command::GitPush { folder, repo } => {
+            let result = client.git_push(&session, &folder, &repo);
+            git_status_note(repo, result)
+        }
+        Command::GitBranches { folder, repo } => {
+            match client.git_branches(&session, &folder, &repo) {
+                Ok(list) => Note::GitBranches(list),
+                Err(error) => Note::GitFailed {
+                    repo,
+                    message: error.to_string(),
+                },
+            }
+        }
+        Command::GitCheckout {
+            folder,
+            repo,
+            name,
+            create,
+        } => {
+            let result = client.git_checkout(&session, &folder, &repo, &name, create);
+            git_status_note(repo, result)
+        }
+        Command::GitGraph {
+            folder,
+            repo,
+            filter,
+        } => match client.git_graph(&session, &folder, &repo, &filter) {
+            Ok(graph) => Note::GitGraph(graph),
+            Err(error) => Note::GitFailed {
+                repo,
+                message: error.to_string(),
+            },
+        },
+        Command::GitGenerate { folder, repo } => {
+            match client.git_generate_commit_message(&session, &folder, &repo) {
+                Ok(message) => Note::GitMessage(message),
+                Err(error) => Note::GitFailed {
+                    repo,
+                    message: error.to_string(),
+                },
+            }
+        }
     };
     let _ = notes.send(note);
+}
+
+fn git_status_note(
+    repo: String,
+    result: Result<mancer_protocol::GitStatus, mancer_protocol::ProtocolError>,
+) -> Note {
+    match result {
+        Ok(status) => Note::GitStatus(status),
+        Err(error) => Note::GitFailed {
+            repo,
+            message: error.to_string(),
+        },
+    }
 }
 
 /// Accept only bounded `http://` and `https://` URLs with no whitespace or control characters.

@@ -15,6 +15,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::CancellationToken;
 
 use super::approvals::PendingApproval;
+use porque::AppState;
 
 /// Maximum outbound frames buffered per socket connection before eviction.
 pub(crate) const CONN_QUEUE_CAP: usize = 512;
@@ -63,6 +64,7 @@ pub(crate) struct Hub {
     next_conn: AtomicU64,
     pub(crate) project: PathBuf,
     pub(crate) titles: Arc<crate::titles::Titles>,
+    porque: Mutex<Option<Arc<AppState>>>,
 }
 
 impl Hub {
@@ -82,7 +84,27 @@ impl Hub {
             next_conn: AtomicU64::new(1),
             project,
             titles,
+            porque: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn attach_porque(&self, state: Option<Arc<AppState>>) {
+        if let Ok(mut slot) = self.porque.lock() {
+            *slot = state;
+        }
+    }
+
+    pub(super) fn note_signal(&self, request: Option<porque::turn::RecordSignalRequest>) {
+        let Some(request) = request else {
+            return;
+        };
+        let Ok(slot) = self.porque.lock() else {
+            return;
+        };
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        crate::porque::spawn_signal(state, request);
     }
 
     pub(super) fn attach_conn(

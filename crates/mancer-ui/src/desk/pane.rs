@@ -22,6 +22,12 @@ use super::*;
 const THREAD_COLUMN_WIDTH: f32 = 560.;
 const BAR_HEIGHT: f32 = 36.;
 
+pub(super) struct PaneToggles {
+    pub(super) code: bool,
+    pub(super) term: bool,
+    pub(super) git: bool,
+}
+
 /// Thread header bar with the active title and right-aligned actions.
 pub(super) fn thread_head(
     cx: &mut Context<Desk>,
@@ -29,8 +35,7 @@ pub(super) fn thread_head(
     pane: Pane,
     choices: Vec<NewChatChoice>,
     has_folder: bool,
-    code_on: bool,
-    term_on: bool,
+    toggles: PaneToggles,
 ) -> Div {
     let settings_on = pane == Pane::Settings;
     let desk_handle = cx.entity();
@@ -88,7 +93,7 @@ pub(super) fn thread_head(
                         .label("Code")
                         .xsmall()
                         .ghost()
-                        .selected(code_on)
+                        .selected(toggles.code)
                         .tooltip_with_action("Toggle Code panel", &super::ToggleCode, None)
                         .on_click(cx.listener(|desk, _, window, cx| {
                             desk.toggle_code(&super::ToggleCode, window, cx);
@@ -100,10 +105,21 @@ pub(super) fn thread_head(
                         .label("Terminal")
                         .xsmall()
                         .ghost()
-                        .selected(term_on)
+                        .selected(toggles.term)
                         .tooltip_with_action("Toggle Terminal panel", &super::ToggleTerminal, None)
                         .on_click(cx.listener(|desk, _, window, cx| {
                             desk.toggle_terminal(&super::ToggleTerminal, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("git-pane")
+                        .label("Git")
+                        .xsmall()
+                        .ghost()
+                        .selected(toggles.git)
+                        .tooltip_with_action("Toggle Git panel", &super::ToggleGit, None)
+                        .on_click(cx.listener(|desk, _, window, cx| {
+                            desk.toggle_git(&super::ToggleGit, window, cx);
                         })),
                 );
         }

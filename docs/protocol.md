@@ -530,6 +530,220 @@ Result: `{}`
 
 `mancerd` removes the worktree and force-deletes `mancer/<id>`, even when the branch has unmerged commits.
 
+## Git methods
+
+`folder` is the host folder for the open thread. `repo` is empty for the git repository that contains that folder. Every other `repo` is a relative path of a repository under `folder`.
+
+A `repo` value cannot contain `..`. A branch name cannot start with `-` and cannot contain `..` or `@{`.
+
+### `git/repos`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme" }
+```
+
+Result:
+
+```json
+{ "repos": [ { "repo": "", "path": "/work/acme", "name": "acme", "kind": "root" } ] }
+```
+
+`kind` is `root`, `submodule`, or `nested`.
+
+### `git/status`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "" }
+```
+
+Result:
+
+```json
+{
+  "repo": "",
+  "path": "/work/acme",
+  "branch": "main",
+  "upstream": "origin/main",
+  "ahead": 1,
+  "behind": 0,
+  "detached": false,
+  "files": [ { "path": "src/lib.rs", "kind": "modified", "staged": false } ],
+  "truncated": false
+}
+```
+
+### `git/stage`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "", "paths": ["src/lib.rs"] }
+```
+
+An empty `paths` list stages every change. Result is the same object as `git/status`.
+
+### `git/unstage`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "", "paths": ["src/lib.rs"] }
+```
+
+An empty `paths` list unstages every change. Result is the same object as `git/status`.
+
+### `git/discard`
+
+**Warning:** This call deletes untracked files and restores tracked files. The change is not saved in git.
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "", "paths": ["src/lib.rs"] }
+```
+
+Result is the same object as `git/status`.
+
+### `git/diff`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "", "path": "src/lib.rs", "staged": false, "sha": "" }
+```
+
+Set `sha` to a commit id to diff that commit. Leave `sha` empty to diff `path` in the worktree.
+
+Result:
+
+```json
+{ "repo": "", "path": "src/lib.rs", "staged": false, "sha": "", "diff": "..." }
+```
+
+### `git/commit`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "", "message": "Add the panel", "amend": false, "stage_all": false }
+```
+
+This call runs the repository hooks. Result is the same object as `git/status`.
+
+### `git/sync`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "" }
+```
+
+This call fetches, fast-forwards when the branch is behind, then pushes when the branch is ahead. Result is the same object as `git/status`.
+
+### `git/fetch`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "" }
+```
+
+Result is the same object as `git/status`.
+
+### `git/pull`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "" }
+```
+
+This call uses `--ff-only`. Result is the same object as `git/status`.
+
+### `git/push`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "" }
+```
+
+Result is the same object as `git/status`.
+
+### `git/branches`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "" }
+```
+
+Result:
+
+```json
+{ "repo": "", "branches": [ { "name": "main", "current": true, "remote": false } ] }
+```
+
+### `git/checkout`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "", "name": "feature/git", "create": true }
+```
+
+`create` false switches to `name`. `create` true creates `name` from the current commit. Result is the same object as `git/status`.
+
+### `git/graph`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "", "filter": "auto" }
+```
+
+`filter` is `auto`, `all`, or `branch:<name>`. Result:
+
+```json
+{
+  "repo": "",
+  "lane_count": 1,
+  "commits": [
+    {
+      "sha": "abc123",
+      "parents": [],
+      "author": "ada",
+      "time": 0,
+      "subject": "init",
+      "refs": ["main"],
+      "column": 0,
+      "rails": [0],
+      "edges": []
+    }
+  ]
+}
+```
+
+### `git/generate_commit_message`
+
+Params:
+
+```json
+{ "session_id": "...", "folder": "/work/acme", "repo": "" }
+```
+
+The daemon reads the staged diff, or the unstaged diff when nothing is staged, and asks the model for a message.
+
+Result:
+
+```json
+{ "repo": "", "message": "Add the git panel" }
+```
+
 ## Config methods
 
 ### `config/get`
