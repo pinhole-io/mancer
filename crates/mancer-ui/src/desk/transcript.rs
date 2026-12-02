@@ -155,8 +155,17 @@ impl ToolFace {
 
 pub(super) enum Block {
     Line(usize),
-    Tools { start: usize, items: Vec<String> },
+    Tools {
+        start: usize,
+        items: Vec<String>,
+    },
     Card(usize),
+    SubAgent {
+        start: usize,
+        agent_id: String,
+        name: String,
+        cards: Vec<usize>,
+    },
 }
 
 pub(super) fn tool_group_start(lines: &[Entry]) -> usize {
@@ -172,31 +181,100 @@ pub(super) fn transcript_blocks(lines: &[Entry]) -> Vec<Block> {
     let mut index = 0;
     while index < lines.len() {
         if let Entry::Tool(card) = &lines[index] {
-            if !card.id.is_empty() {
-                blocks.push(Block::Card(index));
+            if card.id.is_empty() {
+                let start = index;
+                let mut items = vec![card.title.clone()];
                 index += 1;
+                while index < lines.len() {
+                    let Entry::Tool(next) = &lines[index] else {
+                        break;
+                    };
+                    if !next.id.is_empty() {
+                        break;
+                    }
+                    items.push(next.title.clone());
+                    index += 1;
+                }
+                blocks.push(Block::Tools { start, items });
                 continue;
             }
             let start = index;
-            let mut items = vec![card.title.clone()];
             index += 1;
-            while index < lines.len() {
-                let Entry::Tool(next) = &lines[index] else {
-                    break;
-                };
-                if !next.id.is_empty() {
-                    break;
-                }
-                items.push(next.title.clone());
+            while index < lines.len()
+                && matches!(&lines[index], Entry::Tool(next) if !next.id.is_empty())
+            {
                 index += 1;
             }
-            blocks.push(Block::Tools { start, items });
+            blocks.extend(fold_tool_run(lines, start, index));
         } else {
             blocks.push(Block::Line(index));
             index += 1;
         }
     }
     blocks
+}
+
+/// A mirrored child call uses `agent-<agent_id>-<call_id>`.
+///
+/// The title is `<label>: <action>`. A missing label falls back to `Agent`.
+pub(super) fn sub_agent_card(card: &ToolCard) -> Option<(&str, &str, &str)> {
+    let rest = card.id.strip_prefix("agent-")?;
+    let (agent_id, call_id) = rest.split_once('-')?;
+    if agent_id.is_empty() || call_id.is_empty() {
+        return None;
+    }
+    let (name, action) = card
+        .title
+        .split_once(": ")
+        .map(|(name, action)| (name.trim(), action.trim()))
+        .filter(|(name, action)| !name.is_empty() && !action.is_empty())
+        .unwrap_or(("Agent", card.title.as_str()));
+    Some((agent_id, name, action))
+}
+
+fn fold_tool_run(lines: &[Entry], start: usize, end: usize) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut slots: HashMap<String, usize> = HashMap::new();
+    for (offset, entry) in lines[start..end].iter().enumerate() {
+        let index = start + offset;
+        let Entry::Tool(card) = entry else {
+            continue;
+        };
+        let Some((agent_id, name, _)) = sub_agent_card(card) else {
+            blocks.push(Block::Card(index));
+            continue;
+        };
+        if let Some(&slot) = slots.get(agent_id) {
+            if let Some(Block::SubAgent {
+                name: stored,
+                cards,
+                ..
+            }) = blocks.get_mut(slot)
+            {
+                cards.push(index);
+                if stored == "Agent" && name != "Agent" {
+                    *stored = name.to_string();
+                }
+            }
+            continue;
+        }
+        slots.insert(agent_id.to_string(), blocks.len());
+        blocks.push(Block::SubAgent {
+            start: index,
+            agent_id: agent_id.to_string(),
+            name: name.to_string(),
+            cards: vec![index],
+        });
+    }
+    blocks
+}
+
+fn agent_tool_card(card: &ToolCard) -> ToolCard {
+    let mut shown = card.clone();
+    if let Some((_, _, action)) = sub_agent_card(card) {
+        shown.title = action.to_string();
+    }
+    shown
 }
 
 #[derive(Clone)]
@@ -309,6 +387,15 @@ pub(super) enum TranscriptRow {
     Card {
         card: ToolCard,
         open: bool,
+        active: bool,
+    },
+    SubAgent {
+        start: usize,
+        agent_id: String,
+        name: String,
+        cards: Vec<ToolCard>,
+        open: bool,
+        open_card: Option<String>,
         active: bool,
     },
     Error(String),
@@ -449,6 +536,59 @@ impl Desk {
                         });
                     }
                 }
+                Block::SubAgent {
+                    start,
+                    agent_id,
+                    name,
+                    cards,
+                } => {
+                    let open = self
+                        .agent_open
+                        .as_ref()
+                        .is_some_and(|(at, id)| *at == start && id == &agent_id);
+                    let mut nested = Vec::with_capacity(cards.len());
+                    let mut active = false;
+                    let mut card_parts = Vec::with_capacity(cards.len());
+                    for index in cards {
+                        let Some(Entry::Tool(card)) = self.lines.get(index) else {
+                            continue;
+                        };
+                        let shown = agent_tool_card(card);
+                        if waiting && shown.output.is_empty() {
+                            active = true;
+                        }
+                        card_parts.push((
+                            shown.id.clone(),
+                            shown.title.clone(),
+                            shown.input.len(),
+                            shown.output.len(),
+                        ));
+                        nested.push(shown);
+                    }
+                    let open_card = self
+                        .open_tool
+                        .clone()
+                        .filter(|id| nested.iter().any(|card| &card.id == id));
+                    sigs.push(row_signature(&(
+                        "subagent",
+                        start,
+                        &agent_id,
+                        &name,
+                        open,
+                        active,
+                        &open_card,
+                        &card_parts,
+                    )));
+                    rows.push(TranscriptRow::SubAgent {
+                        start,
+                        agent_id,
+                        name,
+                        cards: nested,
+                        open,
+                        open_card,
+                        active,
+                    });
+                }
             }
         }
 
@@ -577,6 +717,27 @@ pub(super) fn render_transcript_row(
         TranscriptRow::Card { card, open, active } => {
             render_tool_card(card, *open, *active, desk, cx)
         }
+        TranscriptRow::SubAgent {
+            start,
+            agent_id,
+            name,
+            cards,
+            open,
+            open_card,
+            active,
+        } => render_sub_agent_dropdown(
+            &SubAgentDropdown {
+                start: *start,
+                agent_id,
+                name,
+                cards,
+                open: *open,
+                open_card: open_card.as_deref(),
+                active: *active,
+            },
+            desk,
+            cx,
+        ),
         TranscriptRow::Error(error) => {
             Alert::error(("transcript-error", list_index), error.clone())
                 .small()
@@ -826,6 +987,115 @@ fn render_agent_board(
     column.into_any_element()
 }
 
+#[derive(Clone, Copy)]
+struct SubAgentDropdown<'a> {
+    start: usize,
+    agent_id: &'a str,
+    name: &'a str,
+    cards: &'a [ToolCard],
+    open: bool,
+    open_card: Option<&'a str>,
+    active: bool,
+}
+
+fn render_sub_agent_dropdown(
+    row: &SubAgentDropdown<'_>,
+    desk: &Entity<Desk>,
+    cx: &App,
+) -> AnyElement {
+    let SubAgentDropdown {
+        start,
+        agent_id,
+        name,
+        cards,
+        open,
+        open_card,
+        active,
+    } = *row;
+    let chevron = if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    let summary: SharedString = cards
+        .last()
+        .map(|card| card.title.clone())
+        .unwrap_or_default()
+        .into();
+    let toggle_id = agent_id.to_string();
+    let desk_handle = desk.clone();
+    let trigger = h_flex()
+        .id(SharedString::from(format!("sub-agent-{start}-{agent_id}")))
+        .w_full()
+        .min_w_0()
+        .px_2()
+        .py_1()
+        .rounded(cx.theme().radius)
+        .gap_2()
+        .items_center()
+        .cursor_pointer()
+        .hover(|row| row.bg(cx.theme().list_hover))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            desk_handle.update(cx, |desk, cx| {
+                desk.toggle_agent(start, toggle_id.clone());
+                cx.notify();
+            });
+        })
+        .child(
+            Icon::new(chevron)
+                .xsmall()
+                .text_color(cx.theme().muted_foreground),
+        )
+        .when(active, |row| {
+            row.child(Spinner::new().xsmall().color(cx.theme().ring))
+        })
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(cx.theme().foreground)
+                .child(name.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .truncate()
+                .child(summary),
+        )
+        .when(!cards.is_empty(), |row| {
+            row.child(Tag::secondary().xsmall().child(format!("{}", cards.len())))
+        });
+    let body = v_flex()
+        .id(SharedString::from(format!(
+            "sub-agent-tools-{start}-{agent_id}"
+        )))
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .pl_4()
+        .border_l_1()
+        .border_color(cx.theme().border)
+        .children(cards.iter().map(|card| {
+            let card_open = open_card == Some(card.id.as_str());
+            let card_active = active && card.output.is_empty();
+            render_tool_card(card, card_open, card_active, desk, cx)
+        }));
+    Collapsible::new()
+        .open(open)
+        .motion_id(SharedString::from(format!(
+            "sub-agent-col-{start}-{agent_id}"
+        )))
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .child(trigger)
+        .content(body)
+        .into_any_element()
+}
+
 fn render_tool_card(
     card: &ToolCard,
     open: bool,
@@ -1070,7 +1340,7 @@ mod tests {
     use super::{
         Block, Entry, ToolCard, ToolFace, agent_rows, append_reply, append_thinking,
         awaiting_model, describe, has_conversation, memory_mark, plain_tool, safe_text_view_link,
-        tool_card_label, tool_text_lines, transcript_blocks,
+        sub_agent_card, tool_card_label, tool_text_lines, transcript_blocks,
     };
 
     #[test]
@@ -1188,6 +1458,114 @@ mod tests {
         };
         if card.title != "shell call echo hello" {
             return Err(card.title.clone());
+        }
+        Ok(())
+    }
+
+    fn named_card(id: &str, title: &str) -> Entry {
+        Entry::Tool(ToolCard {
+            id: id.to_string(),
+            title: title.to_string(),
+            input: String::new(),
+            output: String::new(),
+        })
+    }
+
+    fn block_label(block: &Block) -> String {
+        match block {
+            Block::Line(index) => format!("line {index}"),
+            Block::Tools { start, items } => format!("tools {start} {}", items.len()),
+            Block::Card(index) => format!("card {index}"),
+            Block::SubAgent {
+                start,
+                agent_id,
+                cards,
+                ..
+            } => format!("agent {agent_id} @{start} {cards:?}"),
+        }
+    }
+
+    #[test]
+    fn sub_agent_cards_group_by_agent_and_parent_cards_stay_open() -> Result<(), String> {
+        let lines = vec![
+            Entry::User("go".to_string()),
+            named_card("parent-1", "Wait for agents"),
+            named_card("agent-aaa-1", "Project inventory: List ."),
+            named_card("agent-bbb-1", "Types: Read types.ts"),
+            named_card("agent-aaa-2", "Project inventory: Read README.md"),
+            named_card("call-9", "Run echo a: b"),
+            Entry::Reply("done".to_string()),
+            named_card("agent-aaa-3", "Project inventory: Read App.tsx"),
+        ];
+        let blocks = transcript_blocks(&lines);
+        let labels: Vec<String> = blocks.iter().map(block_label).collect();
+        let expected = [
+            "line 0",
+            "card 1",
+            "agent aaa @2 [2, 4]",
+            "agent bbb @3 [3]",
+            "card 5",
+            "line 6",
+            "agent aaa @7 [7]",
+        ];
+        if labels != expected {
+            return Err(format!("blocks were {labels:?}"));
+        }
+        let Block::SubAgent { name, .. } = &blocks[2] else {
+            return Err("the inventory group was missing".to_string());
+        };
+        if name != "Project inventory" {
+            return Err(name.clone());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_parent_title_with_a_colon_stays_a_card() -> Result<(), String> {
+        let blocks = transcript_blocks(&[named_card("call-9", "Run echo a: b")]);
+        let Block::Card(index) = blocks.first().ok_or("missing block")? else {
+            return Err(format!(
+                "block was {}",
+                blocks.first().map(block_label).unwrap_or_default()
+            ));
+        };
+        if *index != 0 || blocks.len() != 1 {
+            return Err(format!("blocks were {}", blocks.len()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sub_agent_card_strips_the_owner_prefix() -> Result<(), String> {
+        let card = ToolCard {
+            id: "agent-abc-call-3".to_string(),
+            title: "Project inventory: Read README.md".to_string(),
+            input: String::new(),
+            output: String::new(),
+        };
+        let (agent_id, name, action) = sub_agent_card(&card).ok_or("missing agent")?;
+        if agent_id != "abc" || name != "Project inventory" || action != "Read README.md" {
+            return Err(format!("{agent_id} / {name} / {action}"));
+        }
+        let bare = ToolCard {
+            id: "agent-abc-call-3".to_string(),
+            title: "Read README.md".to_string(),
+            input: String::new(),
+            output: String::new(),
+        };
+        let (_, name, action) = sub_agent_card(&bare).ok_or("missing fallback")?;
+        if name != "Agent" || action != "Read README.md" {
+            return Err(format!("{name} / {action}"));
+        }
+        if sub_agent_card(&ToolCard {
+            id: "call-9".to_string(),
+            title: "Run echo a: b".to_string(),
+            input: String::new(),
+            output: String::new(),
+        })
+        .is_some()
+        {
+            return Err("a parent call was treated as a child".to_string());
         }
         Ok(())
     }
