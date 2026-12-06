@@ -64,7 +64,9 @@ pub(crate) struct LiveRef {
 
 pub(crate) enum Attach {
     Resume(LiveRef),
-    Fresh { brain: Arc<Brain> },
+    Fresh {
+        brain: Arc<Brain>,
+    },
     Restore {
         brain: Arc<Brain>,
         stored: StoredThread,

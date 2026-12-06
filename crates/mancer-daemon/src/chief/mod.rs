@@ -230,7 +230,10 @@ impl ChiefHost {
     }
 
     pub(crate) fn thread_rows(&self) -> Vec<mancer_protocol::ThreadRow> {
-        let guard = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         guard
             .threads
             .values()
@@ -253,7 +256,10 @@ impl ChiefHost {
     pub(crate) fn clear_thread(&self, thread_id: &str) -> OpenedThread {
         let tid = resolve_chief_thread_id(Some(thread_id));
         let folder = {
-            let mut guard = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             if let Some(entry) = guard.threads.get_mut(&tid) {
                 entry.lines.clear();
                 entry.transcript.clear();

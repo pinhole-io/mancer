@@ -41,12 +41,18 @@ impl ThreadIndex {
     }
 
     pub(crate) fn get(&self, agent: &str, id: &str) -> Option<StoredThread> {
-        let rows = self.rows.lock().unwrap_or_else(|poison| poison.into_inner());
+        let rows = self
+            .rows
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         rows.get(&(agent.to_string(), id.to_string())).cloned()
     }
 
     pub(crate) fn list(&self) -> Vec<StoredThread> {
-        let rows = self.rows.lock().unwrap_or_else(|poison| poison.into_inner());
+        let rows = self
+            .rows
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         rows.values().cloned().collect()
     }
 
@@ -54,13 +60,19 @@ impl ThreadIndex {
         if row.agent.is_empty() || row.id.is_empty() {
             return;
         }
-        let mut rows = self.rows.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut rows = self
+            .rows
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         rows.insert((row.agent.clone(), row.id.clone()), row);
         self.write(&rows);
     }
 
     pub(crate) fn remove(&self, agent: &str, id: &str) {
-        let mut rows = self.rows.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut rows = self
+            .rows
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         if rows.remove(&(agent.to_string(), id.to_string())).is_none() {
             return;
         }

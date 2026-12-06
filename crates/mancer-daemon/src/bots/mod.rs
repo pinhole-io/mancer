@@ -553,7 +553,10 @@ impl BotHost {
     }
 
     pub(crate) fn thread_rows(&self) -> Vec<ThreadRow> {
-        let guard = self.threads.lock().unwrap_or_else(|poison| poison.into_inner());
+        let guard = self
+            .threads
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let mut rows = Vec::new();
         for entry in guard.values() {
             let Ok(bot_id) = BotId::new(entry.bot_id.clone()) else {

@@ -274,7 +274,13 @@ impl Hub {
         lock(&self.view).open_thread.clone()
     }
 
-    pub(super) fn replace_open_thread(&self, agent: &str, old: &str, new_thread: &str, folder: &Path) {
+    pub(super) fn replace_open_thread(
+        &self,
+        agent: &str,
+        old: &str,
+        new_thread: &str,
+        folder: &Path,
+    ) {
         let mut view = lock(&self.view);
         let watching =
             view.open_agent == agent && (view.open_thread == old || view.open_thread.is_empty());

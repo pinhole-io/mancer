@@ -447,7 +447,10 @@ async fn clear_agent_thread_async(
                             .map(|row| row.updated_at.as_str())
                             .unwrap_or(""),
                         &folder,
-                        saved.as_ref().map(|row| row.lines.as_slice()).unwrap_or(&[]),
+                        saved
+                            .as_ref()
+                            .map(|row| row.lines.as_slice())
+                            .unwrap_or(&[]),
                     );
                 } else {
                     agents::release_brain(brain).await;
@@ -473,7 +476,10 @@ async fn clear_agent_thread_async(
                         .map(|row| row.updated_at.as_str())
                         .unwrap_or(""),
                     &folder,
-                    saved.as_ref().map(|row| row.lines.as_slice()).unwrap_or(&[]),
+                    saved
+                        .as_ref()
+                        .map(|row| row.lines.as_slice())
+                        .unwrap_or(&[]),
                 );
             } else {
                 agents::release_brain(brain).await;
@@ -535,8 +541,16 @@ async fn restore_value_async(
     brain: &Brain,
     name: &str,
     stored: &agents::StoredThread,
-) -> Result<(String, String, String, Vec<mancer_protocol::TranscriptLine>, serde_json::Value), String>
-{
+) -> Result<
+    (
+        String,
+        String,
+        String,
+        Vec<mancer_protocol::TranscriptLine>,
+        serde_json::Value,
+    ),
+    String,
+> {
     let folder = if stored.folder.is_empty() {
         PathBuf::from(".")
     } else {
