@@ -8,6 +8,7 @@ use harn::runtime::Session;
 use mancer_acp::{AgentHandle, McpCommand, PermissionAsk};
 use mancer_lua::AgentSpec;
 use mancer_protocol::{Decision, LineRole, TranscriptLine, agent_name_from_program, cap};
+use serde_json::{Value, json};
 
 pub(crate) use crate::thread_index::StoredThread;
 use crate::thread_index::ThreadIndex;
@@ -37,6 +38,7 @@ const MAX_LIVE_THREADS: usize = 16;
 const MAX_STORED_LINES: usize = 200;
 const MAX_STORED_LINE_CHARS: usize = 8_000;
 const MAX_STORED_BYTES: usize = 256 * 1024;
+const READ_CHAR_BUDGET: usize = 24_000;
 
 struct LiveThread {
     id: String,
@@ -266,6 +268,79 @@ impl Roster {
 
     pub(crate) fn saved_thread(&self, agent: &str, id: &str) -> Option<StoredThread> {
         self.index.get(agent, id)
+    }
+
+    /// Saved conversation for one agent thread.
+    ///
+    /// Live lines win when the thread is open. An empty live transcript falls
+    /// back to the saved lines. The newest lines stay inside the read budget.
+    pub(crate) fn conversation(
+        &self,
+        agent: Option<&str>,
+        thread_id: &str,
+    ) -> Result<Value, String> {
+        if thread_id.is_empty() || thread_id.contains('\0') {
+            return Err("invalid `thread_id`".to_string());
+        }
+        let saved = self.index.list();
+        let mut rows = Vec::new();
+        for entry in &self.entries {
+            if agent.is_some_and(|name| name != entry.spec.name) {
+                continue;
+            }
+            let Some(live) = entry.threads.iter().find(|live| live.id == thread_id) else {
+                continue;
+            };
+            let stored = saved
+                .iter()
+                .find(|row| row.agent == entry.spec.name && row.id == thread_id);
+            rows.push(StoredThread {
+                agent: entry.spec.name.clone(),
+                id: live.id.clone(),
+                preview: if live.preview.is_empty() {
+                    stored.map(|row| row.preview.clone()).unwrap_or_default()
+                } else {
+                    live.preview.clone()
+                },
+                updated_at: if live.updated_at.is_empty() {
+                    stored.map(|row| row.updated_at.clone()).unwrap_or_default()
+                } else {
+                    live.updated_at.clone()
+                },
+                folder: if live.folder.is_empty() {
+                    stored.map(|row| row.folder.clone()).unwrap_or_default()
+                } else {
+                    live.folder.clone()
+                },
+                lines: if live.lines.is_empty() {
+                    stored.map(|row| row.lines.clone()).unwrap_or_default()
+                } else {
+                    live.lines.clone()
+                },
+            });
+        }
+        for row in saved {
+            if row.id != thread_id || agent.is_some_and(|name| name != row.agent) {
+                continue;
+            }
+            if rows.iter().any(|found| found.agent == row.agent) {
+                continue;
+            }
+            rows.push(row);
+        }
+        let row = match rows.len() {
+            0 => return Err("unknown thread".to_string()),
+            1 => rows.remove(0),
+            _ => {
+                let mut names: Vec<&str> = rows.iter().map(|row| row.agent.as_str()).collect();
+                names.sort_unstable();
+                return Err(format!(
+                    "thread id is used by more than one agent: {}",
+                    names.join(", ")
+                ));
+            }
+        };
+        Ok(conversation_json(row))
     }
 
     /// Threads saved on disk that are not running in this process.
@@ -645,6 +720,60 @@ fn trim_stored_lines(lines: &mut Vec<TranscriptLine>) {
 
 fn clip_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
+}
+
+fn conversation_json(row: StoredThread) -> Value {
+    let (lines, omitted) = bounded_lines(&row.lines);
+    let mut value = json!({
+        "agent": row.agent,
+        "thread_id": row.id,
+        "title": row.preview,
+        "updated_at": row.updated_at,
+        "omitted": omitted,
+        "lines": lines,
+    });
+    if !row.folder.is_empty() {
+        value["folder"] = json!(row.folder);
+    }
+    value
+}
+
+fn bounded_lines(lines: &[TranscriptLine]) -> (Vec<Value>, usize) {
+    let mut chosen: Vec<(LineRole, String)> = Vec::new();
+    let mut used = 0usize;
+    for line in lines.iter().rev() {
+        let text = clip_chars(&line.text, MAX_STORED_LINE_CHARS);
+        let len = text.chars().count();
+        if used > 0 && used.saturating_add(len) > READ_CHAR_BUDGET {
+            break;
+        }
+        let text = if used == 0 && len > READ_CHAR_BUDGET {
+            clip_chars(&text, READ_CHAR_BUDGET)
+        } else {
+            text
+        };
+        used = used.saturating_add(text.chars().count());
+        chosen.push((line.role, text));
+        if used >= READ_CHAR_BUDGET {
+            break;
+        }
+    }
+    let omitted = lines.len().saturating_sub(chosen.len());
+    chosen.reverse();
+    let values = chosen
+        .into_iter()
+        .map(|(role, text)| json!({"role": role_name(role), "text": text}))
+        .collect();
+    (values, omitted)
+}
+
+fn role_name(role: LineRole) -> &'static str {
+    match role {
+        LineRole::User => "user",
+        LineRole::Assistant => "assistant",
+        LineRole::Thinking => "thinking",
+        LineRole::Tool => "tool",
+    }
 }
 
 pub(crate) fn remember_saved(roster: &Mutex<Roster>, row: StoredThread) {
@@ -1882,5 +2011,85 @@ mod tests {
         assert_eq!(rows[0].id, "t1");
         let full = roster.saved_thread("harn", "t1").expect("saved thread");
         assert_eq!(full.lines[0].text, "hi");
+    }
+
+    #[test]
+    fn a_saved_conversation_returns_the_newest_lines() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let index = crate::thread_index::ThreadIndex::open(Some(dir.path()));
+        let mut lines = Vec::new();
+        for n in 0..30 {
+            lines.push(TranscriptLine {
+                role: LineRole::User,
+                text: format!("user {n} {}", "x".repeat(1_000)),
+            });
+            lines.push(TranscriptLine {
+                role: LineRole::Assistant,
+                text: format!("assistant {n}"),
+            });
+        }
+        index.upsert(StoredThread {
+            agent: "harn".to_string(),
+            id: "t1".to_string(),
+            preview: "New thread".to_string(),
+            updated_at: "2026-12-07T03:47:59Z".to_string(),
+            folder: dir.path().display().to_string(),
+            lines,
+        });
+        index.upsert(StoredThread {
+            agent: "claude-code".to_string(),
+            id: "t1".to_string(),
+            preview: "other".to_string(),
+            updated_at: "2026-12-07T03:48:00Z".to_string(),
+            folder: dir.path().display().to_string(),
+            lines: vec![TranscriptLine {
+                role: LineRole::User,
+                text: "other project".to_string(),
+            }],
+        });
+        drop(index);
+        let decide: Decide = Arc::new(|_, _, _, _| Decision::Allow);
+        let roster = Roster::pending(
+            Vec::new(),
+            false,
+            Some(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+            decide,
+            None,
+        );
+        assert_eq!(
+            roster
+                .conversation(None, "missing")
+                .expect_err("missing thread"),
+            "unknown thread"
+        );
+        let ambiguous = roster
+            .conversation(None, "t1")
+            .expect_err("two agents share the id");
+        assert!(
+            ambiguous.contains("claude-code") && ambiguous.contains("harn"),
+            "{ambiguous}"
+        );
+        let value = roster
+            .conversation(Some("harn"), "t1")
+            .expect("harn thread");
+        assert_eq!(value["agent"], "harn");
+        assert_eq!(value["thread_id"], "t1");
+        assert_eq!(value["title"], "New thread");
+        assert!(value["omitted"].as_u64().unwrap_or(0) > 0);
+        let shown = value["lines"].as_array().expect("lines");
+        let last = shown.last().expect("newest line");
+        assert_eq!(last["role"], "assistant");
+        assert_eq!(last["text"], "assistant 29");
+        assert!(
+            shown
+                .iter()
+                .all(|line| !line["text"].as_str().unwrap_or("").starts_with("user 0 "))
+        );
+        let chars: usize = shown
+            .iter()
+            .map(|line| line["text"].as_str().unwrap_or("").chars().count())
+            .sum();
+        assert!(chars <= READ_CHAR_BUDGET);
     }
 }

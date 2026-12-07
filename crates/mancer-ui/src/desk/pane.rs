@@ -19,7 +19,7 @@ use mancer_protocol::{OpenTarget, TurnSource};
 use super::settings::Pane;
 use super::*;
 
-const THREAD_COLUMN_WIDTH: f32 = 560.;
+pub(super) const THREAD_COLUMN_WIDTH: f32 = 560.;
 const BAR_HEIGHT: f32 = 36.;
 
 pub(super) struct PaneToggles {

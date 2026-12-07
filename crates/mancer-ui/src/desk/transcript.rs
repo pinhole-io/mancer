@@ -668,15 +668,24 @@ pub(super) fn render_transcript_row(
             .alignment(MessageAlignment::Start)
             .content(
                 MessageContent::new().child(
-                    TextView::new(state)
-                        .selectable(true)
-                        .stream_fade(true)
-                        .link(|link, _| safe_text_view_link(link))
-                        .on_link_click(|url, _, _, cx| {
-                            if let Some(clean) = safe_browser_url(url.as_ref()) {
-                                cx.open_url(&clean);
-                            }
-                        }),
+                    // A list measures at its text width. Cap the view at the
+                    // column so the list wraps instead of painting past the window.
+                    div()
+                        .debug_selector(|| "reply-body".to_string())
+                        .w_full()
+                        .min_w_0()
+                        .max_w_full()
+                        .child(
+                            TextView::new(state)
+                                .selectable(true)
+                                .stream_fade(true)
+                                .link(|link, _| safe_text_view_link(link))
+                                .on_link_click(|url, _, _, cx| {
+                                    if let Some(clean) = safe_browser_url(url.as_ref()) {
+                                        cx.open_url(&clean);
+                                    }
+                                }),
+                        ),
                 ),
             )
             .into_any_element(),
@@ -1751,6 +1760,72 @@ mod tests {
             window.draw(cx).clear(cx);
         });
         cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn reply_markdown_wraps_inside_the_thread_column(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::text::TextViewState;
+        use gpui_kit::{AppContext as _, Entity, ParentElement as _, Render, Styled as _, div, px};
+
+        use super::{TranscriptRow, render_transcript_row};
+
+        use crate::desk::pane::THREAD_COLUMN_WIDTH;
+        use crate::session::Link;
+
+        struct ReplyProbe {
+            desk: Entity<crate::desk::Desk>,
+            state: Entity<TextViewState>,
+        }
+
+        impl Render for ReplyProbe {
+            fn render(
+                &mut self,
+                _: &mut gpui_kit::Window,
+                cx: &mut gpui_kit::Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                let row = TranscriptRow::Reply {
+                    index: 0,
+                    state: self.state.clone(),
+                };
+                div()
+                    .w(px(THREAD_COLUMN_WIDTH))
+                    .h(px(700.))
+                    .child(render_transcript_row(&row, 0, &self.desk, cx))
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_mancer_theme(cx);
+        });
+
+        let bullet = format!(
+            "- The daemon owns `mancerd` and listens on a private socket. {}",
+            "newline-delimited JSON-RPC ".repeat(16)
+        );
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let desk = cx.new(|cx| crate::desk::Desk::build_for_window(Link::pair().0, window, cx));
+            let state = cx.new(|cx| TextViewState::markdown(&bullet, cx));
+            ReplyProbe { desk, state }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let bounds = cx
+            .debug_bounds("reply-body")
+            .expect("reply body is on screen");
+        assert!(
+            bounds.size.width <= px(THREAD_COLUMN_WIDTH + 1.),
+            "reply width {:?} is wider than the thread column",
+            bounds.size.width
+        );
+        assert!(
+            bounds.size.height > px(80.),
+            "reply height {:?} means the markdown did not wrap",
+            bounds.size.height
+        );
     }
 
     #[test]

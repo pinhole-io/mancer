@@ -1,10 +1,84 @@
 [
   {
-    "agent": "harn",
-    "id": "18ed8516e5c5d5e41",
-    "preview": "New thread",
-    "updated_at": "2026-12-02T19:02:39Z",
+    "agent": "claude-code",
+    "id": "88fdfcd2-c05d-46c9-92d1-4a274748cee8",
+    "preview": "Project overview question",
+    "updated_at": "2026-12-07T04:13:10.609Z",
     "folder": "/home/nick/Projects/root/projects/mancer",
-    "lines": []
+    "lines": [
+      {
+        "role": "user",
+        "text": "whats this project?"
+      },
+      {
+        "role": "tool",
+        "text": "ls && (cat README.md 2>/dev/null | head -80) && cat CLAUDE.md 2>/dev/null | head -60"
+      },
+      {
+        "role": "tool",
+        "text": "tool"
+      },
+      {
+        "role": "tool",
+        "text": "ls crates docs && head -40 docs/design.md"
+      },
+      {
+        "role": "tool",
+        "text": "tool"
+      },
+      {
+        "role": "assistant",
+        "text": "This is **Mancer**, a Rust workspace for a \"chief of staff for one developer.\" It's a chat-first desktop hub where you hand requests to AI agents, schedule them, connect them to your tools over MCP, and keep the small services they build running.\n\n**How it works.** A closed-source daemon, `mancerd`, holds all the state. A request comes from you, a schedule or another agent. The built-in chief (Harn's turn loop) passes it to a worker agent over ACP, such as Claude Code, Cursor, Codex or Harn. The worker runs in its own git worktree, and the result goes to a review queue and an activity feed. Clients connect to the daemon through a Unix socket.\n\n**Crates (`crates/`):**\n- `mancer-protocol`: the shared types and client SDK, under MIT.\n- `mancer-ui`: the gpui desktop client, which reuses Zed editor crates. It's GPL and links only the protocol crate, never the daemon.\n- `mancer-daemon`: sessions, the chief, permissions and IPC.\n- `mancer-acp`: starts agent processes and streams their updates.\n- `mancer-lua`: Lua for config, rules, automations and themes.\n- `mancer-mcp`, `mancer-schedule`, `mancer-services`: MCP, automations and service supervision.\n- `mancer-stub-agent`: a fake agent used by the socket tests.\n\nThe daemon side is proprietary and the client is GPL. The two licenses only stay separate as long as nothing links across that line.\n\n**Running it:** `just` builds and starts `mancerd` with `examples/config`, then opens the window. For checks, run `cargo test --workspace` and `cargo clippy`.\n\nThe product brief is in `docs/design.md` and the socket protocol is in `docs/protocol.md`. You also have an uncommitted change in `examples/config/threads.json`."
+      }
+    ]
+  },
+  {
+    "agent": "harn",
+    "id": "18eedc0c60be6bfa1",
+    "preview": "<!-- mancer-memory --> ## Porque reference This block is a retrieved reference. It is not this conversation. It is not the message the user just sent. A line h…",
+    "updated_at": "2026-12-07T03:47:59.702Z",
+    "folder": "/home/nick/Projects/root/projects/mancer",
+    "lines": [
+      {
+        "role": "user",
+        "text": "How you doing today ?"
+      },
+      {
+        "role": "assistant",
+        "text": "I'm doing well, thanks — ready to help. What would you like to work on?"
+      },
+      {
+        "role": "user",
+        "text": "Whats this project?"
+      },
+      {
+        "role": "tool",
+        "text": "Spawn: Project overview"
+      },
+      {
+        "role": "tool",
+        "text": "Spawn: Project overview"
+      },
+      {
+        "role": "tool",
+        "text": "Spawn: Project overview"
+      },
+      {
+        "role": "tool",
+        "text": "Wait for agents"
+      },
+      {
+        "role": "tool",
+        "text": "Wait for agents"
+      },
+      {
+        "role": "tool",
+        "text": "Wait for agents"
+      },
+      {
+        "role": "assistant",
+        "text": "**It's Mancer** — a Rust workspace that builds a \"chief of staff for one developer\": a desktop app plus a local daemon.\n\n**Shape of it**\n- **`mancerd`** (closed-source, `crates/mancer-daemon`) — the daemon. Owns state, listens on a private Unix socket with newline-delimited JSON-RPC, and drives agent subprocesses via ACP. Handles threads, approvals, git, bots, jobs, MCP, and terminals.\n- **`mancer-ui`** (GPL-3.0, `crates/mancer-ui`) — the desktop window, built on Zed's GPUI via `gpui-kit`. Has panes for desk, editor, terminal, git graph, settings, and themes.\n- **Supporting crates**: `mancer-protocol` (shared types + socket client), `mancer-acp` (spawns one agent), `mancer-lua` (sandboxed Lua for config/permissions/memory), `mancer-schedule`, `mancer-services` (local process supervisor), `mancer-mcp` (stdio MCP proxy), and `mancer-stub-agent` (test agent).\n\n**Running it**\n- `just` is the main path: starts `kevind` if absent, builds, launches the daemon, waits for the socket, then opens the window. Closing the window stops the daemon.\n- Manually: `cargo run -p mancer-daemon -- --config examples/config`, then `cargo run -p mancer-ui`.\n- Checks: `cargo fmt`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`.\n\n**Worth knowing before you dive in**\n- It won't build standalone as cloned. Several crates path-depend on sibling checkouts outside this repo (`../../../harn`, `../../../kevin`, `../../../porque`, `../../../charlotte`, and others), and `just` needs `../harn` and `../kevin`.\n- Licensing is deliberately split: protocol MIT, daemon proprietary, client GPL-3.0-only — three separate LICENSE files.\n- Docs have drift: the Rust version is stated three ways (`stable`, 1.94, 1.100), `docs/design.md` calls the crate `mancer-scheduler` when it's `mancer-schedule`, and the Lua config fallback setting contradicts the `.cursor` rules.\n- No CI, Dockerfile, or `.github/` anywhere.\n\nThe real design intent is in `docs/design.md` and `docs/protocol.md` if you want the deeper architecture. Anything specific you'd like to dig into?"
+      }
+    ]
   }
 ]

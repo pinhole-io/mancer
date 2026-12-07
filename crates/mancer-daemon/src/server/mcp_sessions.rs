@@ -37,6 +37,33 @@ impl SessionDesk for McpSessions {
         Box::pin(async move { merged_threads_async(&self.roster, &self.hub.titles, None, None) })
     }
 
+    fn read_thread(
+        &self,
+        thread_id: String,
+        agent: Option<String>,
+    ) -> BoxDeskFuture<'_, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            let mut value = {
+                let roster = lock(&self.roster);
+                roster.conversation(agent.as_deref(), &thread_id)?
+            };
+            let agent_name = value
+                .get("agent")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let id = value
+                .get("thread_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if let Some(title) = self.hub.titles.get(agent_name, id) {
+                value["title"] = serde_json::json!(title);
+            } else if let Some(preview) = value.get("title").and_then(serde_json::Value::as_str) {
+                value["title"] = serde_json::json!(super::desk::shown_preview(preview));
+            }
+            Ok(value)
+        })
+    }
+
     fn open_thread(
         &self,
         id: Option<String>,

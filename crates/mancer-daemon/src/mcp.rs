@@ -160,6 +160,18 @@ pub(crate) type BoxDeskFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + '
 pub(crate) trait SessionDesk: Send + Sync {
     fn list_threads(&self) -> BoxDeskFuture<'_, Result<Value, String>>;
     fn open_thread(&self, id: Option<String>) -> BoxDeskFuture<'_, Result<Value, String>>;
+
+    /// Saved conversation for one agent thread.
+    ///
+    /// The default reports an unknown thread. The desk implementation reads the
+    /// roster. This is not an MCP action.
+    fn read_thread(
+        &self,
+        _thread_id: String,
+        _agent: Option<String>,
+    ) -> BoxDeskFuture<'_, Result<Value, String>> {
+        Box::pin(async { Err("unknown thread".to_string()) })
+    }
     fn prompt<'a>(
         &'a self,
         text: &'a str,

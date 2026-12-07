@@ -31,6 +31,7 @@ pub(super) const CHIEF_TOOL_NAMES: &[&str] = &[
     "bots_wake",
     "bots_pause",
     "sessions_list",
+    "sessions_read",
     "sessions_delegate",
     "automations_list",
     "automations_save",
@@ -93,6 +94,7 @@ enum ChiefToolKind {
     BotsWake,
     BotsPause,
     SessionsList,
+    SessionsRead,
     SessionsDelegate,
     AutomationsList,
     AutomationsSave,
@@ -107,7 +109,7 @@ enum ChiefToolKind {
 }
 
 impl ChiefToolKind {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::BotsList,
         Self::BotsStatus,
         Self::BotsCreate,
@@ -115,6 +117,7 @@ impl ChiefToolKind {
         Self::BotsWake,
         Self::BotsPause,
         Self::SessionsList,
+        Self::SessionsRead,
         Self::SessionsDelegate,
         Self::AutomationsList,
         Self::AutomationsSave,
@@ -137,6 +140,7 @@ impl ChiefToolKind {
             Self::BotsWake => "bots_wake",
             Self::BotsPause => "bots_pause",
             Self::SessionsList => "sessions_list",
+            Self::SessionsRead => "sessions_read",
             Self::SessionsDelegate => "sessions_delegate",
             Self::AutomationsList => "automations_list",
             Self::AutomationsSave => "automations_save",
@@ -157,6 +161,7 @@ impl ChiefToolKind {
             Self::BotsList
                 | Self::BotsStatus
                 | Self::SessionsList
+                | Self::SessionsRead
                 | Self::AutomationsList
                 | Self::ServicesList
                 | Self::ReviewsList
@@ -357,8 +362,29 @@ impl Tool for ChiefTool {
             .with_description("Pause an active Coven bot and cancel any pending wake."),
             ChiefToolKind::SessionsList => ToolSpec::new("sessions_list", tool_schema(vec![], &[]))
                 .with_description(
-                    "List existing agent threads. An empty list means there are no threads. Do not call this again for the same question.",
+                    "List existing agent threads. An empty list means there are no threads. The list has titles only. Do not call this again for the same question.",
                 ),
+            ChiefToolKind::SessionsRead => ToolSpec::new(
+                "sessions_read",
+                tool_schema(
+                    vec![
+                        (
+                            "thread_id",
+                            prop_str("Agent thread id from sessions_list."),
+                        ),
+                        (
+                            "agent",
+                            prop_str(
+                                "Agent name from sessions_list. Pass it when more than one agent uses the same thread id.",
+                            ),
+                        ),
+                    ],
+                    &["thread_id"],
+                ),
+            )
+            .with_description(
+                "Read the saved conversation of one agent thread. sessions_list does not include the conversation. Call this once for each thread.",
+            ),
             ChiefToolKind::SessionsDelegate => ToolSpec::new(
                 "sessions_delegate",
                 tool_schema(
@@ -490,6 +516,7 @@ impl Tool for ChiefTool {
                 ChiefToolKind::BotsWake => exec_bots_wake(&self.ctx, &arguments).await,
                 ChiefToolKind::BotsPause => exec_bots_pause(&self.ctx, &arguments).await,
                 ChiefToolKind::SessionsList => self.ctx.sessions.list_threads().await,
+                ChiefToolKind::SessionsRead => exec_sessions_read(&self.ctx, &arguments).await,
                 ChiefToolKind::SessionsDelegate => {
                     exec_sessions_delegate(&self.ctx, &arguments).await
                 }
@@ -723,6 +750,12 @@ fn delegate_key(args: &Value) -> Result<DelegateKey, String> {
         thread_id,
         worktree,
     })
+}
+
+async fn exec_sessions_read(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let thread_id = req_str(args, "thread_id", "non-empty agent thread id")?;
+    let agent = opt_str(args, "agent");
+    ctx.sessions.read_thread(thread_id, agent).await
 }
 
 async fn exec_sessions_delegate(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
@@ -1065,6 +1098,7 @@ mod tests {
             ("bots_wake", &["bot_id"]),
             ("bots_pause", &["bot_id"]),
             ("sessions_list", &[]),
+            ("sessions_read", &["thread_id"]),
             ("sessions_delegate", &["prompt"]),
             ("automations_list", &[]),
             ("automations_save", &["name", "when", "prompt"]),
@@ -1118,6 +1152,94 @@ mod tests {
         let _ = TurnSource::Chief {
             thread_id: "main".to_owned(),
         };
+
+        let missing = registry
+            .invoke("sessions_read", json!({}))
+            .await
+            .expect_err("thread_id is required");
+        assert!(missing.to_string().contains("thread_id"));
+        Ok(())
+    }
+
+    struct ReadingDesk {
+        body: Value,
+        seen: Mutex<(String, Option<String>)>,
+    }
+
+    impl SessionDesk for ReadingDesk {
+        fn list_threads(&self) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(json!({ "threads": [] })) })
+        }
+
+        fn open_thread(&self, _id: Option<String>) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn read_thread(
+            &self,
+            thread_id: String,
+            agent: Option<String>,
+        ) -> BoxDeskFuture<'_, Result<Value, String>> {
+            *self
+                .seen
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = (thread_id, agent);
+            let body = self.body.clone();
+            Box::pin(async move { Ok(body) })
+        }
+
+        fn prompt<'a>(
+            &'a self,
+            _text: &'a str,
+            _fresh: bool,
+            _worktree: bool,
+            _thread_id: Option<&'a str>,
+        ) -> BoxDeskFuture<'a, Result<Value, String>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn notify_review(&self, _id: &str) {}
+
+        fn ask_permission(&self, _ask: mancer_acp::PermissionAsk) -> BoxDeskFuture<'_, Decision> {
+            Box::pin(async { Decision::Allow })
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_read_returns_one_thread_conversation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let body = json!({
+            "agent": "harn",
+            "thread_id": "t1",
+            "title": "Whats this project?",
+            "lines": [
+                {"role": "user", "text": "Whats this project?"},
+                {"role": "assistant", "text": "It is Mancer."}
+            ]
+        });
+        let desk = Arc::new(ReadingDesk {
+            body: body.clone(),
+            seen: Mutex::new((String::new(), None)),
+        });
+        let mut ctx = test_context(tmp.path()).await?;
+        ctx.sessions = Arc::clone(&desk) as Arc<dyn SessionDesk>;
+        let registry = ToolRegistry::new();
+        register_chief_tools(&registry, None, ctx).await?;
+        let read = registry
+            .invoke(
+                "sessions_read",
+                json!({ "thread_id": "t1", "agent": "harn" }),
+            )
+            .await?;
+        assert_eq!(read, body);
+        assert_eq!(
+            desk.seen
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone(),
+            ("t1".to_string(), Some("harn".to_string()))
+        );
         Ok(())
     }
 
