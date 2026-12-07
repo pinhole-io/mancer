@@ -29,6 +29,15 @@ pub struct AcpLine {
     pub text: String,
 }
 
+/// One slash command from `available_commands_update`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpCommand {
+    pub name: String,
+    pub description: String,
+    /// Hint from unstructured command input. Empty when the agent sent none.
+    pub hint: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcpOpened {
     pub id: String,
@@ -40,6 +49,7 @@ pub struct AcpOpened {
     pub models: Vec<String>,
     pub folder: String,
     pub lines: Vec<AcpLine>,
+    pub commands: Vec<AcpCommand>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,6 +215,7 @@ pub(crate) fn opened_from(
     options: &[SessionConfigOption],
     folder: &str,
     lines: Vec<AcpLine>,
+    commands: Vec<AcpCommand>,
 ) -> AcpOpened {
     let picked = picker(options);
     let preview = if preview.is_empty() {
@@ -231,6 +242,7 @@ pub(crate) fn opened_from(
         models: picked.models,
         folder: folder.to_string(),
         lines,
+        commands,
     }
 }
 
@@ -412,7 +424,7 @@ mod tests {
             ),
             AgentUpdate::text(UpdateKind::Assistant, "Nick".to_string()),
         ]);
-        let opened = opened_from("t", "", "", &[], "", lines);
+        let opened = opened_from("t", "", "", &[], "", lines, Vec::new());
         assert_eq!(opened.lines[0].role, "user");
         assert_eq!(opened.lines[0].text, "Whats my name?\nstill here");
         assert_eq!(opened.lines[1].text, "Nick");
@@ -460,6 +472,7 @@ mod tests {
             "",
             &[],
             "",
+            Vec::new(),
             Vec::new(),
         );
         assert_eq!(opened.preview, "Whats my name?");

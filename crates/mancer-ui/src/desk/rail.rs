@@ -48,6 +48,7 @@ pub(super) struct RailList<'a> {
     pub(super) approvals: &'a BTreeMap<ApprovalKey, PermissionRequest>,
     pub(super) takeovers: &'a BTreeMap<BotId, TakeoverState>,
     pub(super) phase: u8,
+    pub(super) show_bots: bool,
 }
 
 pub(super) fn target_short_label(target: &TurnSource) -> String {
@@ -83,11 +84,11 @@ pub(super) fn threads_panel_body(
         approvals,
         takeovers,
         phase,
+        show_bots,
     } = list;
 
     let chief_attention = chief_needs_attention(approvals);
     let chief_row = chief_rail_row(cx, chief_selected, chief_working, chief_attention);
-    let bots_section = bots_rail_pane(cx, bots, active_bot, approvals, takeovers, runs, phase);
 
     let mut thread_list = div()
         .id("threads")
@@ -257,7 +258,17 @@ pub(super) fn threads_panel_body(
         .flex()
         .flex_col()
         .child(chief_row)
-        .child(bots_section)
+        .when(show_bots, |column| {
+            column.child(bots_rail_pane(
+                cx,
+                bots,
+                active_bot,
+                approvals,
+                takeovers,
+                runs,
+                phase,
+            ))
+        })
         .child(threads)
 }
 

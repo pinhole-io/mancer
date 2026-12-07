@@ -5,13 +5,14 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AuthMethod, AuthenticateRequest, CancelNotification, ClientCapabilities, ContentBlock,
-    DeleteSessionRequest, FileSystemCapabilities, Implementation, InitializeRequest,
+    AuthMethod, AuthenticateRequest, AvailableCommandInput, CancelNotification, ClientCapabilities,
+    ContentBlock, DeleteSessionRequest, FileSystemCapabilities, Implementation, InitializeRequest,
     ListSessionsRequest, LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest,
     PermissionOption, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
@@ -23,13 +24,13 @@ use agent_client_protocol::{
 };
 use mancer_protocol::{Decision, ToolKind};
 use thiserror::Error;
-use tokio::sync::{mpsc as async_mpsc, oneshot};
+use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
 
 mod desk;
 
 pub use desk::{
-    AcpLine, AcpModels, AcpOpened, AcpThread, MEMORY_CLOSE, MEMORY_OPEN, SYSTEM_CLOSE, SYSTEM_OPEN,
-    strip_memory, strip_system, wrap_system,
+    AcpCommand, AcpLine, AcpModels, AcpOpened, AcpThread, MEMORY_CLOSE, MEMORY_OPEN, SYSTEM_CLOSE,
+    SYSTEM_OPEN, strip_memory, strip_system, wrap_system,
 };
 
 /// Standing desk rule. A Porque block in the user message is a reference.
@@ -290,6 +291,10 @@ pub struct AgentHandle {
     jobs: async_mpsc::Sender<Work>,
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     policy: Arc<Mutex<SessionPolicy>>,
+    commands: watch::Sender<Vec<desk::AcpCommand>>,
+    /// Keeps the watch channel open until the last handle drops.
+    _commands_rx: watch::Receiver<Vec<desk::AcpCommand>>,
+    commands_watch: Arc<AtomicBool>,
 }
 
 impl Drop for AgentHandle {
@@ -347,6 +352,8 @@ impl AgentHandle {
             offers_system_prompt: false,
         }));
         let policy_task = Arc::clone(&policy);
+        let (commands, commands_rx) = watch::channel(Vec::new());
+        let commands_task = commands.clone();
         let task = tokio::spawn(async move {
             let result = drive(
                 transport,
@@ -355,6 +362,7 @@ impl AgentHandle {
                     mcp,
                     system,
                     policy: policy_task,
+                    commands: commands_task,
                 },
                 on_permission,
                 jobs_rx,
@@ -371,6 +379,9 @@ impl AgentHandle {
                 jobs: jobs_tx,
                 task: Arc::new(Mutex::new(Some(task))),
                 policy,
+                commands,
+                _commands_rx: commands_rx,
+                commands_watch: Arc::new(AtomicBool::new(false)),
             }),
             Ok(Ok(Err(error))) => {
                 task.abort();
@@ -392,6 +403,36 @@ impl AgentHandle {
 
     pub fn system_text(&self) -> String {
         lock(&self.policy).system.clone()
+    }
+
+    /// Slash commands from the latest `available_commands_update`.
+    pub fn commands(&self) -> Vec<desk::AcpCommand> {
+        self.commands.borrow().clone()
+    }
+
+    /// Calls `on_change` with the current list, then with each later list.
+    ///
+    /// An empty list is included. The first call wins. Later calls do nothing.
+    /// The task ends when the last handle drops.
+    pub fn watch_commands<F>(&self, on_change: F)
+    where
+        F: Fn(Vec<desk::AcpCommand>) + Send + 'static,
+    {
+        if self.commands_watch.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut updates = self.commands.subscribe();
+        tokio::spawn(async move {
+            let current = updates.borrow().clone();
+            on_change(current);
+            loop {
+                if updates.changed().await.is_err() {
+                    break;
+                }
+                let current = updates.borrow().clone();
+                on_change(current);
+            }
+        });
     }
 
     pub fn prompt<F>(&self, text: &str, mut on_update: F) -> Result<TurnOutput, AcpError>
@@ -679,6 +720,7 @@ struct DriveSpec {
     mcp: Option<McpCommand>,
     system: String,
     policy: Arc<Mutex<SessionPolicy>>,
+    commands: watch::Sender<Vec<desk::AcpCommand>>,
 }
 
 async fn drive<T, F>(
@@ -697,6 +739,7 @@ where
         mcp,
         system,
         policy,
+        commands,
     } = spec;
     let on_permission = Arc::new(on_permission);
     let ready_for_session = Arc::clone(&ready);
@@ -710,7 +753,11 @@ where
         .on_receive_notification(
             {
                 let feed = Arc::clone(&feed);
+                let commands = commands.clone();
                 async move |notification: SessionNotification, _connection| {
+                    if let Some(list) = commands_from(&notification) {
+                        let _ = commands.send(list);
+                    }
                     if let Some(update) = note_to_update(&notification) {
                         let mut feed = lock(&feed);
                         match &feed.mode {
@@ -776,8 +823,14 @@ where
                 match work {
                     Work::Prompt(job) => {
                         if open.id.is_none()
-                            && let Err(error) =
-                                create_thread(&connection, &cwd, mcp.as_ref(), &mut open).await
+                            && let Err(error) = create_thread(
+                                &connection,
+                                &cwd,
+                                mcp.as_ref(),
+                                &mut open,
+                                &commands,
+                            )
+                            .await
                         {
                             job.done.send(Err(error));
                             continue;
@@ -841,9 +894,16 @@ where
                         done.send(sent);
                     }
                     Work::Desk(job) => {
-                        let result =
-                            desk_op(&connection, &cwd, mcp.as_ref(), &feed, &mut open, job.op)
-                                .await;
+                        let result = desk_op(
+                            &connection,
+                            &cwd,
+                            mcp.as_ref(),
+                            &feed,
+                            &commands,
+                            &mut open,
+                            job.op,
+                        )
+                        .await;
                         job.done.send(result);
                     }
                 }
@@ -859,6 +919,7 @@ async fn desk_op(
     cwd: &Path,
     mcp: Option<&McpCommand>,
     feed: &Mutex<FeedBox>,
+    commands: &watch::Sender<Vec<desk::AcpCommand>>,
     open: &mut OpenSession,
     op: desk::DeskOp,
 ) -> Result<desk::DeskOut, AcpError> {
@@ -879,8 +940,10 @@ async fn desk_op(
         }
         desk::DeskOp::Open { id, folder } => {
             let opened = match id {
-                None => create_thread(connection, &folder, mcp, open).await?,
-                Some(id) => load_thread(connection, &folder, mcp, feed, open, &id).await?,
+                None => create_thread(connection, &folder, mcp, open, commands).await?,
+                Some(id) => {
+                    load_thread(connection, &folder, mcp, feed, commands, open, &id).await?
+                }
             };
             Ok(desk::DeskOut::Opened(opened))
         }
@@ -888,7 +951,7 @@ async fn desk_op(
             if let Some(id) = open.id.clone() {
                 return Ok(desk::DeskOut::Thread(id.0.to_string()));
             }
-            let opened = create_thread(connection, cwd, mcp, open).await?;
+            let opened = create_thread(connection, cwd, mcp, open, commands).await?;
             Ok(desk::DeskOut::Thread(opened.id))
         }
         desk::DeskOp::Models => {
@@ -937,7 +1000,9 @@ async fn create_thread(
     cwd: &Path,
     mcp: Option<&McpCommand>,
     open: &mut OpenSession,
+    commands: &watch::Sender<Vec<desk::AcpCommand>>,
 ) -> Result<AcpOpened, AcpError> {
+    let _ = commands.send(Vec::new());
     let created = connection
         .send_request(new_session_request(cwd, mcp, open.system_text()))
         .block_task()
@@ -947,6 +1012,7 @@ async fn create_thread(
     let id = created.session_id.0.to_string();
     open.id = Some(created.session_id);
     open.options = options.clone();
+    let listed = commands.borrow().clone();
     Ok(desk::opened_from(
         &id,
         "",
@@ -954,6 +1020,7 @@ async fn create_thread(
         &options,
         &cwd.to_string_lossy(),
         Vec::new(),
+        listed,
     ))
 }
 
@@ -962,6 +1029,7 @@ async fn load_thread(
     cwd: &Path,
     mcp: Option<&McpCommand>,
     feed: &Mutex<FeedBox>,
+    commands: &watch::Sender<Vec<desk::AcpCommand>>,
     open: &mut OpenSession,
     id: &str,
 ) -> Result<AcpOpened, AcpError> {
@@ -983,6 +1051,7 @@ async fn load_thread(
         feed.captured.clear();
         feed.mode = Feed::Capture;
     }
+    let _ = commands.send(Vec::new());
     let loaded = connection
         .send_request(load_session_request(
             id,
@@ -1002,6 +1071,7 @@ async fn load_thread(
     let options = loaded.config_options.unwrap_or_default();
     open.id = Some(SessionId::new(id));
     open.options = options.clone();
+    let listed = commands.borrow().clone();
     Ok(desk::opened_from(
         id,
         &preview,
@@ -1009,6 +1079,7 @@ async fn load_thread(
         &options,
         &session_cwd.to_string_lossy(),
         desk::lines_from(&captured),
+        listed,
     ))
 }
 
@@ -1261,7 +1332,33 @@ fn note_to_update(note: &SessionNotification) -> Option<AgentUpdate> {
             ),
         }),
         SessionUpdate::Plan(_) => Some(AgentUpdate::text(UpdateKind::Plan, String::new())),
+        SessionUpdate::AvailableCommandsUpdate(_) => None,
         _ => None,
+    }
+}
+
+/// The full command list from one `available_commands_update`. Other notes return `None`.
+fn commands_from(note: &SessionNotification) -> Option<Vec<desk::AcpCommand>> {
+    let SessionUpdate::AvailableCommandsUpdate(update) = &note.update else {
+        return None;
+    };
+    Some(
+        update
+            .available_commands
+            .iter()
+            .map(|command| desk::AcpCommand {
+                name: command.name.clone(),
+                description: command.description.clone(),
+                hint: command_hint(command.input.as_ref()),
+            })
+            .collect(),
+    )
+}
+
+fn command_hint(input: Option<&AvailableCommandInput>) -> String {
+    match input {
+        Some(AvailableCommandInput::Unstructured(input)) => input.hint.clone(),
+        _ => String::new(),
     }
 }
 
@@ -1309,20 +1406,84 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        AcpError, AgentHandle, McpCommand, compose_system, load_session_request, lock,
-        mancer_stdio, new_session_request, offers_cursor_login, offers_system_prompt,
-        permission_ask, supports_delete, system_prompt, unsupported_method,
+        AcpError, AgentHandle, McpCommand, commands_from, compose_system, load_session_request,
+        lock, mancer_stdio, new_session_request, note_to_update, offers_cursor_login,
+        offers_system_prompt, permission_ask, supports_delete, system_prompt, unsupported_method,
     };
     use agent_client_protocol::v1::schema::{
-        AgentCapabilities, AuthMethod, AuthMethodAgent, CancelNotification, ContentBlock,
-        InitializeRequest, InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse,
-        PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
-        RequestPermissionOutcome, RequestPermissionRequest, SessionCapabilities,
-        SessionDeleteCapabilities, StopReason, ToolCallUpdate, ToolCallUpdateFields,
+        AgentCapabilities, AuthMethod, AuthMethodAgent, AvailableCommand, AvailableCommandInput,
+        AvailableCommandsUpdate, CancelNotification, ContentBlock, InitializeRequest,
+        InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
+        PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
+        RequestPermissionRequest, SessionCapabilities, SessionDeleteCapabilities, SessionId,
+        SessionNotification, SessionUpdate, StopReason, ToolCallUpdate, ToolCallUpdateFields,
+        UnstructuredCommandInput,
     };
     use agent_client_protocol::{Agent, on_receive_notification, on_receive_request};
     use mancer_protocol::Decision;
     use tokio::sync::Notify;
+
+    #[test]
+    fn a_command_update_is_stored_and_not_a_transcript_line() {
+        let note = SessionNotification::new(
+            SessionId::new("s"),
+            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![
+                AvailableCommand::new("compact", "Summarize this conversation"),
+                AvailableCommand::new("review", "Review the diff").input(
+                    AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
+                        "what to review",
+                    )),
+                ),
+            ])),
+        );
+        assert!(note_to_update(&note).is_none());
+        let list = commands_from(&note).expect("command list");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "compact");
+        assert_eq!(list[0].description, "Summarize this conversation");
+        assert_eq!(list[0].hint, "");
+        assert_eq!(list[1].name, "review");
+        assert_eq!(list[1].hint, "what to review");
+        let text = SessionNotification::new(
+            SessionId::new("s"),
+            SessionUpdate::AgentMessageChunk(agent_client_protocol::v1::schema::ContentChunk::new(
+                agent_client_protocol::v1::schema::ContentBlock::Text(
+                    agent_client_protocol::v1::schema::TextContent::new("hello"),
+                ),
+            )),
+        );
+        assert!(commands_from(&text).is_none());
+        assert!(note_to_update(&text).is_some());
+    }
+
+    #[test]
+    fn a_null_command_input_still_lists_the_command() {
+        let note: SessionNotification = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    {
+                        "name": "compact",
+                        "description": "Compact the conversation",
+                        "input": null
+                    },
+                    {
+                        "name": "review",
+                        "description": "Review the diff",
+                        "input": { "hint": "[path]" }
+                    }
+                ]
+            }
+        }))
+        .expect("command update");
+        let list = commands_from(&note).expect("command list");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "compact");
+        assert_eq!(list[0].hint, "");
+        assert_eq!(list[1].name, "review");
+        assert_eq!(list[1].hint, "[path]");
+    }
 
     #[test]
     fn cursor_login_is_the_only_auth_call() {

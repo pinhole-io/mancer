@@ -102,7 +102,7 @@ pub(super) fn desk(
 }
 
 pub(super) async fn run_desk_call(
-    hub: &Hub,
+    hub: &Arc<Hub>,
     roster: &Arc<Mutex<Roster>>,
     bots: &Arc<BotHost>,
     chief: &Arc<ChiefHost>,
@@ -123,6 +123,7 @@ pub(super) async fn run_desk_call(
                     folder.as_deref(),
                 )
                 .await?;
+                follow_slash_commands(hub, roster, &name, &id);
                 if let Some(seq) = open_seq {
                     if hub.any_turn_busy() {
                         crate::titles::use_saved(&hub.titles, &name, &id, &mut value);
@@ -530,6 +531,7 @@ async fn replace_with_empty(
                     levels: &levels,
                 },
                 lines,
+                Vec::new(),
             ))
             .unwrap_or_else(|_| serde_json::json!({}));
             Ok((view.id, view.preview, view.updated_at, value))
@@ -556,7 +558,7 @@ async fn restore_value_async(
     } else {
         PathBuf::from(&stored.folder)
     };
-    let (id, preview, updated_at, lines) = match brain {
+    let (id, preview, updated_at, lines, commands) = match brain {
         Brain::Acp { handle, .. } => {
             let opened = handle
                 .open_async(Some(&stored.id), &folder)
@@ -578,7 +580,13 @@ async fn restore_value_async(
             } else {
                 opened.updated_at
             };
-            (opened.id, preview, updated_at, lines)
+            (
+                opened.id,
+                preview,
+                updated_at,
+                lines,
+                slash_commands(&opened.commands),
+            )
         }
         Brain::Harn(session) => {
             let view = session
@@ -601,7 +609,7 @@ async fn restore_value_async(
             } else {
                 view.updated_at
             };
-            (view.id, preview, updated_at, lines)
+            (view.id, preview, updated_at, lines, Vec::new())
         }
     };
     let (model, thinking, models, levels) = model_fields_async(brain).await;
@@ -618,6 +626,7 @@ async fn restore_value_async(
             levels: &levels,
         },
         lines.clone(),
+        commands,
     ))
     .unwrap_or_else(|_| serde_json::json!({}));
     Ok((id, preview, updated_at, lines, value))
@@ -645,6 +654,10 @@ fn map_acp_lines(lines: &[mancer_acp::AcpLine]) -> Vec<mancer_protocol::Transcri
 async fn resume_value_async(name: &str, live: &agents::LiveRef) -> serde_json::Value {
     let (model, thinking, models, levels) = model_fields_async(&live.brain).await;
     let (preview, updated_at, lines) = transcript_for_resume(live).await;
+    let commands = match &*live.brain {
+        Brain::Acp { handle, .. } => slash_commands(&handle.commands()),
+        Brain::Harn(_) => Vec::new(),
+    };
     serde_json::to_value(resume_opened(
         ResumeParts {
             name,
@@ -658,6 +671,7 @@ async fn resume_value_async(name: &str, live: &agents::LiveRef) -> serde_json::V
             levels: &levels,
         },
         lines,
+        commands,
     ))
     .unwrap_or_else(|_| serde_json::json!({}))
 }
@@ -717,9 +731,60 @@ struct ResumeParts<'a> {
     levels: &'a [String],
 }
 
+fn follow_slash_commands(hub: &Arc<Hub>, roster: &Mutex<Roster>, name: &str, id: &str) {
+    let brain = {
+        let roster = lock(roster);
+        let Ok((_, brain, _)) = roster.thread_brain(Some(name), id) else {
+            return;
+        };
+        brain
+    };
+    let Brain::Acp {
+        handle,
+        thread_slot,
+    } = &*brain
+    else {
+        return;
+    };
+    let hub = Arc::clone(hub);
+    let name = name.to_string();
+    let thread_slot = Arc::clone(thread_slot);
+    handle.watch_commands(move |commands| {
+        if commands.is_empty() {
+            return;
+        }
+        let id = thread_slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if id.is_empty() {
+            return;
+        }
+        hub.send_event(mancer_protocol::ServerNotice::Commands {
+            source: TurnSource::Agent {
+                agent: name.clone(),
+                thread_id: id,
+            },
+            commands: slash_commands(&commands),
+        });
+    });
+}
+
+fn slash_commands(commands: &[mancer_acp::AcpCommand]) -> Vec<mancer_protocol::SlashCommand> {
+    commands
+        .iter()
+        .map(|command| mancer_protocol::SlashCommand {
+            name: command.name.clone(),
+            description: command.description.clone(),
+            hint: command.hint.clone(),
+        })
+        .collect()
+}
+
 fn resume_opened(
     parts: ResumeParts<'_>,
     lines: Vec<mancer_protocol::TranscriptLine>,
+    commands: Vec<mancer_protocol::SlashCommand>,
 ) -> OpenedThread {
     OpenedThread {
         target: TurnSource::Agent {
@@ -734,6 +799,7 @@ fn resume_opened(
         levels: parts.levels.to_vec(),
         models: parts.models.to_vec(),
         lines,
+        commands,
     }
 }
 
@@ -775,6 +841,7 @@ async fn create_value_async(
                 levels,
                 models,
                 lines: Vec::new(),
+                commands: Vec::new(),
             };
             let val = serde_json::to_value(&thread).unwrap_or_else(|_| serde_json::json!({}));
             Ok((id, String::new(), String::new(), Some(folder_str), val))
@@ -911,6 +978,7 @@ pub(super) fn acp_opened_json(
                 })
             })
             .collect(),
+        commands: slash_commands(&opened.commands),
     };
     serde_json::to_value(&thread).unwrap_or_else(|_| serde_json::json!({}))
 }
@@ -1170,7 +1238,7 @@ pub(super) fn shown_preview(preview: &str) -> String {
 #[cfg(test)]
 mod tests {
     use harn::runtime::{LineKind, ThreadLine};
-    use mancer_protocol::{LineRole, TranscriptLine};
+    use mancer_protocol::{LineRole, SlashCommand, TranscriptLine};
 
     use super::*;
 
@@ -1209,6 +1277,7 @@ mod tests {
                 levels: &levels,
             },
             lines,
+            Vec::new(),
         );
         assert_eq!(opened.title, "New thread");
         assert_eq!(opened.lines.len(), 4);
@@ -1244,11 +1313,18 @@ mod tests {
                     text: "Hello.".to_string(),
                 },
             ],
+            vec![SlashCommand {
+                name: "compact".to_string(),
+                description: "Summarize this conversation".to_string(),
+                hint: String::new(),
+            }],
         );
         assert_eq!(opened.title, "A Friendly Hello");
         assert_eq!(opened.target.thread_id(), "thread-1");
         assert_eq!(opened.lines.len(), 2);
         assert_eq!(opened.lines[1].text, "Hello.");
         assert_eq!(opened.folder.as_deref(), Some("/tmp/project"));
+        assert_eq!(opened.commands.len(), 1);
+        assert_eq!(opened.commands[0].name, "compact");
     }
 }

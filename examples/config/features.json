@@ -1,6 +1,6 @@
 {
-  "services": true,
-  "reviews": true,
-  "jobs": true,
-  "bots": true
+  "services": false,
+  "reviews": false,
+  "jobs": false,
+  "bots": false
 }

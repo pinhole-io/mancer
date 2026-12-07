@@ -4,8 +4,8 @@ use base64::Engine;
 use gpui::{Context, SharedString};
 use mancer_protocol::{
     BotId, BotPresence, BotSummary, Decision, LineRole, LiveViewOpened, MemoryMarker, OpenTarget,
-    OpenedThread, PermissionRequest, RequestId, ServerNotice, ServiceStatus, ThreadRow, TurnSource,
-    valid_host_folder,
+    OpenedThread, PermissionRequest, RequestId, ServerNotice, ServiceStatus, SlashCommand,
+    ThreadRow, TurnSource, valid_host_folder,
 };
 
 use crate::session::{Link, Loaded, Note};
@@ -135,6 +135,7 @@ impl Desk {
                         && self.path_query.as_deref() == Some(query.as_str())
                     {
                         self.paths = paths;
+                        self.clamp_suggestion();
                     }
                 }
                 Note::CallFailed(message) => self.fail_call(message),
@@ -364,7 +365,19 @@ impl Desk {
                         .update(cx, |terminal, cx| terminal.mark_exit(code, cx));
                 }
             }
+            ServerNotice::Commands { source, commands } => {
+                self.store_commands(&source, commands);
+                cx.notify();
+            }
         }
+    }
+
+    fn store_commands(&mut self, target: &TurnSource, commands: Vec<SlashCommand>) {
+        if commands.is_empty() {
+            self.commands.entry(target.clone()).or_default();
+            return;
+        }
+        self.commands.insert(target.clone(), commands);
     }
 
     fn turn_router(&mut self) -> TurnRouter<'_> {
@@ -539,6 +552,7 @@ impl Desk {
         let quiet = self.quiet_delete.as_ref() == Some(&target);
         self.thread.threads.retain(|row| row.target != target);
         self.thread.seen.remove(&target);
+        self.commands.remove(&target);
         if quiet {
             self.quiet_delete = None;
         }
@@ -562,6 +576,7 @@ impl Desk {
     pub(super) fn cleared(&mut self, previous: TurnSource, opened: OpenedThread) {
         self.runs.remove(&previous);
         self.thread.seen.remove(&previous);
+        self.commands.remove(&previous);
         self.thread.threads.retain(|row| row.target != previous);
         self.queued = None;
         self.lines.clear();
@@ -579,6 +594,7 @@ impl Desk {
         let retire = self.retire.take();
         let previous = self.thread.target.clone();
         let target = opened.target.clone();
+        self.store_commands(&target, opened.commands.clone());
         self.thread.target = Some(target.clone());
         self.thread.pending_target = Some(OpenTarget::from(target.clone()));
         self.thread.chosen = true;
@@ -643,6 +659,7 @@ impl Desk {
         let retire = self.retire.take();
         self.start_error.clear();
         let target = opened.target.clone();
+        self.store_commands(&target, opened.commands.clone());
         let pending = self.thread.target.is_none() || self.thread.target.as_ref() == Some(&target);
         let keep_title = pending && real_title(&self.preview) && !real_title(&opened.title);
         self.thread.target = Some(target.clone());

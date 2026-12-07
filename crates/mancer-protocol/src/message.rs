@@ -544,6 +544,16 @@ pub struct TranscriptLine {
     pub text: String,
 }
 
+/// One slash command advertised by an ACP agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: String,
+    /// Placeholder for the text after the command name. Empty when the agent sent none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hint: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenedThread {
     pub target: TurnSource,
@@ -560,6 +570,9 @@ pub struct OpenedThread {
     #[serde(default)]
     pub models: Vec<String>,
     pub lines: Vec<TranscriptLine>,
+    /// Slash commands from the ACP agent. Empty for the chief, a bot, and HTTP Harn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<SlashCommand>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -854,6 +867,11 @@ pub enum ServerNotice {
     TerminalExit {
         terminal_id: String,
         code: i32,
+    },
+    /// Slash commands for one thread. A later event replaces the list.
+    Commands {
+        source: TurnSource,
+        commands: Vec<SlashCommand>,
     },
     /// Lua files that failed to load. An empty list clears the warning.
     LuaConfig {

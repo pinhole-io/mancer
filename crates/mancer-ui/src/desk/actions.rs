@@ -1,6 +1,6 @@
 //! Desk actions for prompts, menus, targets, and side lists.
 
-use gpui::{AppContext as _, Context, Entity, Focusable as _, Window};
+use gpui::{AppContext as _, Context, Entity, Focusable as _, ScrollHandle, Window};
 use gpui_kit::component::combobox::ComboboxState;
 use gpui_kit::component::diff::DiffState;
 use gpui_kit::component::input::{InlineToken, InputState, TextareaState};
@@ -11,7 +11,7 @@ use mancer_protocol::{
     ThreadRow, TurnSource, valid_host_folder, valid_job_target,
 };
 
-use crate::mention::active_mention;
+use crate::mention::{active_mention, active_slash, command_matches, step_index};
 use crate::session::Link;
 use crate::workspace::{CodeEditor, FileTree, TerminalView};
 
@@ -243,6 +243,15 @@ impl Desk {
             trace_open: false,
             path_query: None,
             mention: None,
+            slash: None,
+            suggest_index: 0,
+            suggest_rows: 0,
+            suggest_shift: 0.0,
+            suggest_motion: String::new(),
+            suggest_at: std::time::Instant::now(),
+            suggest_dismissed: None,
+            suggest_scroll: ScrollHandle::new(),
+            commands: HashMap::new(),
             lines: Vec::new(),
             lua_issues: Vec::new(),
             tools: ToolFace::new(),
@@ -455,6 +464,9 @@ impl Desk {
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
         self.mention = None;
+        self.slash = None;
+        self.suggest_index = 0;
+        self.suggest_dismissed = None;
         self.path_query = None;
         self.paths.clear();
         self.lines.push(Entry::User(text.clone()));
@@ -569,7 +581,27 @@ impl Desk {
     }
 
     pub(super) fn on_draft(&mut self, text: &str, cursor: usize, cx: &mut Context<Self>) {
-        let mention = active_mention(text, cursor);
+        let slash = active_slash(text, cursor);
+        let mention = if slash.is_some() {
+            None
+        } else {
+            active_mention(text, cursor)
+        };
+        let next = slash.clone().or(mention.clone());
+        if self.suggest_dismissed.is_some() && self.suggest_dismissed == next {
+            self.slash = None;
+            self.mention = None;
+            cx.notify();
+            return;
+        }
+        self.suggest_dismissed = None;
+        let prev = self.slash.clone().or(self.mention.clone());
+        let prev_key = prev.as_ref().map(|item| (item.start, item.query.clone()));
+        let next_key = next.as_ref().map(|item| (item.start, item.query.clone()));
+        if prev_key != next_key {
+            self.suggest_index = 0;
+        }
+        self.slash = slash;
         let query = mention.as_ref().map(|item| item.query.clone());
         self.mention = mention;
         if query == self.path_query {
@@ -608,10 +640,144 @@ impl Desk {
         self.send_prompt(text, window, cx);
     }
 
+    pub(super) fn on_suggest_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.composer.read(cx).focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        if self.suggestion_count() == 0 {
+            return false;
+        }
+        match key {
+            "up" => {
+                self.step_suggestion(-1);
+                cx.notify();
+                true
+            }
+            "down" => {
+                self.step_suggestion(1);
+                cx.notify();
+                true
+            }
+            "enter" => {
+                self.accept_suggestion(window, cx);
+                true
+            }
+            "escape" => {
+                self.dismiss_suggestion(cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn hover_suggestion(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.suggest_index == index {
+            return;
+        }
+        self.suggest_index = index;
+        cx.notify();
+    }
+
+    fn step_suggestion(&mut self, delta: isize) {
+        let count = self.suggestion_count();
+        self.suggest_index = step_index(self.suggest_index, count, delta);
+    }
+
+    fn accept_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clamp_suggestion();
+        if self.slash.is_some() {
+            let Some(name) = self
+                .filtered_commands()
+                .get(self.suggest_index)
+                .map(|command| command.name.clone())
+            else {
+                return;
+            };
+            self.pick_command(name, window, cx);
+            return;
+        }
+        if self.mention.is_some() {
+            let Some(path) = self.paths.get(self.suggest_index).cloned() else {
+                return;
+            };
+            self.pick_path(path, window, cx);
+        }
+    }
+
+    fn dismiss_suggestion(&mut self, cx: &mut Context<Self>) {
+        self.suggest_dismissed = self.slash.clone().or(self.mention.clone());
+        self.slash = None;
+        self.mention = None;
+        self.suggest_index = 0;
+        cx.notify();
+    }
+
+    pub(super) fn clamp_suggestion(&mut self) {
+        let count = self.suggestion_count();
+        if self.suggest_index >= count {
+            self.suggest_index = count.saturating_sub(1);
+        }
+    }
+
+    pub(super) fn suggestion_count(&self) -> usize {
+        if self.slash.is_some() {
+            self.filtered_commands().len()
+        } else if self.mention.is_some() {
+            self.paths.len()
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn filtered_commands(&self) -> Vec<mancer_protocol::SlashCommand> {
+        let Some(query) = self.slash.as_ref().map(|item| item.query.as_str()) else {
+            return Vec::new();
+        };
+        let Some(stored) = self
+            .thread
+            .target
+            .as_ref()
+            .and_then(|target| self.commands.get(target))
+        else {
+            return Vec::new();
+        };
+        stored
+            .iter()
+            .filter(|command| command_matches(&command.name, query))
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn pick_command(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slash) = self.slash.take() else {
+            return;
+        };
+        self.suggest_index = 0;
+        self.suggest_dismissed = None;
+        self.composer.update(cx, |composer, cx| {
+            let token = InlineToken::new(name.clone(), format!("/{name}"));
+            let _ = composer.replace_range_with_token(slash.start..slash.end, token, window, cx);
+            composer.insert(" ", window, cx);
+            composer.focus(window, cx);
+        });
+    }
+
     pub(super) fn pick_path(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mention) = self.mention.take() else {
             return;
         };
+        self.suggest_index = 0;
+        self.suggest_dismissed = None;
         self.path_query = None;
         self.paths.clear();
         self.composer.update(cx, |composer, cx| {
@@ -923,7 +1089,12 @@ impl Desk {
     }
 
     pub(super) fn new_chat_choices(&self) -> Vec<NewChatChoice> {
-        build_new_chat_choices(&self.roster, &self.bots)
+        let bots = if self.features.bots {
+            self.bots.as_slice()
+        } else {
+            &[]
+        };
+        build_new_chat_choices(&self.roster, bots)
     }
 
     pub(super) fn refresh_models_if_needed(&self) {
@@ -1100,7 +1271,12 @@ impl Desk {
                 .update(cx, |s, cx| s.set_time(time, window, cx));
         }
 
-        let target_items = with_current(job_target_choices(&self.roster, &self.bots), &agent);
+        let job_bots = if self.features.bots {
+            self.bots.as_slice()
+        } else {
+            &[]
+        };
+        let target_items = with_current(job_target_choices(&self.roster, job_bots), &agent);
         let every_items = with_current(every_choices(), &clock.every);
         let rate_items = with_current(rate_choices(), &rate);
         let kind_str = kind_value(clock.kind).to_string();

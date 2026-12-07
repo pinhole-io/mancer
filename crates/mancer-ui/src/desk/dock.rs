@@ -1520,6 +1520,7 @@ impl Render for ThreadsPanel {
                     approvals: &desk.approvals,
                     takeovers: &desk.takeovers,
                     phase: desk.phase,
+                    show_bots: desk.features.bots,
                 },
                 desk.search.clone(),
                 &choices,

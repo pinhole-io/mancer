@@ -549,6 +549,7 @@ impl BotHost {
             levels: list.levels,
             models: list.models,
             lines,
+            commands: Vec::new(),
         })
     }
 

@@ -1,6 +1,8 @@
 //! Thread header and the composer chrome.
 
-use gpui::{Anchor, Context, Div, Entity, Focusable as _, SharedString, div, prelude::*, px};
+use gpui::{
+    Anchor, Context, Div, Entity, Focusable as _, ScrollHandle, SharedString, div, prelude::*, px,
+};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -14,7 +16,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable, Sizable as _, StyledExt as _,
     h_flex,
 };
-use mancer_protocol::{OpenTarget, TurnSource};
+use mancer_protocol::{OpenTarget, SlashCommand, TurnSource};
 
 use super::settings::Pane;
 use super::*;
@@ -254,6 +256,12 @@ pub(super) struct PanelState {
     pub(super) focused: bool,
     pub(super) show_mentions: bool,
     pub(super) paths: Vec<String>,
+    pub(super) show_commands: bool,
+    pub(super) commands: Vec<SlashCommand>,
+    pub(super) suggest_index: usize,
+    /// Extra pixels above the composer while a height change eases in.
+    pub(super) suggest_lift: f32,
+    pub(super) suggest_scroll: ScrollHandle,
 }
 
 pub(super) fn input_panel(
@@ -274,6 +282,11 @@ pub(super) fn input_panel(
         focused,
         show_mentions,
         paths,
+        show_commands,
+        commands,
+        suggest_index,
+        suggest_lift,
+        suggest_scroll,
     } = state;
 
     let left_tools = h_flex()
@@ -399,20 +412,103 @@ pub(super) fn input_panel(
         .child(left_tools)
         .child(right_tools);
 
+    // The list opens over the composer. Keep the caret there, or the next key
+    // goes to the popup and the user cannot type or move the highlight.
+    let composer_focus = composer.read(cx).focus_handle(cx);
+    let desk_for_commands = cx.entity();
+    let command_scroll = suggest_scroll.clone();
+    if show_commands {
+        command_scroll.scroll_to_item(suggest_index);
+    }
+    let command_anchor = Popover::new("command-suggestions")
+        .anchor(Anchor::BottomLeft)
+        .open(show_commands)
+        .overlay_closable(false)
+        .offset(px(6. + suggest_lift))
+        .track_focus(&composer_focus)
+        .trigger(MentionAnchor)
+        .content(move |_, _, _| {
+            let desk = desk_for_commands.clone();
+            let commands = commands.clone();
+            let scroll = command_scroll.clone();
+            div()
+                .id("command-suggestions-list")
+                .w(px(360.))
+                .max_h(px(240.))
+                .overflow_y_scroll()
+                .when(show_commands, |list| list.track_scroll(&scroll))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(
+                    commands
+                        .into_iter()
+                        .enumerate()
+                        .map(move |(index, command)| {
+                            let desk = desk.clone();
+                            let name = command.name.clone();
+                            let description: SharedString = command.description.into();
+                            let item_id: SharedString = format!("command-{index}").into();
+                            let label: SharedString = format!("/{name}").into();
+                            let show_description = !description.is_empty();
+                            let picked_index = index;
+                            let hover = desk.clone();
+                            ListItem::new(item_id)
+                                .selected(index == suggest_index)
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(div().text_xs().truncate().child(label))
+                                        .when(show_description, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .truncate()
+                                                    .opacity(0.7)
+                                                    .child(description),
+                                            )
+                                        }),
+                                )
+                                .on_mouse_enter(move |_, _, cx| {
+                                    hover.update(cx, |desk, cx| {
+                                        desk.hover_suggestion(picked_index, cx);
+                                    });
+                                })
+                                .on_click(move |_, window, cx| {
+                                    let picked = name.clone();
+                                    desk.update(cx, |desk, cx| {
+                                        desk.pick_command(picked, window, cx);
+                                        cx.notify();
+                                    });
+                                })
+                        }),
+                )
+        });
+
     let desk_for_mentions = cx.entity();
+    let mention_scroll = suggest_scroll.clone();
+    if show_mentions {
+        mention_scroll.scroll_to_item(suggest_index);
+    }
     let mention_anchor = Popover::new("mention-suggestions")
         .anchor(Anchor::BottomLeft)
         .open(show_mentions)
         .overlay_closable(false)
+        .offset(px(6. + suggest_lift))
+        .track_focus(&composer_focus)
         .trigger(MentionAnchor)
         .content(move |_, _, _| {
             let desk = desk_for_mentions.clone();
             let paths = paths.clone();
+            let scroll = mention_scroll.clone();
             div()
                 .id("mention-suggestions-list")
                 .w(px(360.))
                 .max_h(px(200.))
                 .overflow_y_scroll()
+                .when(show_mentions, |list| list.track_scroll(&scroll))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
@@ -420,8 +516,16 @@ pub(super) fn input_panel(
                     let desk = desk.clone();
                     let label: SharedString = path.clone().into();
                     let item_id: SharedString = format!("mention-path-{index}").into();
+                    let picked_index = index;
+                    let hover = desk.clone();
                     ListItem::new(item_id)
+                        .selected(index == suggest_index)
                         .child(div().text_xs().truncate().child(label))
+                        .on_mouse_enter(move |_, _, cx| {
+                            hover.update(cx, |desk, cx| {
+                                desk.hover_suggestion(picked_index, cx);
+                            });
+                        })
                         .on_click(move |_, window, cx| {
                             let picked = path.clone();
                             desk.update(cx, |desk, cx| {
@@ -460,6 +564,7 @@ pub(super) fn input_panel(
         thread_column()
             .flex()
             .flex_col()
+            .child(command_anchor)
             .child(mention_anchor)
             .child(card),
     )

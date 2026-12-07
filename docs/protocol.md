@@ -90,11 +90,16 @@ Result:
   "thinking": "none",
   "levels": ["none", "low", "medium", "high"],
   "models": ["..."],
-  "lines": [ { "role": "user", "text": "..." } ]
+  "lines": [ { "role": "user", "text": "..." } ],
+  "commands": [
+    { "name": "compact", "description": "Summarize this conversation", "hint": "" }
+  ]
 }
 ```
 
 `role` is `user`, `assistant`, `thinking`, or `tool`. `folder` is `null` when the target has no host directory.
+
+`commands` lists the slash commands the ACP agent advertised. Each command has `name`, `description`, and an optional `hint`. A missing `commands` field is an empty list. The chief, a bot, and an embedded Harn session send an empty list.
 
 ### `session/threads`
 
@@ -1018,6 +1023,7 @@ Each notification carries a `type` tag in `params`.
 | `review` | `id` |
 | `terminal_output` | `terminal_id`, `data` (base64 bytes) |
 | `terminal_exit` | `terminal_id`, `code` |
+| `commands` | `source` (`TurnSource`), `commands` (slash commands for that thread) |
 
 ## Errors
 

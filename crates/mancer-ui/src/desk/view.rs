@@ -77,7 +77,9 @@ impl Desk {
             ));
         }
 
-        if let Some(bot_id) = &active_bot {
+        if self.features.bots
+            && let Some(bot_id) = &active_bot
+        {
             let bot_summary = self.bots.iter().find(|bot| &bot.config.id == bot_id);
             let running_turn = self
                 .runs
@@ -161,12 +163,15 @@ impl Desk {
                 background_approvals.push(request.clone());
             }
         }
-        let background_takeovers: Vec<TakeoverState> = self
-            .takeovers
-            .values()
-            .filter(|takeover| active_bot.as_ref() != Some(&takeover.bot_id))
-            .cloned()
-            .collect();
+        let background_takeovers: Vec<TakeoverState> = if self.features.bots {
+            self.takeovers
+                .values()
+                .filter(|takeover| active_bot.as_ref() != Some(&takeover.bot_id))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         if !background_approvals.is_empty() || !background_takeovers.is_empty() {
             let bots_snap = self.bots.clone();
@@ -197,6 +202,28 @@ impl Desk {
         } else {
             Vec::new()
         };
+        let commands = self.filtered_commands();
+        let show_commands = !commands.is_empty();
+        let suggest_count = if show_commands {
+            commands.len()
+        } else if show_mentions {
+            paths.len()
+        } else {
+            0
+        };
+        let suggest_index = if suggest_count == 0 {
+            0
+        } else {
+            self.suggest_index.min(suggest_count - 1)
+        };
+        let motion_key = if show_commands {
+            format!("c:{suggest_count}")
+        } else if show_mentions {
+            format!("m:{suggest_count}")
+        } else {
+            String::new()
+        };
+        let suggest_lift = self.suggestion_lift(suggest_count, &motion_key, window);
         let folder_chip: Option<SharedString> = if let Some(folder) = self.active_folder() {
             Some(folder_label(folder).into())
         } else if can_pick_folder {
@@ -222,12 +249,70 @@ impl Desk {
                     focused,
                     show_mentions,
                     paths,
+                    show_commands,
+                    commands,
+                    suggest_index,
+                    suggest_lift,
+                    suggest_scroll: self.suggest_scroll.clone(),
                 },
             ));
         }
 
         main.into_any_element()
     }
+}
+
+impl Desk {
+    /// The extra gap that eases a list-height change.
+    ///
+    /// The popup is pinned above the composer. A shorter list would snap
+    /// downward. This gap starts at that distance and settles to zero.
+    fn suggestion_lift(&mut self, count: usize, key: &str, window: &Window) -> f32 {
+        if count == 0 {
+            self.suggest_rows = 0;
+            self.suggest_motion.clear();
+            return 0.0;
+        }
+        if key != self.suggest_motion {
+            let old_h = suggestion_height(&self.suggest_scroll);
+            let old_n = self.suggest_rows;
+            self.suggest_shift = if old_n == 0 || old_h <= 1.0 {
+                -12.0
+            } else {
+                let new_h = (old_h * count as f32 / old_n as f32).min(240.0);
+                (old_h.min(240.0) - new_h).clamp(-160.0, 160.0)
+            };
+            self.suggest_rows = count;
+            self.suggest_motion = key.to_string();
+            self.suggest_at = std::time::Instant::now();
+        }
+        let t = ease_out_cubic(self.suggest_at.elapsed().as_secs_f32() / 0.16);
+        if t < 1.0 {
+            window.request_animation_frame();
+        }
+        self.suggest_shift * (1.0 - t)
+    }
+}
+
+fn suggestion_height(scroll: &gpui::ScrollHandle) -> f32 {
+    let mut total = 0.0;
+    let mut index = 0;
+    while let Some(bounds) = scroll.bounds_for_item(index) {
+        total += f32::from(bounds.size.height);
+        index += 1;
+        if index > 64 {
+            break;
+        }
+    }
+    if index > 1 {
+        total += (index - 1) as f32 * 2.0;
+    }
+    total
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
 }
 
 fn model_chip_label(opening: bool, model: &str) -> SharedString {

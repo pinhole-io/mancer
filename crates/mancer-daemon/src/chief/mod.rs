@@ -229,6 +229,7 @@ impl ChiefHost {
             levels: list.levels,
             models: list.models,
             lines: opened_lines,
+            commands: Vec::new(),
         }
     }
 

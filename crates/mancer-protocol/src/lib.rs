@@ -38,11 +38,10 @@ pub use message::{
     MAX_AGENT_ARGS, MAX_AGENTS, MAX_FS_BYTES, MAX_FS_PATH, MAX_HOST_FOLDER, MAX_TERMINAL_COLS,
     MAX_TERMINAL_ROWS, MAX_TERMINAL_WRITE, METHOD_APPROVAL_LIST, METHOD_BOT_DELETE,
     METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER,
-    METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
-    METHOD_CLEAR, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_FEATURES_GET,
-    METHOD_FEATURES_SET,
-    METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_BRANCHES, METHOD_GIT_CHECKOUT,
-    METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_FETCH,
+    METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CLEAR, METHOD_CONFIG_GET,
+    METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_FEATURES_GET,
+    METHOD_FEATURES_SET, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_BRANCHES,
+    METHOD_GIT_CHECKOUT, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_FETCH,
     METHOD_GIT_GENERATE_COMMIT_MESSAGE, METHOD_GIT_GRAPH, METHOD_GIT_PULL, METHOD_GIT_PUSH,
     METHOD_GIT_REPOS, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_SYNC, METHOD_GIT_UNSTAGE,
     METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN,
@@ -54,7 +53,7 @@ pub use message::{
     METHOD_THREADS, MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS, MemoryMarker, ModelList, OpenTarget,
     OpenedThread, PathList, PermissionRequest, RequestId, RequestSource, ReviewDiff, ReviewList,
     ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId, SessionStarted,
-    TerminalOpened, ThreadList, ThreadRow, ToolKind, TranscriptLine, TurnSource,
+    SlashCommand, TerminalOpened, ThreadList, ThreadRow, ToolKind, TranscriptLine, TurnSource,
     agent_name_from_program, valid_agent_name, valid_agent_word, valid_bot_id, valid_host_folder,
     valid_job_target, valid_terminal_grid, valid_terminal_id, valid_thread_id,
     valid_workspace_path,
@@ -320,5 +319,12 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn an_opened_thread_without_commands_decodes_empty() {
+        let raw = r#"{"target":{"kind":"agent","agent":"harn","thread_id":"t-1"},"model":"m","thinking":"none","lines":[]}"#;
+        let opened: OpenedThread = serde_json::from_str(raw).expect("opened thread");
+        assert!(opened.commands.is_empty());
     }
 }

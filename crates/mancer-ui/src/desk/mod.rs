@@ -18,8 +18,9 @@ mod view;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use gpui::ScrollHandle;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::combobox::{ComboboxEvent, ComboboxState};
 use gpui_kit::component::diff::DiffState;
@@ -36,7 +37,7 @@ use gpui_kit::{
 };
 use mancer_protocol::{
     AgentConfig, BotId, BotSummary, FeatureFlags, JobRun, JobStatus, LiveViewOpened, OpenTarget,
-    PermissionRequest, RequestId, ReviewRow, ServiceStatus, ThreadRow, TurnSource,
+    PermissionRequest, RequestId, ReviewRow, ServiceStatus, SlashCommand, ThreadRow, TurnSource,
     default_socket_path,
 };
 
@@ -369,6 +370,20 @@ pub(super) struct Desk {
     trace_open: bool,
     path_query: Option<String>,
     mention: Option<Mention>,
+    slash: Option<Mention>,
+    /// The row the arrow keys highlight in the open `/` or `@` list.
+    suggest_index: usize,
+    /// Row count from the previous list, used to ease the next height change.
+    suggest_rows: usize,
+    /// How far the list moved, in pixels. Positive means it got shorter.
+    suggest_shift: f32,
+    /// The list signature that started `suggest_shift`.
+    suggest_motion: String,
+    suggest_at: Instant,
+    /// The token hidden by Escape. The list stays closed until that token changes.
+    suggest_dismissed: Option<Mention>,
+    suggest_scroll: ScrollHandle,
+    commands: HashMap<TurnSource, Vec<SlashCommand>>,
     lines: Vec<Entry>,
     lua_issues: Vec<String>,
     tools: ToolFace,
@@ -469,6 +484,7 @@ pub(crate) fn launch() {
             })
             .detach();
             let _ = root_window.update(cx, |_, window, cx| {
+                bind_suggestion_keys(&desk, cx);
                 desk.update(cx, |desk, cx| {
                     let focus = desk.composer.focus_handle(cx);
                     focus.focus(window, cx);
@@ -717,6 +733,24 @@ pub(crate) fn launch() {
             .detach();
             cx.activate(true);
         });
+}
+
+fn bind_suggestion_keys(desk: &Entity<Desk>, cx: &mut App) {
+    let desk = desk.clone();
+    cx.intercept_keystrokes(move |event, window, cx| {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if !matches!(key, "up" | "down" | "enter" | "escape") {
+            return;
+        }
+        let handled = desk.update(cx, |desk, cx| desk.on_suggest_key(key, window, cx));
+        if handled {
+            cx.stop_propagation();
+        }
+    })
+    .detach();
 }
 
 pub(crate) fn app_key_bindings(cx: &gpui::App) -> Vec<KeyBinding> {
