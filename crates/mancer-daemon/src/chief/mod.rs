@@ -100,6 +100,8 @@ struct ChiefThreadState {
     folder: Option<String>,
     lines: Vec<TranscriptLine>,
     transcript: Vec<ChatMessage>,
+    /// Engineering loop. This is not one of `lines`.
+    loop_state: Option<Value>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -185,6 +187,7 @@ impl ChiefHost {
                     folder: default_folder,
                     lines: Vec::new(),
                     transcript: Vec::new(),
+                    loop_state: None,
                 });
             if tid == CHIEF_DEFAULT_THREAD {
                 entry.title = "Chief".to_string();
@@ -332,7 +335,7 @@ impl ChiefHost {
         unattended: bool,
         cancel: CancellationToken,
     ) -> Result<String, String> {
-        let (prior_transcript, saved_model, saved_thinking, resolved_folder) = {
+        let (prior_transcript, prior_loop, saved_model, saved_thinking, resolved_folder) = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let entry = guard
                 .threads
@@ -344,6 +347,7 @@ impl ChiefHost {
                     folder: Some(self.project.display().to_string()),
                     lines: Vec::new(),
                     transcript: Vec::new(),
+                    loop_state: None,
                 });
             let folder = folder_override
                 .map(Path::to_path_buf)
@@ -351,6 +355,7 @@ impl ChiefHost {
                 .unwrap_or_else(|| self.project.clone());
             (
                 entry.transcript.clone(),
+                entry.loop_state.clone(),
                 guard.model.clone(),
                 guard.thinking.clone(),
                 folder,
@@ -463,6 +468,7 @@ impl ChiefHost {
                 thinking: &thinking,
                 temperature: None,
                 steering: None,
+                loop_state: prior_loop,
             },
             |piece| match piece {
                 StreamPiece::Text(delta) => {
@@ -530,6 +536,7 @@ impl ChiefHost {
             if let Some(entry) = guard.threads.get_mut(thread_id) {
                 entry.lines.extend(new_lines);
                 entry.transcript = outcome.transcript;
+                entry.loop_state = Some(outcome.loop_state);
                 entry.updated_at = utc_stamp();
                 if thread_id != CHIEF_DEFAULT_THREAD
                     && entry.title == "Chief"
@@ -641,6 +648,7 @@ fn load_state(path: &Path) -> PersistedChiefState {
                     folder,
                     lines,
                     transcript,
+                    loop_state: item.get("loop").filter(|value| value.is_object()).cloned(),
                 },
             );
         }
@@ -664,6 +672,7 @@ fn save_state(path: &Path, state: &PersistedChiefState) {
                 "folder": entry.folder,
                 "lines": entry.lines,
                 "transcript": entry.transcript,
+                "loop": entry.loop_state,
             })
         })
         .collect();
