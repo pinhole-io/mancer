@@ -937,6 +937,7 @@ fn fail_turn(
     reply_tx: &mut Option<oneshot::Sender<Result<TurnReply, String>>>,
     message: &str,
 ) {
+    crate::log_line(&format!("turn failed: {message}"));
     if let Some(tx) = reply_tx.take() {
         let _ = tx.send(Err(message.to_string()));
     }

@@ -31,6 +31,17 @@ use thiserror::Error;
 
 use server::serve;
 
+/// Print one daemon line when `RUST_LOG` is set. An empty value stays quiet.
+pub(crate) fn log_line(message: &str) {
+    let Ok(raw) = std::env::var("RUST_LOG") else {
+        return;
+    };
+    if raw.trim().is_empty() {
+        return;
+    }
+    eprintln!("mancerd: {message}");
+}
+
 #[derive(Debug, Error)]
 pub enum DaemonError {
     #[error("{0}")]

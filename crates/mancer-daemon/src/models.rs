@@ -166,7 +166,7 @@ pub(crate) fn assemble_model_list(
     configured_thinking: Option<&str>,
 ) -> ModelList {
     let (default_model, default_thinking) = default_model_and_thinking();
-    let explicit_model = trimmed(configured_model).map(str::to_string);
+    let explicit_model = trimmed(configured_model).map(|model| qualify_saved_model(model, &models));
     let current = match explicit_model {
         Some(model) => model,
         None => {
@@ -195,6 +195,20 @@ pub(crate) fn assemble_model_list(
         levels,
         catalog_levels,
     }
+}
+
+/// A saved OpenAI id from an older catalog is `gpt-6-luna`. Match `openai:gpt-6-luna`.
+fn qualify_saved_model(model: &str, models: &[String]) -> String {
+    if models.iter().any(|id| id == model) {
+        return model.to_string();
+    }
+    if !model.contains(':') {
+        let prefixed = format!("openai:{model}");
+        if models.iter().any(|id| id == &prefixed) {
+            return prefixed;
+        }
+    }
+    model.to_string()
 }
 
 fn trimmed(value: Option<&str>) -> Option<&str> {
@@ -254,6 +268,17 @@ mod tests {
                 .map(Vec::as_slice),
             Some(thinking_levels("openai:gpt-6-luna").as_slice())
         );
+    }
+
+    #[test]
+    fn bare_openai_saved_model_uses_the_prefixed_catalog_id() {
+        let list = assemble_model_list(
+            vec!["openai:gpt-6-luna".to_string(), "openai:gpt-4o".to_string()],
+            Some("gpt-6-luna"),
+            None,
+        );
+        assert_eq!(list.current, "openai:gpt-6-luna");
+        assert_eq!(list.models.len(), 2);
     }
 
     #[tokio::test]

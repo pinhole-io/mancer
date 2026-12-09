@@ -28,6 +28,13 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--clean-env") {
         mancer_daemon::exec_clean_agent_env();
     }
+    // `RUST_LOG=harn=info` is the switch. An unset variable stays quiet.
+    if std::env::var("RUST_LOG")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        harn::init_tracing(false);
+    }
     let cli = Cli::parse();
     let project = match cli.project {
         Some(path) => path,

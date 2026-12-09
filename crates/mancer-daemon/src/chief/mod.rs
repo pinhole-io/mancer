@@ -443,7 +443,11 @@ impl ChiefHost {
         }];
         let stream_hub = Arc::clone(&self.hub);
         let stream_source = source.clone();
+        let mut streamed_answer = false;
 
+        crate::log_line(&format!(
+            "chief turn started model={model} thinking={thinking}"
+        ));
         let outcome = AgentRunner::run(
             &self.completer,
             TurnInput {
@@ -474,6 +478,7 @@ impl ChiefHost {
             |piece| match piece {
                 StreamPiece::Text(delta) => {
                     if !delta.is_empty() {
+                        streamed_answer = true;
                         stream_hub.send_event(ServerNotice::Assistant {
                             source: stream_source.clone(),
                             text: delta.chars().take(8_000).collect(),
@@ -526,6 +531,13 @@ impl ChiefHost {
             TurnError::Prompt(reason) => reason.to_string(),
             TurnError::Failed(reason) => reason,
         })?;
+        crate::log_line("chief turn finished");
+        if !streamed_answer && !outcome.reply.is_empty() {
+            self.hub.send_event(ServerNotice::Assistant {
+                source: source.clone(),
+                text: outcome.reply.chars().take(8_000).collect(),
+            });
+        }
 
         new_lines.push(TranscriptLine {
             role: LineRole::Assistant,
