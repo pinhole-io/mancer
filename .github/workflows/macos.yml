@@ -41,7 +41,11 @@ jobs:
         run: |
           set -euo pipefail
           parent="$(dirname "$GITHUB_WORKSPACE")"
+          # Checkout stores a token that can read only this repo.
+          # A sibling fetch must not send that token.
+          git config --global --unset-all "http.https://github.com/.extraheader" || true
           fetch() {
+            echo "fetch $1 $2"
             name="$1"
             sha="$2"
             dest="${parent}/${name}"
@@ -49,7 +53,7 @@ jobs:
             mkdir -p "${dest}"
             git -C "${dest}" init -q -b main
             git -C "${dest}" remote add origin "https://github.com/pinhole-io/${name}.git"
-            GIT_TERMINAL_PROMPT=0 git -C "${dest}" fetch --depth 1 origin "${sha}"
+            GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C "${dest}" fetch --depth 1 origin "${sha}"
             git -C "${dest}" checkout --detach FETCH_HEAD
           }
           # These commits match the path crates used by this tree.
