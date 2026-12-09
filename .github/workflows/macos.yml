@@ -33,8 +33,6 @@ jobs:
     env:
       CARGO_TERM_COLOR: never
       MACOSX_DEPLOYMENT_TARGET: "11.0"
-      # Reads the private coven repo. The default token can read only mancer.
-      SIBLING_REPO_TOKEN: ${{ secrets.SIBLING_REPO_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -55,14 +53,6 @@ jobs:
             mkdir -p "${dest}"
             git -C "${dest}" init -q -b main
             git -C "${dest}" remote add origin "https://github.com/pinhole-io/${name}.git"
-            if [ "${name}" = "coven" ]; then
-              if [ -z "${SIBLING_REPO_TOKEN:-}" ]; then
-                echo "coven is private. Add a SIBLING_REPO_TOKEN secret that can read pinhole-io/coven."
-                exit 1
-              fi
-              basic=$(printf 'x-access-token:%s' "${SIBLING_REPO_TOKEN}" | base64 | tr -d '\n')
-              git -C "${dest}" config http.extraheader "AUTHORIZATION: basic ${basic}"
-            fi
             GIT_TERMINAL_PROMPT=0 git -c credential.helper= -C "${dest}" fetch --depth 1 origin "${sha}"
             git -C "${dest}" checkout --detach FETCH_HEAD
           }
