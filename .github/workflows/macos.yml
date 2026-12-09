@@ -33,6 +33,8 @@ jobs:
     env:
       CARGO_TERM_COLOR: never
       MACOSX_DEPLOYMENT_TARGET: "11.0"
+      # playwright-rs 0.10 reads this while compiling. Its driver zip returns 404.
+      PLAYWRIGHT_DRIVER_VERSION: "1.58.2"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -70,6 +72,15 @@ jobs:
           fetch superglue 4b0a0504c564c1cc4c745128e266fbb0784a74e3
 
       - name: Install the Rust toolchain
+        id: rust-first
+        continue-on-error: true
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+
+      - name: Retry the Rust toolchain
+        if: steps.rust-first.outcome == 'failure'
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
@@ -80,10 +91,14 @@ jobs:
         with:
           prefix-key: ${{ matrix.target }}
 
-      - name: Install CMake
+      - name: Install CMake and protoc
         run: |
-          if ! command -v cmake >/dev/null 2>&1; then
-            brew install cmake
+          set -euo pipefail
+          missing=()
+          command -v cmake >/dev/null 2>&1 || missing+=(cmake)
+          command -v protoc >/dev/null 2>&1 || missing+=(protobuf)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            brew install "${missing[@]}"
           fi
 
       - name: Install the Apple target
