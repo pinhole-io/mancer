@@ -1,0 +1,131 @@
+name: macOS binaries
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/macos.yml
+      - Cargo.lock
+      - Cargo.toml
+      - crates/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-binaries
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.artifact }}
+    runs-on: macos-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            artifact: mancer-macos-arm64
+          - target: x86_64-apple-darwin
+            artifact: mancer-macos-x86_64
+    env:
+      CARGO_TERM_COLOR: never
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch sibling crates
+        run: |
+          set -euo pipefail
+          parent="$(dirname "$GITHUB_WORKSPACE")"
+          fetch() {
+            name="$1"
+            sha="$2"
+            dest="${parent}/${name}"
+            rm -rf "${dest}"
+            mkdir -p "${dest}"
+            git -C "${dest}" init -q -b main
+            git -C "${dest}" remote add origin "https://github.com/pinhole-io/${name}.git"
+            GIT_TERMINAL_PROMPT=0 git -C "${dest}" fetch --depth 1 origin "${sha}"
+            git -C "${dest}" checkout --detach FETCH_HEAD
+          }
+          # These commits match the path crates used by this tree.
+          fetch charlotte 7aabef6af47e65f00a6acd7e13c6e3dd82900e8f
+          fetch coven 2f4c45274b65599369ffcf39aad63ff52d7b36a0
+          fetch harn 14a7cbea044059aef99fd9a6978642c7a1041836
+          fetch jig 3e2469d1d5027908a14f3f646d2879a321a530fb
+          fetch keel e5483e47f8bc72859839a9654aff72233eae61a7
+          fetch kevin 16af7604a70db7985023e4b35032c1fb5116cd2f
+          fetch lockbox 0ca4fcf86440ec6e0c59f2dc14a3654fe703cea7
+          fetch notepad 5c23bdff985f166b8a9d343ceb289127dbe01994
+          fetch porque 5855ee4c4f1263025530e82db0e5697cd7886af5
+          fetch sandy 487955689122fc9e0dc1f5fe593b8706a0f13017
+          fetch superglue 4b0a0504c564c1cc4c745128e266fbb0784a74e3
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ${{ matrix.target }}
+
+      - name: Install CMake
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+
+      - name: Build
+        run: |
+          set +e
+          cargo build --release --locked \
+            -p mancer-daemon -p mancer-mcp -p mancer-ui \
+            --target "${{ matrix.target }}" > "$RUNNER_TEMP/build.log" 2>&1
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ]; then
+            {
+              echo '```'
+              tail -n 80 "$RUNNER_TEMP/build.log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            python3 - "$RUNNER_TEMP/build.log" <<'PY'
+          import pathlib, sys, urllib.parse
+          text = pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          lines = "\n".join(text.splitlines()[-60:])
+          print("::error::" + urllib.parse.quote(lines))
+          PY
+            exit "$code"
+          fi
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          dest="packaging/${{ matrix.artifact }}"
+          src="target/${{ matrix.target }}/release"
+          mkdir -p "${dest}"
+          for bin in mancerd mancer-mcp mancer-ui; do
+            test -x "${src}/${bin}"
+            cp "${src}/${bin}" "${dest}/${bin}"
+            strip -x "${dest}/${bin}"
+            codesign --force --sign - "${dest}/${bin}"
+            file "${dest}/${bin}"
+          done
+          (
+            cd "${dest}"
+            shasum -a 256 mancerd mancer-mcp mancer-ui > SHA256SUMS
+            shasum -a 256 -c SHA256SUMS
+          )
+
+      - name: Upload the binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          if-no-files-found: error
+          path: packaging/${{ matrix.artifact }}/
