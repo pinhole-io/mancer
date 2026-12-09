@@ -21,7 +21,7 @@ mancer-lua.workspace = true
 mancer-protocol.workspace = true
 mancer-schedule.workspace = true
 mancer-services.workspace = true
-porque = { path = "../../../porque", default-features = false, features = ["qdrant", "server"] }
+porque = { path = "../../../porque", default-features = false, features = ["qdrant", "server", "local-docker"] }
 base64 = "0.22"
 portable-pty = "0.9"
 serde_json.workspace = true

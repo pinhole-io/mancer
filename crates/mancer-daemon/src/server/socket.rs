@@ -71,27 +71,33 @@ pub(crate) async fn serve(
     result
 }
 
+async fn open_porque() -> Option<Arc<AppState>> {
+    let stack = porque::local_stack::ensure().await;
+    if let porque::local_stack::ServiceState::Unavailable { detail } = &stack.postgres {
+        eprintln!("mancerd: porque postgres unavailable: {detail}");
+        return None;
+    }
+    for (name, state) in [
+        ("redis", &stack.redis),
+        ("qdrant", &stack.qdrant),
+        ("graphiti", &stack.graphiti),
+    ] {
+        if let porque::local_stack::ServiceState::Unavailable { detail } = state {
+            eprintln!("mancerd: porque {name} unavailable: {detail}");
+        }
+    }
+    crate::porque::open().await
+}
+
 async fn listen(
     settings: Settings,
     stop: Arc<AtomicBool>,
     ready: &mut Option<Sender<Result<(), DaemonError>>>,
 ) -> Result<(), DaemonError> {
-    // Bind before Porque so slow DB open does not delay socket readiness.
-    let std_listener = bind_socket(&settings.socket)?;
-    std_listener
-        .set_nonblocking(true)
-        .map_err(|source| DaemonError::Io {
-            path: settings.socket.clone(),
-            source,
-        })?;
-    let listener = UnixListener::from_std(std_listener).map_err(|source| DaemonError::Io {
-        path: settings.socket.clone(),
-        source,
-    })?;
-
+    // The socket file is the ready signal for the window. Create it after startup.
+    let porque = open_porque().await;
     let cancel = CancellationToken::new();
     let memory = Arc::new(InMemoryStore::default());
-    let porque = crate::porque::open().await;
     let lua = match Runtime::open_resilient(
         settings.config_dir.clone(),
         Arc::clone(&memory) as Arc<dyn MemoryStore>,
@@ -272,6 +278,14 @@ async fn listen(
         }
     };
 
+    let listener = match bind_ready(&settings.socket) {
+        Ok(listener) => listener,
+        Err(error) => {
+            services.supervisor.shutdown().await;
+            agents::shutdown(&roster).await;
+            return Err(error);
+        }
+    };
     signal_ready(ready)?;
     watch_stop_signals(Arc::clone(&stop), cancel.clone());
 
@@ -350,6 +364,24 @@ fn watch_stop_signals(stop: Arc<AtomicBool>, cancel: CancellationToken) {
         }
         cancel.cancel();
     });
+}
+
+fn bind_ready(path: &Path) -> Result<UnixListener, DaemonError> {
+    let std_listener = bind_socket(path)?;
+    std_listener.set_nonblocking(true).map_err(|source| {
+        let _ = std::fs::remove_file(path);
+        DaemonError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    UnixListener::from_std(std_listener).map_err(|source| {
+        let _ = std::fs::remove_file(path);
+        DaemonError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    })
 }
 
 fn bind_socket(path: &Path) -> Result<StdUnixListener, DaemonError> {

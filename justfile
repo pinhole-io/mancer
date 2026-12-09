@@ -1,4 +1,4 @@
-# Start mancerd, wait until the socket listens, then open the window.
+# Start mancerd, wait until it is accepting sessions, then open the window.
 default *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -13,7 +13,7 @@ default *args:
     fi
     # The agent runs this harn binary, not the copy in ~/.cargo/bin.
     export PATH="${harn_dir}:${bin_dir}:${PATH}"
-    # The socket file appears at bind. ss can omit that path.
+    # The socket file appears when mancerd accepts sessions. ss can omit that path.
     socket_listening() {
         [[ -S "$MANCER_SOCKET" ]]
     }
