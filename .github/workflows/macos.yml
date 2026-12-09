@@ -86,6 +86,13 @@ jobs:
             brew install cmake
           fi
 
+      - name: Install the Apple target
+        run: |
+          set -euo pipefail
+          rustup target add "${{ matrix.target }}"
+          rustup target list --installed
+          rustc -vV
+
       - name: Build
         run: |
           set +e
