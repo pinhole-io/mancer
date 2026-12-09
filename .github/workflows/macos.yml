@@ -66,8 +66,9 @@ jobs:
           fetch superglue 4b0a0504c564c1cc4c745128e266fbb0784a74e3
 
       - name: Install the Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100.1
+        uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo
