@@ -149,6 +149,7 @@ jobs:
             shasum -a 256 mancerd mancer-mcp mancer-ui > SHA256SUMS
             shasum -a 256 -c SHA256SUMS
           )
+          cp packaging/macos/Makefile "${dest}/Makefile"
 
       - name: Upload the binaries
         uses: actions/upload-artifact@v4
