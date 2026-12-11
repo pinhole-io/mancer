@@ -35,6 +35,12 @@ impl Desk {
         cx.notify();
     }
 
+    pub(crate) fn close_git(&mut self, cx: &mut Context<Self>) {
+        self.git_open = false;
+        cx.emit(DeskEvent::SyncDocks);
+        cx.notify();
+    }
+
     pub(super) fn refresh_git(&mut self) {
         let Some(folder) = self.active_folder().map(str::to_owned) else {
             self.git_open = false;

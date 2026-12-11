@@ -1,5 +1,6 @@
 //! `DockArea` workspace shell, dockable panels, and persisted layout state.
 
+use crate::control::{button, icon_button};
 use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -9,10 +10,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::base::{LogicalStyledExt as _, ResizeHandleContext};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::diff::{Diff, DiffFile, DiffParseOptions};
 use gpui_kit::component::dock::{
     AnyDrag, BasePanel, BasePanelView, DockArea, DockAreaRenderer, DockAreaState, DockContext,
@@ -20,22 +22,23 @@ use gpui_kit::component::dock::{
     NodeId, Panel, PanelControl, PanelEvent, PanelHandle, PanelId, PanelInfo, PanelState,
     PanelStyle, TabGroupContext, TabGroupRenderer, panel_handle, register_panel,
 };
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    h_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, ThemeStyled as _, h_flex,
 };
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Axis, Context, Div, Empty, Entity, EventEmitter,
     FocusHandle, Focusable, Global, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px, rems, size,
 };
 
-use super::pane::{PaneToggles, thread_head};
+use super::pane::{BAR_HEIGHT, thread_head};
 use super::rail::{
     JobView, RailList, ReviewView, ServiceView, job_pane_body, review_diff_body, review_pane_body,
     target_short_label, threads_panel_body,
@@ -107,6 +110,7 @@ pub(super) fn register_all_panels(cx: &mut App) {
 pub(super) struct MancerWorkspace {
     desk: Entity<Desk>,
     dock_area: Entity<DockArea>,
+    surface: Entity<SurfaceList>,
     save_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -224,9 +228,26 @@ impl MancerWorkspace {
             }
         }));
 
+        let workspace = cx.entity().downgrade();
+        let surface = cx.new({
+            let desk = desk.clone();
+            let dock_area = dock_area.clone();
+            move |cx| {
+                let _observe = cx.observe(&desk, |_, _, cx| cx.notify());
+                SurfaceList {
+                    desk,
+                    dock_area,
+                    workspace,
+                    hovered: None,
+                    _observe,
+                }
+            }
+        });
+
         Self {
             desk,
             dock_area,
+            surface,
             save_task: None,
             _subscriptions: subscriptions,
         }
@@ -291,10 +312,18 @@ impl MancerWorkspace {
     ) {
         let placement = event.placement();
         let open = event.is_open();
-        let has_folder = self.desk.read(cx).active_folder().is_some();
+        let (has_folder, code_open, git_open, terminal_open) = {
+            let desk = self.desk.read(cx);
+            (
+                desk.active_folder().is_some(),
+                desk.code_open,
+                desk.git_open,
+                desk.terminal_open,
+            )
+        };
         match placement {
             DockPlacement::Right => {
-                if open && !has_folder {
+                if open && !has_folder && !code_open && !git_open {
                     area.update(cx, |area, cx| {
                         set_dock_open(area, DockPlacement::Right, false, window, cx);
                     });
@@ -304,14 +333,16 @@ impl MancerWorkspace {
                     if !open {
                         desk.code_open = false;
                         desk.git_open = false;
-                    } else if !desk.code_open && !desk.git_open {
-                        desk.code_open = true;
-                        desk.sync_code_folder();
-                    } else if desk.code_open {
-                        desk.sync_code_folder();
-                    }
-                    if open && desk.git_open {
-                        desk.refresh_git();
+                    } else if desk.active_folder().is_some() {
+                        if !desk.code_open && !desk.git_open {
+                            desk.code_open = true;
+                            desk.sync_code_folder();
+                        } else if desk.code_open {
+                            desk.sync_code_folder();
+                        }
+                        if desk.git_open {
+                            desk.refresh_git();
+                        }
                     }
                     cx.notify();
                 });
@@ -320,16 +351,20 @@ impl MancerWorkspace {
                 });
             }
             DockPlacement::Bottom => {
-                if open && !has_folder {
+                if open && !has_folder && !terminal_open {
                     area.update(cx, |area, cx| {
                         set_dock_open(area, DockPlacement::Bottom, false, window, cx);
                     });
                     return;
                 }
                 self.desk.update(cx, |desk, cx| {
-                    desk.terminal_open = open;
-                    if open {
-                        desk.terminal.update(cx, |term, cx| term.open_if_needed(cx));
+                    if desk.active_folder().is_some() {
+                        desk.terminal_open = open;
+                        if open {
+                            desk.terminal.update(cx, |term, cx| term.open_if_needed(cx));
+                        }
+                    } else if !open {
+                        desk.terminal_open = false;
                     }
                     cx.notify();
                 });
@@ -467,7 +502,7 @@ impl MancerWorkspace {
         let workspace_for_reset = workspace.clone();
 
         bar.right(
-            Button::new("status-toggle-left")
+            button("status-toggle-left")
                 .label("Sidebar")
                 .xsmall()
                 .ghost()
@@ -479,7 +514,7 @@ impl MancerWorkspace {
                 }),
         )
         .right(
-            Button::new("status-toggle-code")
+            button("status-toggle-code")
                 .label("Code")
                 .xsmall()
                 .ghost()
@@ -492,7 +527,7 @@ impl MancerWorkspace {
                 }),
         )
         .right(
-            Button::new("status-toggle-git")
+            button("status-toggle-git")
                 .label("Git")
                 .xsmall()
                 .ghost()
@@ -505,7 +540,7 @@ impl MancerWorkspace {
                 }),
         )
         .right(
-            Button::new("status-toggle-term")
+            button("status-toggle-term")
                 .label("Terminal")
                 .xsmall()
                 .ghost()
@@ -518,7 +553,7 @@ impl MancerWorkspace {
                 }),
         )
         .right(
-            Button::new("status-reset-layout")
+            button("status-reset-layout")
                 .label("Reset Layout")
                 .icon(IconName::LayoutDashboard)
                 .xsmall()
@@ -558,6 +593,31 @@ impl Render for MancerWorkspace {
             });
         }
 
+        let surface_open = self.desk.read(cx).surface_open;
+        let surface = surface_open.then(|| self.surface.clone());
+        let (show_thread_head, sidebar_inset) = {
+            let area = self.dock_area.read(cx);
+            let size = area
+                .dock_size(DockPlacement::Left)
+                .unwrap_or(px(LEFT_DOCK_WIDTH));
+            let zoomed = area.is_zoomed();
+            (
+                !zoomed,
+                thread_head_inset(area.is_dock_open(DockPlacement::Left), zoomed, size),
+            )
+        };
+        let thread_head = show_thread_head.then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .h(px(BAR_HEIGHT))
+                .inset_s(sidebar_inset, cx)
+                .inset_e(px(0.), cx)
+                .occlude()
+                .bg(cx.theme().background)
+                .child(self.render_thread_head(cx))
+        });
+
         div()
             .relative()
             .size_full()
@@ -582,12 +642,326 @@ impl Render for MancerWorkspace {
             })
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
-                    .child(self.dock_area.clone()),
+                    // A row hover dirties this view. Reuse the dock frame so the
+                    // chat does not rebuild before the highlight paints.
+                    .child(
+                        AnyView::from(self.dock_area.clone())
+                            .cached(StyleRefinement::default().size_full()),
+                    )
+                    // The bar paints over the gap the center and the right dock
+                    // leave. It starts after the sidebar, so that column is full height.
+                    .children(thread_head)
+                    .children(surface),
             )
             .child(self.render_status_bar(cx))
+    }
+}
+
+impl MancerWorkspace {
+    /// Thread title and actions. They sit beside the sidebar, above the other panels.
+    fn render_thread_head(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        self.desk.update(cx, |desk, cx| {
+            let title: SharedString = if desk.preview.is_empty() {
+                "New thread".into()
+            } else {
+                desk.preview.clone().into()
+            };
+            thread_head(
+                cx,
+                title,
+                desk.pane,
+                desk.new_chat_choices(),
+                desk.surface_open,
+                desk.thread.target.is_some() && !desk.opening && !desk.is_current_busy(),
+            )
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceRow {
+    Code,
+    Terminal,
+    Git,
+    Diff,
+}
+
+struct SurfaceList {
+    desk: Entity<Desk>,
+    dock_area: Entity<DockArea>,
+    workspace: gpui_kit::WeakEntity<MancerWorkspace>,
+    hovered: Option<SurfaceRow>,
+    _observe: Subscription,
+}
+
+impl Render for SurfaceList {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let desk = self.desk.clone();
+        let dock = self.dock_area.clone();
+        let workspace = self.workspace.clone();
+        let (code_on, term_on, git_on) = {
+            let state = desk.read(cx);
+            (state.code_open, state.terminal_open, state.git_open)
+        };
+        let diff_on = {
+            let area = dock.read(cx);
+            find_panel_by_name(&area, DiffPanel::NAME, cx).is_some()
+        };
+
+        let hovered = self.hovered;
+        let code = bind_surface_row(
+            surface_row(
+                "surface-code",
+                AssetIcon::Code,
+                "Code",
+                Kbd::global_binding_for_action(&ToggleCode, window),
+                code_on,
+                hovered == Some(SurfaceRow::Code),
+                cx,
+            ),
+            open_listed_surface(workspace.clone(), MancerWorkspace::open_code_surface),
+        )
+        .on_hover(cx.listener(|this, on, _, cx| {
+            this.hover_row(SurfaceRow::Code, *on, cx);
+        }));
+        let terminal = bind_surface_row(
+            surface_row(
+                "surface-terminal",
+                AssetIcon::SquareTerminal,
+                "Terminal",
+                Kbd::global_binding_for_action(&ToggleTerminal, window),
+                term_on,
+                hovered == Some(SurfaceRow::Terminal),
+                cx,
+            ),
+            open_listed_surface(workspace.clone(), MancerWorkspace::open_terminal_surface),
+        )
+        .on_hover(cx.listener(|this, on, _, cx| {
+            this.hover_row(SurfaceRow::Terminal, *on, cx);
+        }));
+        let git = bind_surface_row(
+            surface_row(
+                "surface-git",
+                AssetIcon::GitBranch,
+                "Git",
+                Kbd::global_binding_for_action(&ToggleGit, window),
+                git_on,
+                hovered == Some(SurfaceRow::Git),
+                cx,
+            ),
+            open_listed_surface(workspace.clone(), MancerWorkspace::open_git_surface),
+        )
+        .on_hover(cx.listener(|this, on, _, cx| {
+            this.hover_row(SurfaceRow::Git, *on, cx);
+        }));
+        let diff = bind_surface_row(
+            surface_row(
+                "surface-diff",
+                AssetIcon::FileDiff,
+                "Diff",
+                None,
+                diff_on,
+                hovered == Some(SurfaceRow::Diff),
+                cx,
+            ),
+            open_listed_surface(workspace.clone(), MancerWorkspace::open_diff_surface),
+        )
+        .on_hover(cx.listener(|this, on, _, cx| {
+            this.hover_row(SurfaceRow::Diff, *on, cx);
+        }));
+
+        let head_offset = if self.dock_area.read(cx).is_zoomed() {
+            px(0.)
+        } else {
+            px(BAR_HEIGHT)
+        };
+        div()
+            .absolute()
+            .top(head_offset)
+            .right(px(0.))
+            .bottom(px(0.))
+            .w(px(360.))
+            .occlude()
+            .bg(cx.theme().background)
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .flex()
+            .flex_col()
+            .justify_center()
+            .px_6()
+            .on_mouse_down_out(move |_, _, cx| {
+                desk.update(cx, |desk, cx| {
+                    desk.surface_open = false;
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        h_flex().w_full().justify_end().pb_2().child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Open a surface"),
+                        ),
+                    )
+                    .child(code)
+                    .child(terminal)
+                    .child(git)
+                    .child(diff),
+            )
+    }
+}
+
+fn surface_row(
+    id: &'static str,
+    icon: AssetIcon,
+    label: &'static str,
+    shortcut: Option<Kbd>,
+    open: bool,
+    hovered: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let color = cx.theme().foreground;
+    div()
+        .id(id)
+        .h(px(32.))
+        .px_2()
+        .rounded(cx.theme().radius)
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_sm()
+        .text_color(color)
+        .cursor_pointer()
+        .when(hovered, |row| row.bg(cx.theme().list_hover))
+        .child(Icon::from(icon).xsmall().text_color(color))
+        .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+        .when(open, |row| {
+            row.child(Icon::new(IconName::Check).xsmall().text_color(color))
+        })
+        .when_some(shortcut, |row, kbd| row.child(kbd))
+}
+
+impl SurfaceList {
+    /// Paint the row background from state. A style-only hover waits until a
+    /// later frame, which is the delay on these rows.
+    fn hover_row(&mut self, row: SurfaceRow, on: bool, cx: &mut Context<Self>) {
+        let next = if on {
+            Some(row)
+        } else if self.hovered == Some(row) {
+            None
+        } else {
+            return;
+        };
+        if self.hovered == next {
+            return;
+        }
+        self.hovered = next;
+        cx.notify();
+        // The list's own notify can miss the window. The workspace is the
+        // view the other hovers already invalidate.
+        let _ = self.workspace.update(cx, |_, cx| cx.notify());
+    }
+}
+
+fn open_listed_surface(
+    workspace: gpui_kit::WeakEntity<MancerWorkspace>,
+    open: fn(&mut MancerWorkspace, &mut Window, &mut Context<MancerWorkspace>),
+) -> impl Fn(&mut Window, &mut App) + 'static {
+    move |window, cx| {
+        let Some(workspace) = workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| open(workspace, window, cx));
+    }
+}
+
+fn bind_surface_row(
+    row: Stateful<Div>,
+    on_pick: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    // Capture runs before the side surface can take the click.
+    row.capture_any_mouse_down(move |event, window, cx| {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        on_pick(window, cx);
+        cx.stop_propagation();
+    })
+}
+
+impl MancerWorkspace {
+    fn open_code_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.desk.update(cx, |desk, cx| {
+            desk.code_open = true;
+            if desk.active_folder().is_some() {
+                desk.sync_code_folder();
+            }
+            cx.notify();
+        });
+        self.sync_docks_from_desk(window, cx);
+        self.show_surface(FilesPanel::NAME, window, cx);
+    }
+
+    fn open_terminal_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.desk.update(cx, |desk, cx| {
+            desk.terminal_open = true;
+            if desk.active_folder().is_some() {
+                desk.terminal.update(cx, |term, cx| term.open_if_needed(cx));
+            }
+            cx.notify();
+        });
+        self.sync_docks_from_desk(window, cx);
+        self.show_surface(TerminalPanel::NAME, window, cx);
+    }
+
+    fn open_git_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.desk.update(cx, |desk, cx| {
+            desk.git_open = true;
+            if desk.active_folder().is_some() {
+                desk.refresh_git();
+            }
+            cx.notify();
+        });
+        self.sync_docks_from_desk(window, cx);
+        self.show_surface(GitPanel::NAME, window, cx);
+    }
+
+    fn open_diff_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let desk = self.desk.clone();
+        self.dock_area.update(cx, |area, cx| {
+            open_or_focus_diff(area, &desk, window, cx);
+        });
+        self.close_surface_menu(cx);
+    }
+
+    fn show_surface(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let id = {
+            let area = self.dock_area.read(cx);
+            find_panel_by_name(&area, name, cx)
+        };
+        if let Some(id) = id {
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(id, window, cx);
+            });
+        }
+        self.close_surface_menu(cx);
+    }
+
+    fn close_surface_menu(&mut self, cx: &mut Context<Self>) {
+        self.desk.update(cx, |desk, cx| {
+            desk.surface_open = false;
+            cx.notify();
+        });
     }
 }
 
@@ -1036,6 +1410,43 @@ macro_rules! define_desk_panel {
     };
 }
 
+/// Width the thread bar yields on its start edge so the sidebar stays full height.
+fn thread_head_inset(sidebar_open: bool, zoomed: bool, sidebar_size: Pixels) -> Pixels {
+    if sidebar_open && !zoomed {
+        sidebar_size
+    } else {
+        px(0.)
+    }
+}
+
+/// Empty strip the thread bar paints over. The sidebar does not reserve one.
+fn thread_head_gap() -> Div {
+    div()
+        .h(px(BAR_HEIGHT))
+        .min_h(px(BAR_HEIGHT))
+        .max_h(px(BAR_HEIGHT))
+        .w_full()
+        .flex_none()
+}
+
+fn reserve_thread_head(content: AnyElement) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(thread_head_gap())
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .overflow_hidden()
+                .child(content),
+        )
+        .into_any_element()
+}
+
 struct MancerDockRenderer {
     inner: Rc<DockSkin>,
 }
@@ -1050,7 +1461,9 @@ impl DockAreaRenderer for MancerDockRenderer {
     }
 
     fn center_frame(&self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
-        self.inner.center_frame(window, cx)
+        // The thread bar is painted over this gap by the workspace. The sidebar
+        // has no gap, so it runs the full height of the dock.
+        self.inner.center_frame(window, cx).child(thread_head_gap())
     }
 
     fn render_split_handle(
@@ -1079,6 +1492,11 @@ impl DockAreaRenderer for MancerDockRenderer {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        let content = if dock.placement() == DockPlacement::Right {
+            reserve_thread_head(content)
+        } else {
+            content
+        };
         self.inner.render_dock(dock, content, window, cx)
     }
 
@@ -1200,6 +1618,21 @@ impl MancerTabGroupRenderer {
                     }),
             )
             .children(handle.and_then(|handle| handle.title_suffix(window, cx)))
+            .when(group.is_panel_closable(panel.panel_id(cx), cx), |this| {
+                let panel_id = panel.panel_id(cx);
+                let group = group.clone();
+                this.child(
+                    icon_button(("close-title", ix))
+                        .icon(IconName::Close)
+                        .xsmall()
+                        .ghost()
+                        .tab_stop(false)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            group.close(panel_id, window, cx);
+                        }),
+                )
+            })
             .into_any_element()
     }
 
@@ -1255,6 +1688,7 @@ impl MancerTabGroupRenderer {
                     .flatten();
 
                 Tab::new()
+                    .cursor_pointer()
                     .map(|this| match handle.and_then(|handle| handle.tab_name(cx)) {
                         Some(tab_name) => this.child(tab_name),
                         None => this.child(Self::panel_title(panel, window, cx)),
@@ -1263,7 +1697,7 @@ impl MancerTabGroupRenderer {
                         !collapsed && group.is_panel_closable(panel.panel_id(cx), cx),
                         |this| {
                             this.suffix(
-                                Button::new(("close-tab", ix))
+                                icon_button(("close-tab", ix))
                                     .icon(IconName::Close)
                                     .xsmall()
                                     .ghost()
@@ -1766,27 +2200,11 @@ impl Render for SettingsPanel {
             if desk.guide.is_none() {
                 desk.guide = Some(crate::guide::GuideShowcase::new(window, cx));
             }
-            let has_folder = desk.active_folder().is_some();
-            let menu_choices = desk.new_chat_choices();
-            let title: SharedString = "Settings".into();
             div()
                 .size_full()
                 .flex()
                 .flex_col()
                 .bg(cx.theme().background)
-                .child(thread_head(
-                    cx,
-                    title,
-                    Pane::Settings,
-                    menu_choices,
-                    has_folder,
-                    PaneToggles {
-                        code: desk.code_open && has_folder,
-                        term: desk.terminal_open && has_folder,
-                        git: desk.git_open && has_folder,
-                    },
-                    false,
-                ))
                 .child(settings::view(
                     cx,
                     settings::SettingsState {
@@ -1888,7 +2306,7 @@ impl Render for DiffPanel {
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    Button::new("diff-accept")
+                                    button("diff-accept")
                                         .label("Accept")
                                         .small()
                                         .success()
@@ -1898,14 +2316,12 @@ impl Render for DiffPanel {
                                         })),
                                 )
                                 .child(
-                                    Button::new("diff-toss")
-                                        .label("Toss")
-                                        .small()
-                                        .danger()
-                                        .on_click(cx.listener(move |desk, _, _, cx| {
+                                    button("diff-toss").label("Toss").small().danger().on_click(
+                                        cx.listener(move |desk, _, _, cx| {
                                             desk.toss_review(toss_id.clone());
                                             cx.notify();
-                                        })),
+                                        }),
+                                    ),
                                 ),
                         ),
                 );
@@ -2009,7 +2425,7 @@ impl Panel for FilesPanel {
                 .items_center()
                 .gap_1()
                 .child(
-                    Button::new("tree-refresh")
+                    icon_button("tree-refresh")
                         .icon(IconName::RotateCw)
                         .xsmall()
                         .ghost()
@@ -2022,7 +2438,7 @@ impl Panel for FilesPanel {
                         })),
                 )
                 .child(
-                    Button::new("code-pane-close")
+                    icon_button("code-pane-close")
                         .icon(IconName::Close)
                         .xsmall()
                         .ghost()
@@ -2217,9 +2633,118 @@ define_desk_panel!(
     inner_padding = false
 );
 
+impl TerminalPanel {
+    /// Shell label and live flag for the single panel header. `None` without a folder.
+    fn header_status(&self, cx: &App) -> Option<(SharedString, bool)> {
+        let desk = self.desk.read(cx);
+        desk.active_folder()?;
+        let terminal = desk.terminal.read(cx);
+        Some((terminal.chrome_label(), terminal.is_live()))
+    }
+}
+
 impl Panel for TerminalPanel {
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        "Terminal"
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        Some("Terminal".into())
+    }
+
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let status = self.header_status(cx);
+        h_flex()
+            .w_full()
+            .h_5()
+            .min_w(px(0.))
+            .items_center()
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .h_5()
+                    .items_center()
+                    .child("Terminal"),
+            )
+            .when_some(status, |this, (label, _)| {
+                this.child(
+                    h_flex()
+                        .flex_1()
+                        .h_5()
+                        .min_w(px(0.))
+                        .items_center()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(label),
+                        ),
+                )
+            })
+    }
+
+    fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (live, dot) = {
+            let (_, live) = self.header_status(cx)?;
+            let dot = if live {
+                cx.theme().green
+            } else {
+                cx.theme().muted_foreground
+            };
+            (live, dot)
+        };
+        Some(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .ml_2()
+                .child(
+                    h_flex()
+                        .h_5()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(6.))
+                                .rounded_full_style(cx)
+                                .bg(dot),
+                        )
+                        .child(
+                            div()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if live { "live" } else { "idle" }),
+                        ),
+                )
+                .child(
+                    icon_button("term-restart")
+                        .icon(IconName::RotateCw)
+                        .xsmall()
+                        .ghost()
+                        .tooltip("Restart")
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.desk.update(cx, |desk, cx| {
+                                desk.terminal
+                                    .update(cx, |terminal, cx| terminal.restart(cx));
+                            });
+                        })),
+                )
+                .child(
+                    icon_button("term-close")
+                        .icon(IconName::Close)
+                        .xsmall()
+                        .ghost()
+                        .tooltip("Close")
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.desk.update(cx, |desk, cx| {
+                                desk.terminal
+                                    .update(cx, |terminal, cx| terminal.close_session(cx));
+                            });
+                        })),
+                ),
+        )
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -2345,6 +2870,19 @@ impl Panel for GitPanel {
 
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         "Source Control"
+    }
+
+    fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        Some(
+            icon_button("git-pane-close")
+                .icon(IconName::Close)
+                .xsmall()
+                .ghost()
+                .tooltip("Close")
+                .on_click(cx.listener(|panel, _, _, cx| {
+                    panel.desk.update(cx, |desk, cx| desk.close_git(cx));
+                })),
+        )
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -2687,6 +3225,16 @@ index 1111111..2222222 100644
         assert!(cx.debug_bounds("git-repo-root").is_some());
         assert!(cx.debug_bounds("git-workspaces").is_some());
         assert!(cx.debug_bounds("git-repo-harn/one").is_none());
+
+        cx.update(|window, cx| {
+            desk.update(cx, |desk, cx| desk.close_git(cx));
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(!desk.read(cx).git_open);
+            assert!(!panel_names(&area, DockPlacement::Right, cx).contains(&"mancer-git"));
+        });
     }
 
     #[gpui_kit::test]
@@ -2758,5 +3306,12 @@ index 1111111..2222222 100644
 
         let _ = DockPlacement::Left;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_head_yields_its_start_edge_to_an_open_sidebar() {
+        assert_eq!(super::thread_head_inset(true, false, px(260.)), px(260.));
+        assert_eq!(super::thread_head_inset(false, false, px(260.)), px(0.));
+        assert_eq!(super::thread_head_inset(true, true, px(260.)), px(0.));
     }
 }

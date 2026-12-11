@@ -1,10 +1,11 @@
 //! Bot Builder tab in Settings (`bot/save` and `bot/delete`).
 
+use crate::control::button;
 use std::collections::BTreeMap;
 
 use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px};
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::button::{ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::combobox::{Combobox, ComboboxState};
 use gpui_kit::component::form::{Field, v_form};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -157,7 +158,7 @@ pub(super) fn view(
         .flex_col()
         .gap_1()
         .child(
-            Button::new("bot-builder-new")
+            button("bot-builder-new")
                 .label("New bot")
                 .icon(IconName::Plus)
                 .small()
@@ -195,6 +196,7 @@ pub(super) fn view(
         let state: SharedString = presence_short(&bot.presence).into();
         roster = roster.child(
             ListItem::new(SharedString::from(format!("settings-bot-row-{bot_id}")))
+                .cursor_pointer()
                 .selected(selected)
                 .on_click(cx.listener(move |desk, _, window, cx| {
                     desk.select_bot_in_builder(&bot_id, window, cx);
@@ -341,7 +343,7 @@ pub(super) fn view(
                             .min_w(px(0.)),
                         )
                         .child(
-                            Button::new("bot-project-browse")
+                            button("bot-project-browse")
                                 .label("Browse")
                                 .small()
                                 .outline()
@@ -352,21 +354,25 @@ pub(super) fn view(
                 ),
         );
 
-    let mut actions = h_flex().pt_1().gap_2().child(
-        Button::new("bot-save")
-            .label("Save Bot")
-            .primary()
-            .on_click(cx.listener(|desk, _, _, cx| {
-                desk.save_bot_from_builder(cx);
-                cx.notify();
-            })),
-    );
+    let mut actions =
+        h_flex()
+            .pt_1()
+            .gap_2()
+            .child(
+                button("bot-save")
+                    .label("Save Bot")
+                    .primary()
+                    .on_click(cx.listener(|desk, _, _, cx| {
+                        desk.save_bot_from_builder(cx);
+                        cx.notify();
+                    })),
+            );
 
     if let Some(selected_id) = builder.selected_id.clone() {
         let open_id = selected_id.clone();
         actions = actions
             .child(
-                Button::new("bot-open-chat")
+                button("bot-open-chat")
                     .label("Open Chat")
                     .outline()
                     .on_click(cx.listener(move |desk, _, _, cx| {
@@ -375,7 +381,7 @@ pub(super) fn view(
                     })),
             )
             .child(
-                Button::new("bot-delete")
+                button("bot-delete")
                     .label("Delete Bot")
                     .danger()
                     .on_click(cx.listener(move |desk, _, _, cx| {
@@ -403,17 +409,17 @@ fn vm_mode_selector(cx: &mut Context<Desk>, active: BotVmMode) -> impl IntoEleme
         .small()
         .outline()
         .child(
-            Button::new("vm-coding")
+            button("vm-coding")
                 .label("Coding (code)")
                 .selected(active == BotVmMode::Coding),
         )
         .child(
-            Button::new("vm-browser")
+            button("vm-browser")
                 .label("Browser (browser)")
                 .selected(active == BotVmMode::Browser),
         )
         .child(
-            Button::new("vm-hybrid")
+            button("vm-hybrid")
                 .label("Hybrid (hybrid)")
                 .selected(active == BotVmMode::Hybrid),
         )

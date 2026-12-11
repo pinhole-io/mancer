@@ -41,6 +41,19 @@ pub fn strip_memory(text: &str) -> String {
     rest.to_string()
 }
 
+/// The typed text, without a leading system block or memory block.
+///
+/// Leading space before a block is dropped. Text with no block stays as it is.
+pub fn visible_user_text(text: &str) -> String {
+    let start = text.trim_start();
+    let stripped = strip_memory(&strip_system(start));
+    if stripped.len() == start.len() {
+        text.to_string()
+    } else {
+        stripped
+    }
+}
+
 /// A sidebar title that is still the memory marker.
 pub fn is_memory_marker(preview: &str) -> bool {
     preview.trim_start().starts_with("<!-- mancer-memory")
@@ -50,4 +63,35 @@ fn strip_one_break(text: &str) -> &str {
     text.strip_prefix("\r\n")
         .or_else(|| text.strip_prefix('\n'))
         .unwrap_or(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory_prompt(typed: &str) -> String {
+        format!("{MEMORY_OPEN}\n## Porque reference\n\nNick\n{MEMORY_CLOSE}\n\n{typed}")
+    }
+
+    #[test]
+    fn visible_user_text_drops_a_leading_memory_block() {
+        assert_eq!(visible_user_text(&memory_prompt("hi")), "hi");
+    }
+
+    #[test]
+    fn visible_user_text_keeps_a_marker_inside_the_question() {
+        let text = format!("see {MEMORY_OPEN} later");
+        assert_eq!(visible_user_text(&text), text);
+    }
+
+    #[test]
+    fn visible_user_text_drops_system_then_memory() {
+        let stored = wrap_system("rules", &memory_prompt("hi"));
+        assert_eq!(visible_user_text(&stored), "hi");
+    }
+
+    #[test]
+    fn visible_user_text_keeps_leading_space_on_a_plain_question() {
+        assert_eq!(visible_user_text("  hi"), "  hi");
+    }
 }

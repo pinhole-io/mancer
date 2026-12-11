@@ -3,9 +3,9 @@
 use base64::Engine;
 use gpui::{Context, SharedString};
 use mancer_protocol::{
-    BotId, BotPresence, BotSummary, Decision, LineRole, LiveViewOpened, LogKind, MemoryMarker,
-    OpenTarget, OpenedThread, PermissionRequest, RequestId, ServerNotice, ServiceStatus,
-    SlashCommand, ThreadRow, TurnSource, valid_host_folder,
+    BotId, BotPresence, BotSummary, Decision, LineRole, LiveViewOpened, LogKind, LogRecord,
+    MemoryMarker, OpenTarget, OpenedThread, PermissionRequest, RequestId, ServerNotice,
+    ServiceStatus, SlashCommand, ThreadRow, TranscriptLine, TurnSource, valid_host_folder,
 };
 
 use crate::session::{Link, Loaded, Note};
@@ -689,35 +689,7 @@ impl Desk {
             &self.bots,
         );
 
-        let mapped_history: Vec<Entry> = if opened.records.is_empty() {
-            opened
-                .lines
-                .into_iter()
-                .map(|line| match line.role {
-                    LineRole::User => Entry::User(line.text),
-                    LineRole::Assistant => Entry::Reply(line.text),
-                    LineRole::Thinking => Entry::Thinking(line.text),
-                    LineRole::Tool => plain_tool(&line.text),
-                })
-                .collect()
-        } else {
-            opened
-                .records
-                .iter()
-                .filter_map(|record| match record.kind {
-                    LogKind::User => Some(Entry::User(record.text.clone())),
-                    LogKind::Assistant => Some(Entry::Reply(record.text.clone())),
-                    LogKind::Thinking => Some(Entry::Thinking(record.text.clone())),
-                    LogKind::Tool => Some(plain_tool(if record.text.is_empty() {
-                        &record.tool_id
-                    } else {
-                        &record.text
-                    })),
-                    LogKind::Comment => Some(Entry::Note(record.text.clone().into())),
-                    LogKind::Files | LogKind::Checkpoint => None,
-                })
-                .collect()
-        };
+        let mapped_history = history_entries(opened.lines, &opened.records);
 
         let keep_lines = (pending && mapped_history.is_empty() && !self.lines.is_empty())
             || self.queued.as_ref().is_some_and(|queued| {
@@ -1445,6 +1417,46 @@ fn is_marker(title: &str) -> bool {
     mancer_protocol::is_memory_marker(title)
 }
 
+/// History the desk draws. A memory block is model context, so it stays off the screen.
+fn history_entries(lines: Vec<TranscriptLine>, records: &[LogRecord]) -> Vec<Entry> {
+    if records.is_empty() {
+        lines
+            .into_iter()
+            .filter_map(|line| match line.role {
+                LineRole::User => user_entry(&line.text),
+                LineRole::Assistant => Some(Entry::Reply(line.text)),
+                LineRole::Thinking => Some(Entry::Thinking(line.text)),
+                LineRole::Tool => Some(plain_tool(&line.text)),
+            })
+            .collect()
+    } else {
+        records
+            .iter()
+            .filter_map(|record| match record.kind {
+                LogKind::User => user_entry(&record.text),
+                LogKind::Assistant => Some(Entry::Reply(record.text.clone())),
+                LogKind::Thinking => Some(Entry::Thinking(record.text.clone())),
+                LogKind::Tool => Some(plain_tool(if record.text.is_empty() {
+                    &record.tool_id
+                } else {
+                    &record.text
+                })),
+                LogKind::Comment => Some(Entry::Note(record.text.clone().into())),
+                LogKind::Files | LogKind::Checkpoint => None,
+            })
+            .collect()
+    }
+}
+
+fn user_entry(text: &str) -> Option<Entry> {
+    let text = mancer_protocol::visible_user_text(text);
+    if text.is_empty() {
+        None
+    } else {
+        Some(Entry::User(text))
+    }
+}
+
 fn apply_service(
     pane: &mut ServicePane,
     link: &Link,
@@ -1493,6 +1505,46 @@ mod tests {
     use super::*;
     use crate::session::{Command, Link};
     use mancer_protocol::{BotConfig, BotVmMode};
+
+    fn user_record(text: &str) -> LogRecord {
+        LogRecord {
+            seq: 1,
+            actor: "user".into(),
+            kind: LogKind::User,
+            text: text.into(),
+            tool_id: String::new(),
+            paths: Vec::new(),
+            commit: String::new(),
+            parent: 0,
+        }
+    }
+
+    #[test]
+    fn a_reopened_user_record_hides_the_memory_block() {
+        let stored = format!(
+            "{}\n## Porque reference\n\nNick\n{}\n\nhi",
+            mancer_protocol::MEMORY_OPEN,
+            mancer_protocol::MEMORY_CLOSE,
+        );
+        let records = vec![user_record(&stored)];
+        let entries = history_entries(Vec::new(), &records);
+        assert!(matches!(entries.as_slice(), [Entry::User(text)] if text == "hi"));
+    }
+
+    #[test]
+    fn a_reopened_user_line_hides_the_memory_block() {
+        let stored = format!(
+            "{}\nnote\n{}\n\nhi",
+            mancer_protocol::MEMORY_OPEN,
+            mancer_protocol::MEMORY_CLOSE,
+        );
+        let lines = vec![TranscriptLine {
+            role: LineRole::User,
+            text: stored,
+        }];
+        let entries = history_entries(lines, &[]);
+        assert!(matches!(entries.as_slice(), [Entry::User(text)] if text == "hi"));
+    }
 
     #[test]
     fn a_delegated_prompt_is_shown_once() {

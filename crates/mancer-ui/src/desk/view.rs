@@ -3,7 +3,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Focusable as _, SharedString, StyleRefinement, Window, div, prelude::*, px,
+    AnyElement, Context, Focusable as _, KeyDownEvent, SharedString, StyleRefinement, Window, div,
+    prelude::*, px,
 };
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::alert::Alert;
@@ -13,11 +14,7 @@ use mancer_protocol::{PermissionRequest, TurnSource};
 use super::bots::{
     approval_is_focused, background_attention_banners, bot_header_bar, focused_approval_cards,
 };
-use super::pane::{
-    PaneToggles, PanelState, agent_start, center_row, folder_label, input_panel, thread_column,
-    thread_head,
-};
-use super::settings::Pane;
+use super::pane::{PanelState, agent_start, center_row, folder_label, input_panel, thread_column};
 use super::transcript::{has_conversation, render_transcript_row};
 use super::*;
 
@@ -39,13 +36,6 @@ impl Desk {
         } else {
             self.thinking.clone().into()
         };
-        let title: SharedString = if self.preview.is_empty() {
-            "New thread".into()
-        } else {
-            self.preview.clone().into()
-        };
-        let menu_choices = self.new_chat_choices();
-
         let mut main = div()
             .overflow_hidden()
             .bg(cx.theme().background)
@@ -53,19 +43,9 @@ impl Desk {
             .size_full()
             .flex()
             .flex_col()
-            .child(thread_head(
-                cx,
-                title,
-                Pane::Chat,
-                menu_choices,
-                has_folder,
-                PaneToggles {
-                    code: self.code_open && has_folder,
-                    term: self.terminal_open && has_folder,
-                    git: self.git_open && has_folder,
-                },
-                self.thread.target.is_some() && !self.opening && !self.is_current_busy(),
-            ));
+            .on_key_down(cx.listener(|desk, event: &KeyDownEvent, window, cx| {
+                desk.select_chat_text(event, window, cx);
+            }));
 
         if !self.lua_issues.is_empty() {
             let text = format!(
@@ -313,6 +293,39 @@ fn suggestion_height(scroll: &gpui::ScrollHandle) -> f32 {
 fn ease_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
+}
+
+impl Desk {
+    /// Select the draft, or the focused reply, when the user presses Ctrl+A.
+    fn select_chat_text(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = &event.keystroke.modifiers;
+        if event.keystroke.key.as_str() != "a"
+            || !mods.control
+            || mods.shift
+            || mods.alt
+            || mods.platform
+        {
+            return;
+        }
+        if self.composer.read(cx).focus_handle(cx).is_focused(window) {
+            self.composer
+                .update(cx, |state, cx| state.select_all(window, cx));
+            cx.stop_propagation();
+            return;
+        }
+        for view in self.reply_views.values() {
+            if view.read(cx).focus_handle().is_focused(window) {
+                view.update(cx, |state, cx| state.select_all(cx));
+                cx.stop_propagation();
+                return;
+            }
+        }
+    }
 }
 
 fn model_chip_label(opening: bool, model: &str) -> SharedString {

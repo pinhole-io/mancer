@@ -749,7 +749,7 @@ impl TurnLog {
                 finished: false,
             })),
         };
-        turn.push(LogKind::User, prompt);
+        turn.push(LogKind::User, &mancer_protocol::visible_user_text(prompt));
         turn
     }
 

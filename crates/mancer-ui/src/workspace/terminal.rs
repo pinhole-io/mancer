@@ -8,11 +8,9 @@ use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
-use gpui_kit::component::badge::Badge;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Copy, Paste};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex};
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, Element, ElementId, Entity, EventEmitter, FocusHandle,
     Focusable, GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, LayoutId,
@@ -98,6 +96,23 @@ impl TerminalView {
         self.id.as_deref()
     }
 
+    /// Label for the panel header: the error, the exit code, the cwd, or `shell`.
+    pub(crate) fn chrome_label(&self) -> SharedString {
+        if !self.error.is_empty() {
+            self.error.clone().into()
+        } else if let Some(code) = self.exited {
+            format!("exited {code}").into()
+        } else if self.cwd.is_empty() {
+            "shell".into()
+        } else {
+            self.cwd.clone().into()
+        }
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.id.is_some() && self.exited.is_none()
+    }
+
     pub(crate) fn open_if_needed(&mut self, cx: &mut Context<Self>) {
         if self.id.is_some() || self.opening {
             return;
@@ -138,7 +153,7 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn close_session(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_session(&mut self, cx: &mut Context<Self>) {
         if self.id.is_some() {
             cx.emit(TerminalEvent::Close);
         }
@@ -146,7 +161,7 @@ impl TerminalView {
         self.opening = false;
     }
 
-    fn restart(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn restart(&mut self, cx: &mut Context<Self>) {
         cx.emit(TerminalEvent::Restart {
             cols: self.cols,
             rows: self.rows,
@@ -315,16 +330,6 @@ impl Focusable for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title: SharedString = if !self.error.is_empty() {
-            self.error.clone().into()
-        } else if let Some(code) = self.exited {
-            format!("exited {code}").into()
-        } else if self.cwd.is_empty() {
-            "shell".into()
-        } else {
-            self.cwd.clone().into()
-        };
-        let live = self.id.is_some() && self.exited.is_none();
         let view_for_menu = cx.entity();
         div()
             .key_context("Terminal")
@@ -376,55 +381,6 @@ impl Render for TerminalView {
                 }),
             )
             .on_scroll(cx.listener(|this, event, _, cx| this.on_scroll(event, cx)))
-            .child(
-                h_flex()
-                    .h(px(36.))
-                    .min_h(px(36.))
-                    .max_h(px(36.))
-                    .px_2()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .truncate()
-                            .child(title),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(Badge::new().dot().color(if live {
-                                cx.theme().green
-                            } else {
-                                cx.theme().muted_foreground
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(if live { "live" } else { "idle" }),
-                            )
-                            .child(
-                                Button::new("term-restart")
-                                    .icon(IconName::RotateCw)
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
-                            )
-                            .child(
-                                Button::new("term-close")
-                                    .icon(IconName::Close)
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| this.close_session(cx))),
-                            ),
-                    ),
-            )
             .child(
                 div()
                     .id("terminal-grid")
@@ -801,7 +757,12 @@ fn shape_run(
 
 fn mono(window: &mut Window, bold: bool) -> gpui::Font {
     let mut font = window.text_style().font();
-    font.family = "monospace".into();
+    let family = crate::theme::mono_family();
+    font.family = if family.is_empty() {
+        "monospace".into()
+    } else {
+        family.into()
+    };
     if bold {
         font.weight = gpui::FontWeight::BOLD;
     }
@@ -1038,5 +999,27 @@ mod tests {
         cx.simulate_keystrokes("ctrl-c");
         cx.run_until_parked();
         assert_eq!(written.borrow().last().cloned(), Some(vec![3]));
+    }
+
+    #[gpui_kit::test]
+    fn header_label_follows_the_session(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let term = cx.new(TerminalView::new);
+        term.update(cx, |term, _| {
+            assert_eq!(term.chrome_label().as_ref(), "shell");
+            assert!(!term.is_live());
+        });
+        term.update(cx, |term, cx| {
+            term.mark_open("s".into(), "/work".into(), cx);
+            assert_eq!(term.chrome_label().as_ref(), "/work");
+            assert!(term.is_live());
+            term.mark_exit(1, cx);
+            assert_eq!(term.chrome_label().as_ref(), "exited 1");
+            assert!(!term.is_live());
+            term.mark_failed("pty failed".into(), cx);
+            assert_eq!(term.chrome_label().as_ref(), "pty failed");
+        });
     }
 }

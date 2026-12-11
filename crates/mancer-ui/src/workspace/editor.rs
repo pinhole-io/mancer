@@ -2,12 +2,13 @@
 //!
 //! Each open file is a tab in the center dock. This type keeps the buffer.
 
+use crate::control::button;
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Window,
     actions, div, prelude::*, px,
 };
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, TabSize};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
@@ -498,7 +499,7 @@ fn conflict_bar(cx: &mut Context<CodeEditor>, path: String) -> impl IntoElement 
             ),
         )
         .child(
-            Button::new("editor-reload")
+            button("editor-reload")
                 .label("Reload")
                 .xsmall()
                 .ghost()
@@ -512,7 +513,7 @@ fn conflict_bar(cx: &mut Context<CodeEditor>, path: String) -> impl IntoElement 
                 })),
         )
         .child(
-            Button::new("editor-overwrite")
+            button("editor-overwrite")
                 .label("Overwrite")
                 .xsmall()
                 .danger()

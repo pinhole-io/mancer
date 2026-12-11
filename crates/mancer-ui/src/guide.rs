@@ -1,9 +1,10 @@
 //! Theme and `gpui-kit` component showcase inside Settings -> Style.
 
+use crate::control::button;
 use gpui::{Context, Entity, Hsla, SharedString, Window, div, prelude::*, px};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::badge::Badge;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputState};
@@ -142,19 +143,14 @@ pub(crate) fn view(cx: &mut Context<Desk>, guide: &GuideShowcase) -> impl IntoEl
                         .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(Button::new("guide-btn-primary").label("Primary").primary())
-                        .child(Button::new("guide-btn-outline").label("Outline").outline())
-                        .child(Button::new("guide-btn-ghost").label("Ghost").ghost())
-                        .child(Button::new("guide-btn-success").label("Allow").success())
-                        .child(Button::new("guide-btn-danger").label("Deny").danger())
+                        .child(button("guide-btn-primary").label("Primary").primary())
+                        .child(button("guide-btn-outline").label("Outline").outline())
+                        .child(button("guide-btn-ghost").label("Ghost").ghost())
+                        .child(button("guide-btn-success").label("Allow").success())
+                        .child(button("guide-btn-danger").label("Deny").danger())
+                        .child(button("guide-btn-small").label("Small").small().outline())
                         .child(
-                            Button::new("guide-btn-small")
-                                .label("Small")
-                                .small()
-                                .outline(),
-                        )
-                        .child(
-                            Button::new("guide-btn-disabled")
+                            button("guide-btn-disabled")
                                 .label("Disabled")
                                 .outline()
                                 .disabled(true),
@@ -185,19 +181,17 @@ pub(crate) fn view(cx: &mut Context<Desk>, guide: &GuideShowcase) -> impl IntoEl
                         .gap_3()
                         .child(
                             Badge::new().count(3).child(
-                                Button::new("guide-badge-count")
+                                button("guide-badge-count")
                                     .label("Approvals")
                                     .small()
                                     .outline(),
                             ),
                         )
                         .child(
-                            Badge::new().dot().color(theme.success).child(
-                                Button::new("guide-badge-dot")
-                                    .label("Running")
-                                    .small()
-                                    .ghost(),
-                            ),
+                            Badge::new()
+                                .dot()
+                                .color(theme.success)
+                                .child(button("guide-badge-dot").label("Running").small().ghost()),
                         )
                         .child(Tag::primary().small().child("code"))
                         .child(Tag::secondary().small().child("agent"))
@@ -236,7 +230,7 @@ pub(crate) fn view(cx: &mut Context<Desk>, guide: &GuideShowcase) -> impl IntoEl
                         )
                         .child(
                             div().child(
-                                Button::new("guide-open-dialog")
+                                button("guide-open-dialog")
                                     .label("Open Sample Dialog")
                                     .small()
                                     .outline()

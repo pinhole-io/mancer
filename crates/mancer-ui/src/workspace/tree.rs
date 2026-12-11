@@ -232,6 +232,7 @@ pub(crate) fn view(cx: &mut Context<Desk>, file_tree: &FileTree) -> impl gpui::I
 
             let open_path = path.to_string();
             let mut list_item = ListItem::new(("tree-row", ix))
+                .cursor_pointer()
                 .py_0p5()
                 .px_1p5()
                 .selected(selected)

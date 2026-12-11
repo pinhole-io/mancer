@@ -279,6 +279,12 @@ mod tests {
             cx.update(|_, cx| textarea.read(cx).value().to_string()),
             "see @src/main.rs please"
         );
+        cx.simulate_keystrokes("ctrl-a ctrl-insert");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("see @src/main.rs please".to_string())
+        );
 
         // EditorState: ctrl-a, copy, cut, paste.
         let editor = cx.update(|_, cx| harness.read(cx).editor.clone());

@@ -1,5 +1,6 @@
 //! Left rail. Chief coordinator, Bots, Threads, Reviews, Jobs, and Services.
 
+use crate::control::{button, icon_button};
 use std::collections::{BTreeMap, HashMap};
 
 use gpui::{
@@ -7,7 +8,7 @@ use gpui::{
     prelude::*, px,
 };
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -179,7 +180,7 @@ pub(super) fn threads_panel_body(
                         ),
                 )
                 .child(
-                    Button::new(delete_id)
+                    icon_button(delete_id)
                         .icon(IconName::Close)
                         .xsmall()
                         .ghost()
@@ -260,13 +261,7 @@ pub(super) fn threads_panel_body(
         .child(chief_row)
         .when(show_bots, |column| {
             column.child(bots_rail_pane(
-                cx,
-                bots,
-                active_bot,
-                approvals,
-                takeovers,
-                runs,
-                phase,
+                cx, bots, active_bot, approvals, takeovers, runs, phase,
             ))
         })
         .child(threads)
@@ -275,7 +270,7 @@ pub(super) fn threads_panel_body(
 fn new_thread_menu(choices: &[NewChatChoice], cx: &mut Context<Desk>) -> impl IntoElement {
     let choices = choices.to_vec();
     let desk_handle = cx.entity();
-    Button::new("thread-new")
+    button("thread-new")
         .icon(IconName::Plus)
         .label("New")
         .dropdown_caret(true)
@@ -348,6 +343,7 @@ pub(super) fn review_pane_body(
         let is_open = open == Some(review.id.as_str());
         let mut item = div().w_full().flex().flex_col().gap_1().child(
             ListItem::new(row_id)
+                .cursor_pointer()
                 .selected(is_open)
                 .on_click(cx.listener(move |desk, _, _, cx| {
                     desk.show_review(id.clone(), cx);
@@ -377,7 +373,7 @@ pub(super) fn review_pane_body(
                     .flex()
                     .gap_2()
                     .child(
-                        Button::new(SharedString::from(format!("accept-{}", review.id)))
+                        button(SharedString::from(format!("accept-{}", review.id)))
                             .label("Accept")
                             .xsmall()
                             .success()
@@ -387,7 +383,7 @@ pub(super) fn review_pane_body(
                             })),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("toss-{}", review.id)))
+                        button(SharedString::from(format!("toss-{}", review.id)))
                             .label("Toss")
                             .xsmall()
                             .danger()
@@ -467,18 +463,14 @@ pub(super) fn job_pane_body(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl I
                         .flex()
                         .items_center()
                         .gap_1()
+                        .child(button("job-runs").label("Runs").xsmall().ghost().on_click(
+                            cx.listener(|desk, _, window, cx| {
+                                desk.open_runs(window, cx);
+                                cx.notify();
+                            }),
+                        ))
                         .child(
-                            Button::new("job-runs")
-                                .label("Runs")
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(|desk, _, window, cx| {
-                                    desk.open_runs(window, cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("job-new")
+                            icon_button("job-new")
                                 .icon(IconName::Plus)
                                 .xsmall()
                                 .ghost()
@@ -520,7 +512,7 @@ pub(super) fn job_pane_body(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl I
             .items_center()
             .gap_1()
             .child(
-                Button::new(SharedString::from(format!("job-run-{id}")))
+                icon_button(SharedString::from(format!("job-run-{id}")))
                     .icon(IconName::Play)
                     .xsmall()
                     .ghost()
@@ -530,7 +522,7 @@ pub(super) fn job_pane_body(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl I
                     })),
             )
             .child(
-                Button::new(SharedString::from(format!("job-pause-{id}")))
+                icon_button(SharedString::from(format!("job-pause-{id}")))
                     .icon(pause_icon)
                     .xsmall()
                     .ghost()
@@ -546,7 +538,7 @@ pub(super) fn job_pane_body(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl I
         if managed {
             marks = marks
                 .child(
-                    Button::new(SharedString::from(format!("job-edit-{id}")))
+                    icon_button(SharedString::from(format!("job-edit-{id}")))
                         .icon(Icon::from(gpui_kit::assets::IconName::Pencil))
                         .xsmall()
                         .ghost()
@@ -556,7 +548,7 @@ pub(super) fn job_pane_body(cx: &mut Context<Desk>, jobs: JobView<'_>) -> impl I
                         })),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("job-remove-{id}")))
+                    icon_button(SharedString::from(format!("job-remove-{id}")))
                         .icon(IconName::Close)
                         .xsmall()
                         .danger()

@@ -361,6 +361,7 @@ pub(super) enum TranscriptRow {
     },
     Reply {
         index: usize,
+        text: String,
         state: Entity<TextViewState>,
     },
     Thinking {
@@ -486,7 +487,11 @@ impl Desk {
                             }
                         };
                         sigs.push(row_signature(&("reply", index, source)));
-                        rows.push(TranscriptRow::Reply { index, state });
+                        rows.push(TranscriptRow::Reply {
+                            index,
+                            text: source.clone(),
+                            state,
+                        });
                     }
                     Some(Entry::Tool(_)) | None => {}
                 },
@@ -650,43 +655,46 @@ pub(super) fn render_transcript_row(
             .role(Role::ListItem)
             .alignment(MessageAlignment::End)
             .content(
-                MessageContent::new().child(
-                    Bubble::new()
-                        .alignment(MessageAlignment::End)
-                        .with_variant(BubbleVariant::Secondary)
-                        .children(
-                            tool_text_lines(text)
-                                .into_iter()
-                                .map(|line| div().child(line)),
-                        ),
-                ),
+                MessageContent::new()
+                    .child(
+                        Bubble::new()
+                            .alignment(MessageAlignment::End)
+                            .with_variant(BubbleVariant::Secondary)
+                            .child(
+                                TextView::html(("user-text", *index), plain_message_html(text))
+                                    .selectable(true),
+                            ),
+                    )
+                    .child(message_copy(("copy-user", *index), text)),
             )
             .into_any_element(),
-        TranscriptRow::Reply { index, state } => Message::new()
+        TranscriptRow::Reply { index, text, state } => Message::new()
             .id(("msg-reply", *index))
             .role(Role::ListItem)
             .alignment(MessageAlignment::Start)
             .content(
-                MessageContent::new().child(
-                    // A list measures at its text width. Cap the view at the
-                    // column so the list wraps instead of painting past the window.
-                    div()
-                        .debug_selector(|| "reply-body".to_string())
-                        .w_full()
-                        .min_w_0()
-                        .max_w_full()
-                        .child(
-                            TextView::new(state)
-                                .selectable(true)
-                                .stream_fade(true)
-                                .link(|link, _| safe_text_view_link(link))
-                                .on_link_click(|url, _, _, cx| {
-                                    if let Some(clean) = safe_browser_url(url.as_ref()) {
-                                        cx.open_url(&clean);
-                                    }
-                                }),
-                        ),
-                ),
+                MessageContent::new()
+                    .child(
+                        // A list measures at its text width. Cap the view at the
+                        // column so the list wraps instead of painting past the window.
+                        div()
+                            .debug_selector(|| "reply-body".to_string())
+                            .w_full()
+                            .min_w_0()
+                            .max_w_full()
+                            .child(
+                                TextView::new(state)
+                                    .selectable(true)
+                                    .stream_fade(true)
+                                    .link(|link, _| safe_text_view_link(link))
+                                    .on_link_click(|url, _, _, cx| {
+                                        if let Some(clean) = safe_browser_url(url.as_ref()) {
+                                            cx.open_url(&clean);
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(message_copy(("copy-reply", *index), text)),
             )
             .into_any_element(),
         TranscriptRow::Note { index, text } => Marker::new()
@@ -1277,6 +1285,42 @@ pub(super) fn tool_section(
         .into_any_element()
 }
 
+fn message_copy(id: impl Into<gpui::ElementId>, text: &str) -> impl gpui::IntoElement {
+    Clipboard::new(id)
+        .value(SharedString::from(text.to_string()))
+        .tooltip("Copy message")
+}
+
+/// Plain text as HTML so a user message stays literal and selectable.
+pub(super) fn plain_message_html(text: &str) -> String {
+    let mut html = String::from("<div>");
+    let source = if text.is_empty() { " " } else { text };
+    for (index, line) in source.split('\n').enumerate() {
+        if index > 0 {
+            html.push_str("<br>");
+        }
+        if line.is_empty() {
+            html.push(' ');
+        } else {
+            push_html_text(&mut html, line);
+        }
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn push_html_text(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
 /// One layout line per source line.
 ///
 /// A single text child does not grow when the string contains newlines, so the
@@ -1297,8 +1341,8 @@ pub(super) fn tool_text_lines(text: &str) -> Vec<String> {
 
 pub(super) fn memory_mark(marker: MemoryMarker) -> &'static str {
     match marker {
-        MemoryMarker::Saved => "✓ saved",
-        MemoryMarker::Injected => "↓ injected",
+        MemoryMarker::Saved => "saved",
+        MemoryMarker::Injected => "injected",
     }
 }
 
@@ -1348,9 +1392,17 @@ mod tests {
 
     use super::{
         Block, Entry, ToolCard, ToolFace, agent_rows, append_reply, append_thinking,
-        awaiting_model, describe, has_conversation, memory_mark, plain_tool, safe_text_view_link,
-        sub_agent_card, tool_card_label, tool_text_lines, transcript_blocks,
+        awaiting_model, describe, has_conversation, memory_mark, plain_message_html, plain_tool,
+        safe_text_view_link, sub_agent_card, tool_card_label, tool_text_lines, transcript_blocks,
     };
+
+    #[test]
+    fn a_user_message_stays_literal_html() {
+        assert_eq!(
+            plain_message_html("a <b> & \"c\"\n"),
+            "<div>a &lt;b&gt; &amp; &quot;c&quot;<br> </div>"
+        );
+    }
 
     #[test]
     fn a_finished_tool_card_shows_the_result() {
@@ -1416,8 +1468,8 @@ mod tests {
 
     #[test]
     fn a_memory_mark_stays_short() {
-        assert_eq!(memory_mark(MemoryMarker::Saved), "✓ saved");
-        assert_eq!(memory_mark(MemoryMarker::Injected), "↓ injected");
+        assert_eq!(memory_mark(MemoryMarker::Saved), "saved");
+        assert_eq!(memory_mark(MemoryMarker::Injected), "injected");
     }
 
     #[test]
@@ -1785,6 +1837,7 @@ mod tests {
             ) -> impl gpui_kit::IntoElement {
                 let row = TranscriptRow::Reply {
                     index: 0,
+                    text: String::new(),
                     state: self.state.clone(),
                 };
                 div()

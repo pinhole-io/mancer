@@ -63,6 +63,12 @@ pub(crate) struct WindowPrefs {
     /// Body and editor text size.
     #[serde(default)]
     pub text_size: TextSize,
+    /// UI font family. Empty keeps the family from the theme file.
+    #[serde(default)]
+    pub font_family: String,
+    /// Mono font family. Empty keeps the family from the theme file.
+    #[serde(default)]
+    pub mono_font_family: String,
     /// Show line numbers in the editor.
     #[serde(default = "default_true")]
     pub line_numbers: bool,
@@ -88,6 +94,8 @@ impl Default for WindowPrefs {
         Self {
             theme: default_theme(),
             text_size: TextSize::Medium,
+            font_family: String::new(),
+            mono_font_family: String::new(),
             line_numbers: true,
             soft_wrap: true,
             folding: true,
@@ -103,6 +111,8 @@ impl WindowPrefs {
         if self.theme.trim().is_empty() {
             self.theme = default_theme();
         }
+        self.font_family = self.font_family.trim().to_string();
+        self.mono_font_family = self.mono_font_family.trim().to_string();
         self.tab_size = self.tab_size.clamp(1, 8);
         self
     }
@@ -239,6 +249,8 @@ mod tests {
         let prefs = WindowPrefs {
             theme: "Dracula Theme".to_string(),
             text_size: super::TextSize::Large,
+            font_family: "Noto Sans".to_string(),
+            mono_font_family: "Noto Sans Mono".to_string(),
             line_numbers: false,
             soft_wrap: false,
             folding: false,

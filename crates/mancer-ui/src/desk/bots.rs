@@ -1,12 +1,13 @@
 //! Chief row, Bots rail, bot header bar, and multi-approval / takeover banners.
 
+use crate::control::{button, icon_button};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::{AnyElement, Context, Div, MouseButton, SharedString, div, prelude::*, px};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::badge::Badge;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -379,7 +380,7 @@ pub(super) fn bots_rail_pane(
                         .child(header_title),
                 )
                 .child(
-                    Button::new("bot-new")
+                    button("bot-new")
                         .icon(IconName::Plus)
                         .label("New")
                         .xsmall()
@@ -493,7 +494,7 @@ pub(super) fn bots_rail_pane(
             .gap_1();
         if is_active {
             actions = actions.child(
-                Button::new(SharedString::from(format!("bot-pause-{bot_id}")))
+                button(SharedString::from(format!("bot-pause-{bot_id}")))
                     .label("Pause")
                     .xsmall()
                     .ghost()
@@ -504,7 +505,7 @@ pub(super) fn bots_rail_pane(
             );
         } else {
             actions = actions.child(
-                Button::new(SharedString::from(format!("bot-wake-{bot_id}")))
+                button(SharedString::from(format!("bot-wake-{bot_id}")))
                     .label("Wake")
                     .xsmall()
                     .ghost()
@@ -515,7 +516,7 @@ pub(super) fn bots_rail_pane(
             );
         }
         actions = actions.child(
-            Button::new(SharedString::from(format!("bot-watch-{bot_id}")))
+            button(SharedString::from(format!("bot-watch-{bot_id}")))
                 .label("Watch")
                 .xsmall()
                 .ghost()
@@ -526,7 +527,7 @@ pub(super) fn bots_rail_pane(
         );
         if in_takeover {
             actions = actions.child(
-                Button::new(SharedString::from(format!("bot-handback-{bot_id}")))
+                button(SharedString::from(format!("bot-handback-{bot_id}")))
                     .label("Hand Back")
                     .xsmall()
                     .success()
@@ -537,7 +538,7 @@ pub(super) fn bots_rail_pane(
             );
         } else {
             actions = actions.child(
-                Button::new(SharedString::from(format!("bot-takeover-{bot_id}")))
+                button(SharedString::from(format!("bot-takeover-{bot_id}")))
                     .label("Take Over")
                     .xsmall()
                     .ghost()
@@ -548,7 +549,7 @@ pub(super) fn bots_rail_pane(
             );
         }
         actions = actions.child(
-            Button::new(SharedString::from(format!("bot-edit-{bot_id}")))
+            icon_button(SharedString::from(format!("bot-edit-{bot_id}")))
                 .icon(Icon::from(AssetIcon::Pencil))
                 .xsmall()
                 .ghost()
@@ -667,7 +668,7 @@ pub(super) fn bot_header_bar(
     let mut right = h_flex().flex_none().items_center().gap_1();
     if is_active {
         right = right.child(
-            Button::new("bot-bar-pause")
+            button("bot-bar-pause")
                 .label("Pause")
                 .xsmall()
                 .ghost()
@@ -678,7 +679,7 @@ pub(super) fn bot_header_bar(
         );
     } else {
         right = right.child(
-            Button::new("bot-bar-wake")
+            button("bot-bar-wake")
                 .label("Wake")
                 .xsmall()
                 .ghost()
@@ -690,7 +691,7 @@ pub(super) fn bot_header_bar(
     }
     right = right
         .child(
-            Button::new("bot-bar-watch")
+            button("bot-bar-watch")
                 .label("Watch VM")
                 .xsmall()
                 .ghost()
@@ -700,7 +701,7 @@ pub(super) fn bot_header_bar(
                 })),
         )
         .child(
-            Button::new("bot-bar-takeover")
+            button("bot-bar-takeover")
                 .label("Take Over")
                 .xsmall()
                 .ghost()
@@ -711,7 +712,7 @@ pub(super) fn bot_header_bar(
         );
     if in_takeover {
         right = right.child(
-            Button::new("bot-bar-handback")
+            button("bot-bar-handback")
                 .label("Hand Back to Bot")
                 .xsmall()
                 .success()
@@ -771,7 +772,7 @@ pub(super) fn focused_approval_cards(
             );
         } else {
             actions = actions.child(
-                Button::new(SharedString::from(format!("allow-{key}")))
+                button(SharedString::from(format!("allow-{key}")))
                     .label("Allow")
                     .xsmall()
                     .success()
@@ -782,7 +783,7 @@ pub(super) fn focused_approval_cards(
             );
             if approval_allows_always(request) {
                 actions = actions.child(
-                    Button::new(SharedString::from(format!("allow-always-{key}")))
+                    button(SharedString::from(format!("allow-always-{key}")))
                         .label("Allow Always")
                         .xsmall()
                         .primary()
@@ -793,7 +794,7 @@ pub(super) fn focused_approval_cards(
                 );
             }
             actions = actions.child(
-                Button::new(SharedString::from(format!("deny-{key}")))
+                button(SharedString::from(format!("deny-{key}")))
                     .label("Deny")
                     .xsmall()
                     .danger()
@@ -856,7 +857,7 @@ pub(super) fn background_attention_banners(
         let mut actions = h_flex().items_center().justify_end().gap_1p5();
         if let Some(clean_url) = safe_browser_url(&takeover.view_url) {
             actions = actions.child(
-                Button::new(SharedString::from(format!("banner-view-{bot_id}")))
+                button(SharedString::from(format!("banner-view-{bot_id}")))
                     .label("Open View")
                     .xsmall()
                     .ghost()
@@ -867,7 +868,7 @@ pub(super) fn background_attention_banners(
         }
         actions = actions
             .child(
-                Button::new(SharedString::from(format!("banner-open-bot-{bot_id}")))
+                button(SharedString::from(format!("banner-open-bot-{bot_id}")))
                     .label("Open Bot")
                     .xsmall()
                     .ghost()
@@ -877,7 +878,7 @@ pub(super) fn background_attention_banners(
                     })),
             )
             .child(
-                Button::new(SharedString::from(format!("banner-handback-{bot_id}")))
+                button(SharedString::from(format!("banner-handback-{bot_id}")))
                     .label("Hand Back")
                     .xsmall()
                     .success()
@@ -961,7 +962,7 @@ pub(super) fn background_attention_banners(
                     ),
                 )
                 .child(
-                    Button::new("background-approval-review")
+                    button("background-approval-review")
                         .label("Review")
                         .xsmall()
                         .ghost()

@@ -8,6 +8,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::{Theme, ThemeConfig};
 use gpui_kit::{App, Rgba, px, rgb};
 
@@ -90,14 +91,14 @@ const DEFAULT_MONO: f32 = 13.;
 struct ActiveLook {
     body: f32,
     mono: f32,
+    mono_family: String,
 }
 
-const DEFAULT_LOOK: ActiveLook = ActiveLook {
+static ACTIVE: Mutex<ActiveLook> = Mutex::new(ActiveLook {
     body: DEFAULT_BODY,
     mono: DEFAULT_MONO,
-};
-
-static ACTIVE: Mutex<ActiveLook> = Mutex::new(DEFAULT_LOOK);
+    mono_family: String::new(),
+});
 static ANSI: Mutex<Option<[u32; 16]>> = Mutex::new(None);
 
 /// Built-in themes, then user themes. A user file replaces a built-in name.
@@ -205,6 +206,30 @@ fn theme_font_px() -> (f32, f32) {
     (look.body, look.mono)
 }
 
+/// Mono family in use. Empty means the caller keeps its own fallback.
+pub(crate) fn mono_family() -> String {
+    ACTIVE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .mono_family
+        .clone()
+}
+
+/// Apply a saved UI font and mono font when the machine has them.
+pub(crate) fn apply_font_choice(
+    config: &mut ThemeConfig,
+    ui: &str,
+    mono: &str,
+    installed: &[String],
+) {
+    if !ui.is_empty() && installed.iter().any(|name| name == ui) {
+        config.font_family = Some(ui.to_string().into());
+    }
+    if !mono.is_empty() && installed.iter().any(|name| name == mono) {
+        config.mono_font_family = Some(mono.to_string().into());
+    }
+}
+
 /// Clear a font family the machine does not have.
 pub(crate) fn drop_missing_fonts(config: &mut ThemeConfig, installed: &[String]) {
     if config
@@ -237,6 +262,7 @@ pub(crate) fn apply_loaded(theme: &LoadedTheme, size: TextSize, cx: &mut App) {
         *look = ActiveLook {
             body: theme.config.font_size.unwrap_or(DEFAULT_BODY),
             mono: theme.config.mono_font_size.unwrap_or(DEFAULT_MONO),
+            mono_family: String::new(),
         };
     }
     let palette = theme.ansi.or_else(|| {
@@ -250,10 +276,22 @@ pub(crate) fn apply_loaded(theme: &LoadedTheme, size: TextSize, cx: &mut App) {
     let installed = cx.text_system().all_font_names();
     let mut config = theme.config.clone();
     drop_missing_fonts(&mut config, &installed);
+    let prefs = crate::prefs::current();
+    apply_font_choice(
+        &mut config,
+        &prefs.font_family,
+        &prefs.mono_font_family,
+        &installed,
+    );
     Theme::update(cx, |current| {
         current.apply_config(&Rc::new(config));
     });
     apply_text_size(size, cx);
+    {
+        let theme = cx.theme();
+        let mut look = ACTIVE.lock().unwrap_or_else(|err| err.into_inner());
+        look.mono_family = theme.mono_font_family.to_string();
+    }
 }
 
 /// One of the 16 ANSI colors for the active theme.
@@ -293,7 +331,10 @@ pub(crate) fn ansi256(index: u8) -> Rgba {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{Catalog, DARK_NAME, LIGHT_NAME, builtin_themes, drop_missing_fonts, text_size_px};
+    use super::{
+        Catalog, DARK_NAME, LIGHT_NAME, apply_font_choice, builtin_themes, drop_missing_fonts,
+        text_size_px,
+    };
     use crate::prefs::TextSize;
 
     struct TempDir(std::path::PathBuf);
@@ -379,5 +420,20 @@ mod tests {
         drop_missing_fonts(&mut config, &["Other".to_string()]);
         assert!(config.font_family.is_none());
         assert!(config.mono_font_family.is_none());
+    }
+
+    #[test]
+    fn a_saved_family_replaces_the_theme_family_when_it_is_installed() {
+        let mut config = builtin_themes()[0].config.clone();
+        apply_font_choice(
+            &mut config,
+            "Noto Sans",
+            "Missing Mono",
+            &["Noto Sans".to_string()],
+        );
+        assert_eq!(config.font_family.as_deref(), Some("Noto Sans"));
+        assert_ne!(config.mono_font_family.as_deref(), Some("Missing Mono"));
+        apply_font_choice(&mut config, "", "", &["Noto Sans".to_string()]);
+        assert_eq!(config.font_family.as_deref(), Some("Noto Sans"));
     }
 }

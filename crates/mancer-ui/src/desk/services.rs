@@ -1,8 +1,9 @@
 //! Service list and fault text.
 
+use crate::control::button;
 use gpui::{AnyElement, App, Context, MouseButton, SharedString, div, prelude::*, px};
 use gpui_kit::component::badge::Badge;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::spinner::Spinner;
@@ -147,7 +148,7 @@ pub(super) fn service_pane_body(
                     .gap_2()
                     .items_center()
                     .child(
-                        Button::new(SharedString::from(format!("stop-{}", service.id)))
+                        button(SharedString::from(format!("stop-{}", service.id)))
                             .label("Stop")
                             .xsmall()
                             .ghost()
@@ -157,7 +158,7 @@ pub(super) fn service_pane_body(
                             })),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("restart-{}", service.id)))
+                        button(SharedString::from(format!("restart-{}", service.id)))
                             .label("Restart")
                             .xsmall()
                             .ghost()

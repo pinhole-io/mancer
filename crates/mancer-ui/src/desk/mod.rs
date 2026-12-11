@@ -403,6 +403,8 @@ pub(super) struct Desk {
     code_open: bool,
     terminal_open: bool,
     git_open: bool,
+    /// The surface list is open over the desk.
+    surface_open: bool,
     diff_source: DiffSource,
     pub(crate) git: GitState,
     tree: FileTree,
@@ -413,7 +415,7 @@ pub(super) struct Desk {
 
 impl EventEmitter<DeskEvent> for Desk {}
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [Code, Pencil]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Code, FileDiff, GitBranch, Pencil]);
 
 struct MancerAssets;
 
@@ -742,6 +744,20 @@ fn bind_suggestion_keys(desk: &Entity<Desk>, cx: &mut App) {
             return;
         }
         let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            let closed = desk.update(cx, |desk, cx| {
+                if !desk.surface_open {
+                    return false;
+                }
+                desk.surface_open = false;
+                cx.notify();
+                true
+            });
+            if closed {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if !matches!(key, "up" | "down" | "enter" | "escape") {
             return;
         }

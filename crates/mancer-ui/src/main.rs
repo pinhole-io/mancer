@@ -3,6 +3,7 @@
 extern crate gpui_kit as gpui;
 
 mod clipboard;
+mod control;
 mod desk;
 mod guide;
 mod mention;

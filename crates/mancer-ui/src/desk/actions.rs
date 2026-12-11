@@ -279,6 +279,7 @@ impl Desk {
             code_open: false,
             terminal_open: false,
             git_open: false,
+            surface_open: false,
             diff_source: DiffSource::Review,
             git: GitState::new(window, cx),
             tree,

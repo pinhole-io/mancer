@@ -419,13 +419,14 @@ fn apply_log(roster: &Mutex<Roster>, agent: &str, id: &str, value: &mut serde_js
     if view.records.is_empty() {
         return;
     }
+    let records = shown_records(&view.records);
     let Some(obj) = value.as_object_mut() else {
         return;
     };
     if let Ok(lines) = serde_json::to_value(&view.lines) {
         obj.insert("lines".to_string(), lines);
     }
-    if let Ok(records) = serde_json::to_value(&view.records) {
+    if let Ok(records) = serde_json::to_value(&records) {
         obj.insert("records".to_string(), records);
     }
     obj.insert("log_seq".to_string(), serde_json::json!(view.head));
@@ -709,10 +710,11 @@ fn map_acp_lines(lines: &[mancer_acp::AcpLine]) -> Vec<mancer_protocol::Transcri
                 "tool" => mancer_protocol::LineRole::Tool,
                 _ => return None,
             };
-            Some(mancer_protocol::TranscriptLine {
-                role,
-                text: line.text.clone(),
-            })
+            let text = shown_line(role, &line.text);
+            if role == mancer_protocol::LineRole::User && text.is_empty() {
+                return None;
+            }
+            Some(mancer_protocol::TranscriptLine { role, text })
         })
         .collect()
 }
@@ -773,14 +775,40 @@ async fn transcript_for_resume(
 fn map_harn_lines(lines: &[harn::runtime::ThreadLine]) -> Vec<mancer_protocol::TranscriptLine> {
     lines
         .iter()
-        .map(|line| mancer_protocol::TranscriptLine {
-            role: match line.kind {
+        .filter_map(|line| {
+            let role = match line.kind {
                 harn::runtime::LineKind::User => mancer_protocol::LineRole::User,
                 harn::runtime::LineKind::Assistant => mancer_protocol::LineRole::Assistant,
                 harn::runtime::LineKind::Thinking => mancer_protocol::LineRole::Thinking,
                 harn::runtime::LineKind::Tool => mancer_protocol::LineRole::Tool,
-            },
-            text: line.text.clone(),
+            };
+            let text = shown_line(role, &line.text);
+            if role == mancer_protocol::LineRole::User && text.is_empty() {
+                return None;
+            }
+            Some(mancer_protocol::TranscriptLine { role, text })
+        })
+        .collect()
+}
+
+/// A user line is the typed text. A memory block or a system block stays off the desk.
+fn shown_line(role: mancer_protocol::LineRole, text: &str) -> String {
+    if role == mancer_protocol::LineRole::User {
+        mancer_protocol::visible_user_text(text)
+    } else {
+        text.to_string()
+    }
+}
+
+fn shown_records(records: &[mancer_protocol::LogRecord]) -> Vec<mancer_protocol::LogRecord> {
+    records
+        .iter()
+        .map(|record| {
+            let mut record = record.clone();
+            if record.kind == mancer_protocol::LogKind::User {
+                record.text = mancer_protocol::visible_user_text(&record.text);
+            }
+            record
         })
         .collect()
 }
@@ -1042,10 +1070,12 @@ pub(super) fn acp_opened_json(
             .lines
             .iter()
             .filter_map(|line| {
-                Some(mancer_protocol::TranscriptLine {
-                    role: line_role(&line.role)?,
-                    text: line.text.clone(),
-                })
+                let role = line_role(&line.role)?;
+                let text = shown_line(role, &line.text);
+                if role == mancer_protocol::LineRole::User && text.is_empty() {
+                    return None;
+                }
+                Some(mancer_protocol::TranscriptLine { role, text })
             })
             .collect(),
         commands: slash_commands(&opened.commands),
@@ -1313,6 +1343,22 @@ mod tests {
     use mancer_protocol::{LineRole, SlashCommand, TranscriptLine};
 
     use super::*;
+
+    #[test]
+    fn a_reopened_harn_user_line_hides_the_memory_block() {
+        let stored = format!(
+            "{}\n## Porque reference\n\nNick\n{}\n\nhi",
+            mancer_protocol::MEMORY_OPEN,
+            mancer_protocol::MEMORY_CLOSE,
+        );
+        let lines = map_harn_lines(&[ThreadLine {
+            kind: LineKind::User,
+            text: stored,
+        }]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].role, LineRole::User);
+        assert_eq!(lines[0].text, "hi");
+    }
 
     #[test]
     fn resume_opened_keeps_harn_lines_from_a_delegated_turn() {

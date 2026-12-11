@@ -260,6 +260,8 @@ fn project_lines(records: &[LogRecord]) -> Vec<TranscriptLine> {
             };
             let text = if record.text.is_empty() {
                 record.tool_id.clone()
+            } else if record.kind == LogKind::User {
+                mancer_protocol::visible_user_text(&record.text)
             } else {
                 record.text.clone()
             };
@@ -365,6 +367,22 @@ mod tests {
             commit: String::new(),
             parent: 0,
         }
+    }
+
+    #[test]
+    fn a_user_record_projects_without_the_memory_block() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = ThreadLog::open(Some(dir.path()));
+        let stored = format!(
+            "{}\n## Porque reference\n\nNick\n{}\n\nhi",
+            mancer_protocol::MEMORY_OPEN,
+            mancer_protocol::MEMORY_CLOSE,
+        );
+        log.append("harn", "t1", sample(LogKind::User, &stored))
+            .expect("append");
+        let view = log.tail("harn", "t1", 10).expect("tail");
+        assert_eq!(view.lines[0].text, "hi");
+        assert_eq!(view.records[0].text, stored);
     }
 
     #[test]

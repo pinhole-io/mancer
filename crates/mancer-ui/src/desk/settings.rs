@@ -1,8 +1,9 @@
 //! Settings pane. Appearance, editor, features, agents, and bots.
 
+use crate::control::{button, icon_button};
 use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px};
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::setting::{
     NumberFieldOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
@@ -62,9 +63,10 @@ pub(super) struct SettingsState {
 /// The settings page. A sidebar lists Appearance, Editor, Features, Agents, and Bots.
 pub(super) fn view(cx: &mut Context<Desk>, state: SettingsState) -> impl gpui::IntoElement + use<> {
     let desk = cx.entity();
+    let fonts = cx.text_system().all_font_names();
     let show_style = std::env::var_os("MANCER_STYLEGUIDE").is_some();
     let mut pages = vec![
-        appearance_page(desk.clone()),
+        appearance_page(desk.clone(), &fonts),
         editor_page(desk.clone()),
         features_page(desk.clone()),
         agents_page(desk.clone()),
@@ -106,14 +108,14 @@ fn page_index(section: Section, show_style: bool) -> usize {
     }
 }
 
-fn appearance_page(desk: Entity<Desk>) -> SettingPage {
+fn appearance_page(desk: Entity<Desk>, fonts: &[String]) -> SettingPage {
     let names = crate::theme::catalog()
         .names()
         .into_iter()
         .map(|name| (SharedString::from(name.clone()), SharedString::from(name)))
         .collect::<Vec<_>>();
     let theme_desk = desk.clone();
-    let size_desk = desk;
+    let size_desk = desk.clone();
     SettingPage::new("Appearance").group(
         SettingGroup::new()
             .item(
@@ -132,8 +134,24 @@ fn appearance_page(desk: Entity<Desk>) -> SettingPage {
                     )
                     .default_value("Mancer Dark"),
                 )
-                .description("Colors and fonts come from the theme file."),
+                .description("Colors come from the theme file."),
             )
+            .item(font_item(
+                desk.clone(),
+                "UI font",
+                "Font for chat, menus, and labels. Theme default uses the theme file.",
+                fonts,
+                |prefs| prefs.font_family.as_str(),
+                |prefs, family| prefs.font_family = family,
+            ))
+            .item(font_item(
+                desk,
+                "Mono font",
+                "Font for code, the editor, and the terminal. Theme default uses the theme file.",
+                fonts,
+                |prefs| prefs.mono_font_family.as_str(),
+                |prefs, family| prefs.mono_font_family = family,
+            ))
             .item(
                 SettingItem::new(
                     "Text size",
@@ -156,6 +174,40 @@ fn appearance_page(desk: Entity<Desk>) -> SettingPage {
                 .description("Medium matches the size in the theme file."),
             ),
     )
+}
+
+fn font_choices(fonts: &[String]) -> Vec<(SharedString, SharedString)> {
+    let mut items = vec![(SharedString::from(""), SharedString::from("Theme default"))];
+    for name in fonts {
+        items.push((
+            SharedString::from(name.clone()),
+            SharedString::from(name.clone()),
+        ));
+    }
+    items
+}
+
+fn font_item(
+    desk: Entity<Desk>,
+    title: &'static str,
+    sentence: &'static str,
+    fonts: &[String],
+    read: fn(&prefs::WindowPrefs) -> &str,
+    write: fn(&mut prefs::WindowPrefs, String),
+) -> SettingItem {
+    SettingItem::new(
+        title,
+        SettingField::scrollable_dropdown(
+            font_choices(fonts),
+            move |_| SharedString::from(read(&prefs::current())),
+            move |value, app| {
+                prefs::update(|prefs| write(prefs, value.to_string()));
+                apply_window(app, &desk);
+            },
+        )
+        .default_value(""),
+    )
+    .description(sentence)
 }
 
 fn editor_page(desk: Entity<Desk>) -> SettingPage {
@@ -455,15 +507,17 @@ fn agents(
     body = body.child(rows);
     if !from_cli {
         body = body.child(preset_row(cx, names));
-        body =
-            body.child(
-                div().child(Button::new("save-agents").label("Save").primary().on_click(
-                    cx.listener(|desk, _, _, cx| {
+        body = body.child(
+            div().child(
+                button("save-agents")
+                    .label("Save")
+                    .primary()
+                    .on_click(cx.listener(|desk, _, _, cx| {
                         desk.save_agents(cx);
                         cx.notify();
-                    }),
-                )),
-            );
+                    })),
+            ),
+        );
     }
     body
 }
@@ -481,7 +535,7 @@ fn preset_row(cx: &mut Context<Desk>, names: &[String]) -> impl gpui::IntoElemen
             .map(|arg| (*arg).to_string())
             .collect::<Vec<_>>();
         row = row.child(
-            Button::new(*id)
+            button(*id)
                 .label(*label)
                 .small()
                 .outline()
@@ -493,7 +547,7 @@ fn preset_row(cx: &mut Context<Desk>, names: &[String]) -> impl gpui::IntoElemen
         );
     }
     row = row.child(
-        Button::new("add-agent")
+        button("add-agent")
             .label("Add agent")
             .icon(IconName::Plus)
             .small()
@@ -525,7 +579,7 @@ fn agent_row(
         if !from_cli {
             let row = index;
             line = line.child(
-                Button::new(SharedString::from(format!("drop-arg-{index}-{arg_index}")))
+                icon_button(SharedString::from(format!("drop-arg-{index}-{arg_index}")))
                     .icon(IconName::Minus)
                     .xsmall()
                     .ghost()
@@ -551,7 +605,7 @@ fn agent_row(
         let row = index;
         line = line
             .child(
-                Button::new(SharedString::from(format!("add-arg-{index}")))
+                icon_button(SharedString::from(format!("add-arg-{index}")))
                     .icon(IconName::Plus)
                     .xsmall()
                     .ghost()
@@ -561,7 +615,7 @@ fn agent_row(
                     })),
             )
             .child(
-                Button::new(SharedString::from(format!("drop-agent-{index}")))
+                icon_button(SharedString::from(format!("drop-agent-{index}")))
                     .icon(IconName::Close)
                     .xsmall()
                     .danger()

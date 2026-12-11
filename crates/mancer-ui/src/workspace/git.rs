@@ -1,5 +1,6 @@
 //! Source Control state and the Changes view.
 
+use crate::control::{button, icon_button};
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
@@ -7,14 +8,14 @@ use gpui::{
     prelude::*, px,
 };
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::diff::DiffState;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    h_flex, v_flex,
+    h_flex, resizable_panel, v_flex, v_resizable,
 };
 use mancer_protocol::{
     GitBranch, GitChangeKind, GitFileChange, GitGraphCommit, GitRepoInfo, GitRepoKind, GitStatus,
@@ -227,17 +228,33 @@ pub(crate) fn git_pane(desk: &mut Desk, _: &mut Window, cx: &mut Context<Desk>) 
             }
         }
     }
-    column = column.child(
-        div()
-            .id("git-change-list")
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .child(list),
-    );
-    column
-        .child(graph_section(desk, &desk_handle, cx))
-        .into_any_element()
+    let changes = div()
+        .id("git-change-list")
+        .size_full()
+        .overflow_y_scroll()
+        .child(list);
+    let graph = graph_section(desk, &desk_handle, cx);
+    // A closed graph is only its header. A resize handle would leave an empty band.
+    if desk.git.graph_open {
+        column = column.child(
+            div().flex_1().min_h(px(0.)).w_full().child(
+                v_resizable("git-graph-split")
+                    .child(resizable_panel().child(changes))
+                    .child(
+                        resizable_panel()
+                            .size(px(280.))
+                            .size_range(px(160.)..px(2400.))
+                            .fixed()
+                            .child(graph),
+                    ),
+            ),
+        );
+    } else {
+        column = column
+            .child(div().flex_1().min_h(px(0.)).child(changes))
+            .child(graph);
+    }
+    column.into_any_element()
 }
 
 fn workspace_bar(count: usize, open: bool, cx: &mut Context<Desk>) -> gpui::Stateful<gpui::Div> {
@@ -256,9 +273,9 @@ fn workspace_bar(count: usize, open: bool, cx: &mut Context<Desk>) -> gpui::Stat
         .border_b_1()
         .border_color(cx.theme().border)
         .child(
-            Button::new("git-workspaces-toggle")
+            button("git-workspaces-toggle")
                 .label(label)
-                .xsmall()
+                .small()
                 .ghost()
                 .on_click(cx.listener(|desk, _, window, cx| {
                     desk.git_act(GitUi::ToggleWorkspaces, window, cx);
@@ -280,9 +297,9 @@ fn panel_bar(cx: &mut Context<Desk>) -> gpui::Div {
                 .child("CHANGES"),
         )
         .child(
-            Button::new("git-refresh")
+            button("git-refresh")
                 .label("Refresh")
-                .xsmall()
+                .small()
                 .ghost()
                 .on_click(cx.listener(|desk, _, window, cx| {
                     desk.git_act(GitUi::Refresh, window, cx);
@@ -374,9 +391,9 @@ fn repo_head(
         .items_center()
         .gap_1()
         .child(
-            Button::new(format!("git-open-{key}"))
+            button(format!("git-open-{key}"))
                 .label(if open { "v" } else { ">" })
-                .xsmall()
+                .small()
                 .ghost()
                 .on_click(cx.listener(move |desk, _, window, cx| {
                     desk.git_act(GitUi::ToggleRepo(toggle_repo.clone()), window, cx);
@@ -391,9 +408,9 @@ fn repo_head(
                 .child(title),
         )
         .child(
-            Button::new(format!("git-branch-{key}"))
+            button(format!("git-branch-{key}"))
                 .label(format!("{branch}{counts}"))
-                .xsmall()
+                .small()
                 .ghost()
                 .disabled(busy)
                 .on_click(cx.listener(move |desk, _, window, cx| {
@@ -407,9 +424,9 @@ fn repo_head(
                 .child(dirty.to_string()),
         )
         .child(
-            Button::new(format!("git-sync-{key}"))
+            button(format!("git-sync-{key}"))
                 .label("Sync")
-                .xsmall()
+                .small()
                 .ghost()
                 .disabled(busy)
                 .on_click(cx.listener(move |desk, _, window, cx| {
@@ -421,9 +438,9 @@ fn repo_head(
 
 fn overflow_menu(key: &str, repo: String, desk: Entity<Desk>) -> impl IntoElement {
     let id = format!("git-more-{key}");
-    Button::new(id)
+    button(id)
         .label("...")
-        .xsmall()
+        .small()
         .ghost()
         .dropdown_menu(move |menu, _, _| {
             let menu = add_menu_item(menu, "Fetch", GitUi::Fetch(repo.clone()), desk.clone());
@@ -475,9 +492,9 @@ fn commit_box(
     let ai: AnyElement = if generating {
         div().px_1().child(Spinner::new()).into_any_element()
     } else {
-        Button::new(format!("git-ai-{key}"))
+        button(format!("git-ai-{key}"))
             .label("AI")
-            .xsmall()
+            .small()
             .ghost()
             .disabled(busy)
             .on_click(cx.listener(move |desk, _, window, cx| {
@@ -495,9 +512,9 @@ fn commit_box(
             )))
             .child(ai)
             .child(
-                Button::new(format!("git-commit-{key}"))
+                button(format!("git-commit-{key}"))
                     .label("Commit")
-                    .xsmall()
+                    .small()
                     .primary()
                     .disabled(busy)
                     .dropdown_menu(move |menu, _, _| {
@@ -624,9 +641,9 @@ fn change_group(
         );
     if !staged {
         header = header.child(
-            Button::new(format!("git-stage-all-{key}"))
+            button(format!("git-stage-all-{key}"))
                 .label("+")
-                .xsmall()
+                .small()
                 .ghost()
                 .tooltip("Stage all changes")
                 .on_click(cx.listener(move |desk, _, window, cx| {
@@ -679,9 +696,9 @@ fn file_row(repo: &str, file: &GitFileChange, staged: bool, cx: &mut Context<Des
                 .child(format!("{} {label}", kind_label(file.kind))),
         )
         .child(if staged {
-            Button::new(format!("git-unstage-{key}"))
+            button(format!("git-unstage-{key}"))
                 .label("Unstage")
-                .xsmall()
+                .small()
                 .ghost()
                 .on_click(cx.listener(move |desk, _, window, cx| {
                     desk.git_act(
@@ -697,9 +714,9 @@ fn file_row(repo: &str, file: &GitFileChange, staged: bool, cx: &mut Context<Des
             h_flex()
                 .gap_1()
                 .child(
-                    Button::new(format!("git-stage-{key}"))
+                    button(format!("git-stage-{key}"))
                         .label("Stage")
-                        .xsmall()
+                        .small()
                         .ghost()
                         .on_click(cx.listener(move |desk, _, window, cx| {
                             desk.git_act(
@@ -710,9 +727,9 @@ fn file_row(repo: &str, file: &GitFileChange, staged: bool, cx: &mut Context<Des
                         })),
                 )
                 .child(
-                    Button::new(format!("git-discard-{key}"))
+                    button(format!("git-discard-{key}"))
                         .label("Discard")
-                        .xsmall()
+                        .small()
                         .ghost()
                         .on_click(cx.listener(move |desk, _, window, cx| {
                             desk.git_act(
@@ -758,9 +775,9 @@ fn branch_menu(
             "local"
         };
         column = column.child(
-            Button::new(format!("git-checkout-{key}-{shown}"))
+            button(format!("git-checkout-{key}-{shown}"))
                 .label(format!("{name} · {mark}"))
-                .xsmall()
+                .small()
                 .ghost()
                 .selected(branch.current)
                 .on_click(cx.listener(move |desk, _, window, cx| {
@@ -780,9 +797,9 @@ fn branch_menu(
     let create_name = query.trim().to_string();
     let can_create = valid_git_ref(&create_name);
     column.child(
-        Button::new(format!("git-create-{key}"))
+        button(format!("git-create-{key}"))
             .label("Create branch")
-            .xsmall()
+            .small()
             .outline()
             .disabled(!can_create)
             .on_click(cx.listener(move |desk, _, window, cx| {
@@ -819,9 +836,9 @@ fn graph_section(state: &Desk, desk: &Entity<Desk>, cx: &mut Context<Desk>) -> g
         .border_t_1()
         .border_color(cx.theme().border)
         .child(
-            Button::new("git-graph-toggle")
+            button("git-graph-toggle")
                 .label(if open { "GRAPH  v" } else { "GRAPH  >" })
-                .xsmall()
+                .small()
                 .ghost()
                 .on_click(cx.listener(|desk, _, window, cx| {
                     desk.git_act(GitUi::GraphToggle, window, cx);
@@ -830,6 +847,7 @@ fn graph_section(state: &Desk, desk: &Entity<Desk>, cx: &mut Context<Desk>) -> g
     if !open {
         return section;
     }
+    section = section.size_full().min_h(px(0.));
     let mut tools = h_flex().px_2().gap_1().flex_wrap();
     for repo in repos {
         let selected = graph_repo.as_deref() == Some(repo.repo.as_str());
@@ -843,9 +861,9 @@ fn graph_section(state: &Desk, desk: &Entity<Desk>, cx: &mut Context<Desk>) -> g
         };
         let repo_key_name = repo.repo.clone();
         tools = tools.child(
-            Button::new(format!("git-graph-repo-{}", repo_key(&repo.repo)))
+            button(format!("git-graph-repo-{}", repo_key(&repo.repo)))
                 .label(name)
-                .xsmall()
+                .small()
                 .ghost()
                 .selected(selected)
                 .on_click(cx.listener(move |desk, _, window, cx| {
@@ -872,7 +890,8 @@ fn graph_section(state: &Desk, desk: &Entity<Desk>, cx: &mut Context<Desk>) -> g
     let mut rows = div()
         .id("git-graph-rows")
         .w_full()
-        .max_h(px(280.))
+        .flex_1()
+        .min_h(px(0.))
         .overflow_y_scroll()
         .flex()
         .flex_col();
@@ -907,9 +926,9 @@ fn filter_button(
 ) -> impl IntoElement {
     let next = filter.to_string();
     let id = format!("git-graph-filter-{filter}");
-    Button::new(id)
+    button(id)
         .label(label.to_string())
-        .xsmall()
+        .small()
         .ghost()
         .selected(current == filter)
         .on_click(cx.listener(move |desk, _, window, cx| {
@@ -925,9 +944,9 @@ fn graph_actions(repo: Option<String>, cx: &mut Context<Desk>) -> gpui::Div {
     h_flex()
         .gap_1()
         .child(
-            Button::new("git-graph-fetch")
+            icon_button("git-graph-fetch")
                 .icon(IconName::RotateCw)
-                .xsmall()
+                .small()
                 .ghost()
                 .tooltip("Fetch")
                 .accessibility_label("Fetch")
@@ -936,9 +955,9 @@ fn graph_actions(repo: Option<String>, cx: &mut Context<Desk>) -> gpui::Div {
                 })),
         )
         .child(
-            Button::new("git-graph-pull")
+            icon_button("git-graph-pull")
                 .icon(IconName::ArrowDown)
-                .xsmall()
+                .small()
                 .ghost()
                 .tooltip("Pull")
                 .accessibility_label("Pull")
@@ -947,9 +966,9 @@ fn graph_actions(repo: Option<String>, cx: &mut Context<Desk>) -> gpui::Div {
                 })),
         )
         .child(
-            Button::new("git-graph-push")
+            icon_button("git-graph-push")
                 .icon(IconName::ArrowUp)
-                .xsmall()
+                .small()
                 .ghost()
                 .tooltip("Push")
                 .accessibility_label("Push")
@@ -958,9 +977,9 @@ fn graph_actions(repo: Option<String>, cx: &mut Context<Desk>) -> gpui::Div {
                 })),
         )
         .child(
-            Button::new("git-graph-refresh")
+            icon_button("git-graph-refresh")
                 .icon(IconName::RefreshCw)
-                .xsmall()
+                .small()
                 .ghost()
                 .tooltip("Refresh")
                 .accessibility_label("Refresh")

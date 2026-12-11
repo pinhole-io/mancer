@@ -1,8 +1,9 @@
 //! Job form (with target and worktree controls) and the run list.
 
+use crate::control::button;
 use gpui::{Div, Entity, MouseButton, SharedString, Window, div, prelude::*, px};
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::form::{Field, v_form};
@@ -186,6 +187,7 @@ pub(super) fn open_job_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut 
                                 Checkbox::new("job-worktree")
                                     .checked(worktree)
                                     .label("Run in isolated git worktree")
+                                    .cursor_pointer()
                                     .on_click(move |_, _, cx| {
                                         desk_for_check.update(cx, |desk, cx| {
                                             desk.toggle_job_worktree();
@@ -226,14 +228,17 @@ pub(super) fn open_job_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut 
             .footer(
                 DialogFooter::new()
                     .child(DialogClose::new().trigger(|button| button.label("Close").ghost()))
-                    .child(Button::new("job-save").label("Save").primary().on_click(
-                        move |_, _, cx| {
-                            desk_for_save.update(cx, |desk, cx| {
-                                desk.save_job(cx);
-                                cx.notify();
-                            });
-                        },
-                    )),
+                    .child(
+                        button("job-save")
+                            .label("Save")
+                            .primary()
+                            .on_click(move |_, _, cx| {
+                                desk_for_save.update(cx, |desk, cx| {
+                                    desk.save_job(cx);
+                                    cx.notify();
+                                });
+                            }),
+                    ),
             )
     });
 }

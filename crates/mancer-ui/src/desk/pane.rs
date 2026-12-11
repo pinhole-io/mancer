@@ -1,11 +1,12 @@
 //! Thread header and the composer chrome.
 
+use crate::control::{button, icon_button};
 use gpui::{
     Anchor, Context, Div, Entity, Focusable as _, ScrollHandle, SharedString, div, prelude::*, px,
 };
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::combobox::{Combobox, ComboboxState};
 use gpui_kit::component::input::{InputToken, Textarea, TextareaState};
 use gpui_kit::component::list::ListItem;
@@ -22,72 +23,53 @@ use super::settings::Pane;
 use super::*;
 
 pub(super) const THREAD_COLUMN_WIDTH: f32 = 560.;
-const BAR_HEIGHT: f32 = 36.;
+pub(super) const BAR_HEIGHT: f32 = 36.;
 
-pub(super) struct PaneToggles {
-    pub(super) code: bool,
-    pub(super) term: bool,
-    pub(super) git: bool,
-}
-
-/// Thread header bar with the active title and right-aligned actions.
+/// Thread header bar. The title stays on the left and the actions stay on the right.
 pub(super) fn thread_head(
     cx: &mut Context<Desk>,
     title: SharedString,
     pane: Pane,
     choices: Vec<NewChatChoice>,
-    has_folder: bool,
-    toggles: PaneToggles,
+    surface_open: bool,
     can_clear: bool,
 ) -> Div {
     let settings_on = pane == Pane::Settings;
     let desk_handle = cx.entity();
 
-    let mut actions = h_flex().flex_none().items_center().gap_1();
-    if settings_on {
-        actions = actions.child(
-            Button::new("settings")
-                .icon(IconName::ChevronLeft)
-                .label("Back to Chat")
-                .xsmall()
-                .outline()
-                .tooltip("Close Settings and return to chat")
-                .on_click(cx.listener(|desk, _, _, cx| {
-                    desk.pane = Pane::Chat;
-                    cx.emit(DeskEvent::CloseSettings);
-                    cx.notify();
-                })),
-        );
-    } else {
-        let new_chat_btn = Button::new("new-chat")
-            .icon(IconName::Plus)
-            .label("New")
-            .dropdown_caret(true)
-            .xsmall()
-            .outline()
-            .tooltip("Start a new thread")
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                if choices.is_empty() {
-                    menu = menu.item(PopupMenuItem::new("No targets saved").disabled(true));
-                } else {
-                    for choice in choices.clone() {
-                        let desk = desk_handle.clone();
-                        let label: SharedString = choice.menu_label().into();
-                        menu =
-                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                desk.update(cx, |desk, cx| {
-                                    desk.choose_new_chat(choice.clone());
-                                    desk.composer.focus_handle(cx).focus(window, cx);
-                                    cx.notify();
-                                });
-                            }));
-                    }
+    let new_chat_btn = button("new-chat")
+        .icon(IconName::Plus)
+        .label("New")
+        .dropdown_caret(true)
+        .xsmall()
+        .outline()
+        .tooltip("Start a new thread")
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+            if choices.is_empty() {
+                menu = menu.item(PopupMenuItem::new("No targets saved").disabled(true));
+            } else {
+                for choice in choices.clone() {
+                    let desk = desk_handle.clone();
+                    let label: SharedString = choice.menu_label().into();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        desk.update(cx, |desk, cx| {
+                            desk.choose_new_chat(choice.clone());
+                            desk.composer.focus_handle(cx).focus(window, cx);
+                            cx.notify();
+                        });
+                    }));
                 }
-                menu
-            });
+            }
+            menu
+        });
 
-        actions = actions.child(new_chat_btn).child(
-            Button::new("clear-chat")
+    let actions = h_flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .child(new_chat_btn)
+        .child(
+            button("clear-chat")
                 .label("Clear")
                 .xsmall()
                 .ghost()
@@ -97,60 +79,45 @@ pub(super) fn thread_head(
                     desk.clear_chat();
                     cx.notify();
                 })),
-        );
-
-        if has_folder {
-            actions = actions
-                .child(
-                    Button::new("code-pane")
-                        .icon(Icon::from(AssetIcon::Code))
-                        .label("Code")
-                        .xsmall()
-                        .ghost()
-                        .selected(toggles.code)
-                        .tooltip_with_action("Toggle Code panel", &super::ToggleCode, None)
-                        .on_click(cx.listener(|desk, _, window, cx| {
-                            desk.toggle_code(&super::ToggleCode, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("term-pane")
-                        .icon(IconName::SquareTerminal)
-                        .label("Terminal")
-                        .xsmall()
-                        .ghost()
-                        .selected(toggles.term)
-                        .tooltip_with_action("Toggle Terminal panel", &super::ToggleTerminal, None)
-                        .on_click(cx.listener(|desk, _, window, cx| {
-                            desk.toggle_terminal(&super::ToggleTerminal, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("git-pane")
-                        .label("Git")
-                        .xsmall()
-                        .ghost()
-                        .selected(toggles.git)
-                        .tooltip_with_action("Toggle Git panel", &super::ToggleGit, None)
-                        .on_click(cx.listener(|desk, _, window, cx| {
-                            desk.toggle_git(&super::ToggleGit, window, cx);
-                        })),
-                );
-        }
-
-        actions = actions.child(
-            Button::new("settings")
+        )
+        .child(
+            button("open-surface")
+                .label("Open")
+                .xsmall()
+                .ghost()
+                .selected(surface_open)
+                .tooltip("Open a surface")
+                .on_click(cx.listener(move |desk, _, _, cx| {
+                    // A click outside closes the list first. Skip the toggle
+                    // when that click landed on this button.
+                    if desk.surface_open == surface_open {
+                        desk.surface_open = !desk.surface_open;
+                        cx.notify();
+                    }
+                })),
+        )
+        .child(
+            button("settings")
                 .icon(IconName::Settings)
                 .label("Settings")
                 .xsmall()
                 .ghost()
-                .tooltip("Open Settings")
-                .on_click(cx.listener(|desk, _, window, cx| {
-                    desk.open_settings(window, cx);
+                .selected(settings_on)
+                .tooltip(if settings_on {
+                    "Close Settings"
+                } else {
+                    "Open Settings"
+                })
+                .on_click(cx.listener(move |desk, _, window, cx| {
+                    if settings_on {
+                        desk.pane = Pane::Chat;
+                        cx.emit(DeskEvent::CloseSettings);
+                    } else {
+                        desk.open_settings(window, cx);
+                    }
                     cx.notify();
                 })),
         );
-    }
 
     h_flex()
         .h(px(BAR_HEIGHT))
@@ -230,7 +197,7 @@ pub(super) fn agent_start(
         let key = choice.row_key();
         let row_id: SharedString = format!("start-{key}").into();
         column = column.child(
-            Button::new(row_id)
+            button(row_id)
                 .label(choice.start_label())
                 .w_full()
                 .when(marked, |btn| btn.primary())
@@ -292,7 +259,7 @@ pub(super) fn input_panel(
     let left_tools = h_flex()
         .gap_1()
         .child(
-            Button::new("add-context")
+            icon_button("add-context")
                 .icon(IconName::Plus)
                 .xsmall()
                 .ghost()
@@ -302,7 +269,7 @@ pub(super) fn input_panel(
                 })),
         )
         .child(
-            Button::new("insert-slash")
+            icon_button("insert-slash")
                 .icon(Icon::from(AssetIcon::Slash))
                 .xsmall()
                 .ghost()
@@ -314,7 +281,7 @@ pub(super) fn input_panel(
     let mut right_tools = h_flex().gap_1();
     if let Some(folder_chip) = folder {
         right_tools = right_tools.child(
-            Button::new("folder-chip")
+            button("folder-chip")
                 .label(folder_chip)
                 .icon(IconName::Folder)
                 .xsmall()
@@ -378,11 +345,10 @@ pub(super) fn input_panel(
 
     if running {
         right_tools = right_tools.child(
-            Button::new("cancel-turn")
+            button("cancel-turn")
                 .label("Cancel")
                 .xsmall()
                 .h(px(24.))
-                .px_2()
                 .danger()
                 .on_click(cx.listener(|desk, _, _, cx| {
                     desk.cancel_current_turn();
@@ -391,7 +357,7 @@ pub(super) fn input_panel(
         );
     } else {
         right_tools = right_tools.child(
-            Button::new("send-prompt")
+            icon_button("send-prompt")
                 .icon(IconName::ArrowUp)
                 .xsmall()
                 .size(px(24.))
@@ -454,6 +420,7 @@ pub(super) fn input_panel(
                             let picked_index = index;
                             let hover = desk.clone();
                             ListItem::new(item_id)
+                                .cursor_pointer()
                                 .selected(index == suggest_index)
                                 .child(
                                     div()
@@ -519,6 +486,7 @@ pub(super) fn input_panel(
                     let picked_index = index;
                     let hover = desk.clone();
                     ListItem::new(item_id)
+                        .cursor_pointer()
                         .selected(index == suggest_index)
                         .child(div().text_xs().truncate().child(label))
                         .on_mouse_enter(move |_, _, cx| {

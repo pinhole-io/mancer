@@ -29,7 +29,7 @@ pub use git::{
 };
 pub use memory::{
     MEMORY_CLOSE, MEMORY_OPEN, SYSTEM_CLOSE, SYSTEM_OPEN, is_memory_marker, strip_memory,
-    strip_system, wrap_system,
+    strip_system, visible_user_text, wrap_system,
 };
 pub use message::{
     AgentConfig, AgentSection, ApprovalList, BotConfig, BotId, BotList, BotPresence, BotSummary,
