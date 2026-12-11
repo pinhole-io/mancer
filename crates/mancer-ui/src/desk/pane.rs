@@ -216,6 +216,8 @@ pub(super) struct PanelState {
     pub(super) model: SharedString,
     pub(super) thinking: SharedString,
     pub(super) folder: Option<SharedString>,
+    /// Full directory path. The chip shows only the last segment.
+    pub(super) folder_path: Option<SharedString>,
     pub(super) can_pick_folder: bool,
     pub(super) has_folder: bool,
     pub(super) ready: bool,
@@ -242,6 +244,7 @@ pub(super) fn input_panel(
         model,
         thinking,
         folder,
+        folder_path,
         can_pick_folder,
         has_folder,
         ready,
@@ -257,6 +260,7 @@ pub(super) fn input_panel(
     } = state;
 
     let left_tools = h_flex()
+        .flex_shrink_0()
         .gap_1()
         .child(
             icon_button("add-context")
@@ -278,14 +282,22 @@ pub(super) fn input_panel(
                 })),
         );
 
-    let mut right_tools = h_flex().gap_1();
+    // The row is one line. A long folder name shrinks. It must not cover the slash control.
+    // Do not clip this row. The model menu opens above it.
+    let mut right_tools = h_flex().min_w(px(0.)).flex_1().justify_end().gap_1();
     if let Some(folder_chip) = folder {
+        let folder_tip = folder_path.unwrap_or_else(|| folder_chip.clone());
         right_tools = right_tools.child(
             button("folder-chip")
                 .label(folder_chip)
                 .icon(IconName::Folder)
                 .xsmall()
                 .ghost()
+                .min_w(px(48.))
+                .max_w(px(140.))
+                .flex_shrink_1()
+                .overflow_hidden()
+                .tooltip(folder_tip)
                 .disabled(!can_pick_folder)
                 .on_click(cx.listener(|desk, _, _, cx| {
                     desk.pick_folder(cx);
@@ -299,6 +311,7 @@ pub(super) fn input_panel(
     right_tools = right_tools
         .child(
             div()
+                .flex_shrink_0()
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|desk, _, _, _| {
@@ -325,22 +338,24 @@ pub(super) fn input_panel(
                 ),
         )
         .child(
-            Combobox::new(&thinking_combo)
-                .xsmall()
-                .appearance(false)
-                .p_0()
-                .border_0()
-                .h_auto()
-                .menu_width(px(160.))
-                .search_placeholder("Search thinking...")
-                .render_trigger(move |trigger, _, cx| {
-                    let label = trigger
-                        .selection()
-                        .first()
-                        .map(|(_, item)| item.label.clone())
-                        .unwrap_or_else(|| thinking_fallback.clone());
-                    chip_trigger("thinking-chip", label, trigger.is_open(), cx)
-                }),
+            div().flex_shrink_0().child(
+                Combobox::new(&thinking_combo)
+                    .xsmall()
+                    .appearance(false)
+                    .p_0()
+                    .border_0()
+                    .h_auto()
+                    .menu_width(px(160.))
+                    .search_placeholder("Search thinking...")
+                    .render_trigger(move |trigger, _, cx| {
+                        let label = trigger
+                            .selection()
+                            .first()
+                            .map(|(_, item)| item.label.clone())
+                            .unwrap_or_else(|| thinking_fallback.clone());
+                        chip_trigger("thinking-chip", label, trigger.is_open(), cx)
+                    }),
+            ),
         );
 
     if running {
@@ -349,6 +364,7 @@ pub(super) fn input_panel(
                 .label("Cancel")
                 .xsmall()
                 .h(px(24.))
+                .flex_shrink_0()
                 .danger()
                 .on_click(cx.listener(|desk, _, _, cx| {
                     desk.cancel_current_turn();
@@ -361,6 +377,7 @@ pub(super) fn input_panel(
                 .icon(IconName::ArrowUp)
                 .xsmall()
                 .size(px(24.))
+                .flex_shrink_0()
                 .when(ready, |btn| btn.primary())
                 .when(!ready, |btn| btn.ghost().disabled(true))
                 .on_click(cx.listener(|desk, _, window, cx| {
@@ -370,11 +387,13 @@ pub(super) fn input_panel(
     }
 
     let toolbar = div()
+        .w_full()
+        .min_w(px(0.))
         .px_2()
         .pb_2()
         .flex()
         .items_center()
-        .justify_between()
+        .gap_2()
         .child(left_tools)
         .child(right_tools);
 
@@ -511,6 +530,7 @@ pub(super) fn input_panel(
     };
     let card = div()
         .w_full()
+        .min_w(px(0.))
         .rounded(cx.theme().radius_lg)
         .bg(cx.theme().input)
         .border_1()
@@ -572,6 +592,7 @@ fn chip_trigger(
         .id(id)
         .h(px(24.))
         .px_2()
+        .flex_shrink_0()
         .rounded(cx.theme().radius)
         .bg(bg)
         .hover(|s| s.bg(cx.theme().secondary_hover))
@@ -581,10 +602,19 @@ fn chip_trigger(
         .text_xs()
         .text_color(cx.theme().foreground)
         .cursor_pointer()
-        .child(div().max_w(px(160.)).truncate().child(label))
+        .child(
+            div()
+                .max_w(px(160.))
+                .min_w(px(0.))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(label),
+        )
         .child(
             Icon::new(IconName::ChevronDown)
                 .xsmall()
+                .flex_shrink_0()
                 .text_color(cx.theme().muted_foreground),
         )
 }

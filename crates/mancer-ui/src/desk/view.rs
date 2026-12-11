@@ -204,7 +204,9 @@ impl Desk {
             String::new()
         };
         let suggest_lift = self.suggestion_lift(suggest_count, &motion_key, window);
-        let folder_chip: Option<SharedString> = if let Some(folder) = self.active_folder() {
+        let folder_path: Option<SharedString> =
+            self.active_folder().map(|folder| folder.to_string().into());
+        let folder_chip: Option<SharedString> = if let Some(folder) = folder_path.as_deref() {
             Some(folder_label(folder).into())
         } else if can_pick_folder {
             Some("folder".into())
@@ -222,6 +224,7 @@ impl Desk {
                     model: model_label,
                     thinking: thinking_level,
                     folder: folder_chip,
+                    folder_path,
                     can_pick_folder,
                     has_folder,
                     ready,
