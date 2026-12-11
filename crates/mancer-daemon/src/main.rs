@@ -14,6 +14,7 @@ struct Cli {
     #[arg(long, num_args = 1..)]
     agent: Vec<String>,
     /// Directory that holds `config.lua` and `middleware/`.
+    /// The default is `$MANCER_CONFIG` or `~/.mancer`.
     #[arg(long)]
     config: Option<PathBuf>,
     /// Project directory used by `inside` and `outside` rules.
@@ -46,9 +47,19 @@ fn main() -> ExitCode {
             }
         },
     };
+    let config = match cli.config {
+        Some(path) => path,
+        None => match mancer_daemon::default_config_dir() {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!("mancerd: {error}");
+                return ExitCode::from(1);
+            }
+        },
+    };
     let settings = Settings::new(project, cli.socket.unwrap_or_else(default_socket_path))
         .with_agent(cli.agent)
-        .with_config_dir(cli.config);
+        .with_config_dir(Some(config));
     if let Err(error) = Daemon::run(settings) {
         eprintln!("mancerd: {error}");
         return ExitCode::from(1);

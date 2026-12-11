@@ -2,7 +2,7 @@
 //!
 //! Commits land on `refs/mancer/log/<review_id>`. The branch `mancer/<id>` stays put.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use mancer_protocol::valid_git_sha;
@@ -173,6 +173,7 @@ fn host(worktree: &Path) -> Command {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
     use mancer_protocol::Decision;

@@ -1,6 +1,6 @@
 //! Named agents. Each thread gets its own process.
 
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -894,25 +894,38 @@ pub(crate) fn thread_for_review(
     })
 }
 
+fn ensure_config_dir(roster: &Mutex<Roster>) -> Result<PathBuf, String> {
+    if let Some(dir) = lock(roster).config_dir.clone() {
+        return Ok(dir);
+    }
+    let dir = crate::titles::state_dir(None);
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("failed to create {}: {error}", dir.display()))?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    lock(roster).config_dir = Some(dir.clone());
+    Ok(dir)
+}
+
 pub(crate) fn install_missing(
     roster: &Mutex<Roster>,
     desired: &[AgentSpec],
 ) -> Vec<(String, String)> {
-    let (from_cli, has_dir, current) = {
-        let roster = lock(roster);
-        (
-            roster.from_cli,
-            roster.config_dir.is_some(),
-            roster
-                .entries
-                .iter()
-                .map(|entry| entry.spec.clone())
-                .collect::<Vec<_>>(),
-        )
-    };
-    if from_cli || !has_dir {
+    if lock(roster).from_cli {
         return Vec::new();
     }
+    if let Err(error) = ensure_config_dir(roster) {
+        return desired
+            .iter()
+            .map(|spec| (spec.name.clone(), error.clone()))
+            .collect();
+    }
+    let current = {
+        lock(roster)
+            .entries
+            .iter()
+            .map(|entry| entry.spec.clone())
+            .collect::<Vec<_>>()
+    };
     let steps = plan(&current, desired);
     let mut errors = Vec::new();
     for spec in desired {
@@ -938,14 +951,13 @@ pub(crate) async fn save(
     desired: Vec<AgentSpec>,
     install_errors: Vec<(String, String)>,
 ) -> Result<Vec<AgentView>, String> {
-    let (from_cli, config_dir, current) = {
+    let (from_cli, current) = {
         let roster = lock(roster);
         if roster.applying {
             return Err("agents are updating".to_string());
         }
         (
             roster.from_cli,
-            roster.config_dir.clone(),
             roster
                 .entries
                 .iter()
@@ -956,9 +968,7 @@ pub(crate) async fn save(
     if from_cli {
         return Err("stop mancerd and start it without --agent".to_string());
     }
-    let Some(dir) = config_dir else {
-        return Err("mancerd has no config directory".to_string());
-    };
+    let dir = ensure_config_dir(roster)?;
     write_catalog(&dir, &desired)?;
     lock(roster).applying = true;
     let guard = ApplyFlag(roster);

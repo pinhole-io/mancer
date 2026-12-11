@@ -20,6 +20,7 @@ mod thread_log;
 mod thread_ops;
 mod titles;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -199,6 +200,19 @@ impl Drop for Daemon {
 /// Credential values stay in the environment. They are not command arguments.
 pub fn exec_clean_agent_env() -> ! {
     agents::exec_clean_agent_env()
+}
+
+/// Directory for `config.lua` when `--config` is omitted.
+///
+/// The path is `$MANCER_CONFIG` or `~/.mancer`. The directory mode is `0700`.
+pub fn default_config_dir() -> Result<PathBuf, DaemonError> {
+    let dir = titles::state_dir(None);
+    std::fs::create_dir_all(&dir).map_err(|source| DaemonError::Io {
+        path: dir.clone(),
+        source,
+    })?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    Ok(dir)
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, DaemonError> {
