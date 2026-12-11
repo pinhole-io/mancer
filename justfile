@@ -2,7 +2,7 @@
 default *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    export MANCER_CONFIG="${MANCER_CONFIG:-examples/config}"
+    export MANCER_CONFIG="${MANCER_CONFIG:-${HOME:-.}/.mancer/config}"
     umask 077
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
         bin_dir="${CARGO_TARGET_DIR}/debug"

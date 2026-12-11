@@ -4,6 +4,7 @@ mod agents;
 mod bots;
 mod checkpoint;
 mod chief;
+mod config_seed;
 mod features;
 mod fs;
 mod git;
@@ -20,7 +21,6 @@ mod thread_log;
 mod thread_ops;
 mod titles;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -204,14 +204,11 @@ pub fn exec_clean_agent_env() -> ! {
 
 /// Directory for `config.lua` when `--config` is omitted.
 ///
-/// The path is `$MANCER_CONFIG` or `~/.mancer`. The directory mode is `0700`.
+/// The path is `$MANCER_CONFIG` or `~/.mancer`. A missing directory is created
+/// at mode `0700` and receives the starter Lua files.
 pub fn default_config_dir() -> Result<PathBuf, DaemonError> {
     let dir = titles::state_dir(None);
-    std::fs::create_dir_all(&dir).map_err(|source| DaemonError::Io {
-        path: dir.clone(),
-        source,
-    })?;
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    config_seed::prepare_config_dir(&dir)?;
     Ok(dir)
 }
 

@@ -94,6 +94,9 @@ async fn listen(
     stop: Arc<AtomicBool>,
     ready: &mut Option<Sender<Result<(), DaemonError>>>,
 ) -> Result<(), DaemonError> {
+    if let Some(dir) = settings.config_dir.as_deref() {
+        crate::config_seed::prepare_config_dir(dir)?;
+    }
     // The socket file is the ready signal for the window. Create it after startup.
     let porque = open_porque().await;
     let cancel = CancellationToken::new();
