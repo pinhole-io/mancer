@@ -10,8 +10,8 @@ use mancer_lua::{
     EventPayload, HookScope, InMemoryStore, Reload, Runtime, TurnEnd, UpdateEffect, UpdateInput,
 };
 use mancer_protocol::{
-    BotId, CODE_TURN, Decision, MemoryMarker, RequestSource, ServerNotice, ToolKind, TurnSource,
-    cap,
+    BotId, CODE_TURN, Decision, LogKind, MemoryMarker, RequestSource, ServerNotice, ToolKind,
+    TurnSource, cap,
 };
 use porque::turn::TurnContextPacket;
 use porque::{AgentScope, AppState};
@@ -284,6 +284,7 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
         } => {
             let record_acp = matches!(brain.as_ref(), Brain::Acp { .. });
             brain.set_thread_id(&thread_id);
+            let log = crate::agents::logs(&roster);
             let res = run_agent_exec(
                 &hub,
                 &lua,
@@ -294,6 +295,7 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
                 &agent_name,
                 &thread_id,
                 &folder,
+                &log,
                 &brain,
                 &effect.text,
                 live,
@@ -475,6 +477,7 @@ async fn run_agent_exec(
     _agent_name: &str,
     thread_id: &str,
     folder: &Path,
+    log: &crate::thread_log::ThreadLog,
     brain: &Brain,
     prompt_text: &str,
     live: bool,
@@ -482,6 +485,7 @@ async fn run_agent_exec(
 ) -> Result<String, String> {
     let failed = Arc::new(Mutex::new(None));
     let transcript = Arc::new(Mutex::new(String::new()));
+    let turn_log = TurnLog::open(log, _agent_name, thread_id, folder, prompt_text);
 
     match brain {
         Brain::Acp { handle, .. } => {
@@ -497,6 +501,7 @@ async fn run_agent_exec(
             let update_lua = Arc::clone(lua);
             let update_source = source.clone();
             let update_scope = scope.clone();
+            let update_log = turn_log.clone();
 
             let mut prompt_fut = Box::pin(handle.prompt_async(&prompt, move |update| {
                 let shown = observe(
@@ -516,6 +521,7 @@ async fn run_agent_exec(
                             &shown,
                             live,
                         );
+                        update_log.push(LogKind::Assistant, &shown);
                     }
                     UpdateKind::ToolCall
                         if live
@@ -530,12 +536,19 @@ async fn run_agent_exec(
                             input: update.tool_input.clone(),
                             output: update.tool_output.clone(),
                         });
+                        update_log.tool(
+                            &shown,
+                            &update.tool_id,
+                            &update.tool_input,
+                            &update.tool_output,
+                        );
                     }
                     UpdateKind::Thinking if live && !shown.is_empty() => {
                         update_hub.send_event(ServerNotice::Thinking {
                             source: update_source.clone(),
                             text: clip(&shown, 8_000),
                         });
+                        update_log.push(LogKind::Thinking, &shown);
                     }
                     UpdateKind::Assistant
                     | UpdateKind::ToolCall
@@ -582,6 +595,7 @@ async fn run_agent_exec(
             let update_lua = Arc::clone(lua);
             let update_source = source.clone();
             let update_scope = scope.clone();
+            let update_log = turn_log.clone();
 
             let prompt_fut = session.prompt(
                 prompt_text,
@@ -609,6 +623,7 @@ async fn run_agent_exec(
                             &shown,
                             live,
                         );
+                        update_log.push(LogKind::Assistant, &shown);
                     }
                     TurnTrace::Thinking(text) => {
                         if text.is_empty() {
@@ -623,7 +638,11 @@ async fn run_agent_exec(
                             &update,
                             &update_failed,
                         );
-                        if !live || shown.is_empty() {
+                        if shown.is_empty() {
+                            return;
+                        }
+                        update_log.push(LogKind::Thinking, &shown);
+                        if !live {
                             return;
                         }
                         update_hub.send_event(ServerNotice::Thinking {
@@ -644,7 +663,11 @@ async fn run_agent_exec(
                             &update,
                             &update_failed,
                         );
-                        if !live || shown.is_empty() {
+                        if shown.is_empty() {
+                            return;
+                        }
+                        update_log.tool(&shown, "", "", "");
+                        if !live {
                             return;
                         }
                         update_hub.send_event(ServerNotice::Tool {
@@ -682,6 +705,158 @@ async fn run_agent_exec(
             }
             Ok(reply.text)
         }
+    }
+}
+
+const MAX_CHECKPOINTS: u32 = 32;
+
+#[derive(Clone)]
+struct TurnLog {
+    state: Arc<Mutex<TurnState>>,
+}
+
+struct TurnState {
+    log: crate::thread_log::ThreadLog,
+    agent: String,
+    thread_id: String,
+    folder: PathBuf,
+    review_id: String,
+    pending_kind: Option<LogKind>,
+    pending: String,
+    checkpoints: u32,
+    finished: bool,
+}
+
+impl TurnLog {
+    fn open(
+        log: &crate::thread_log::ThreadLog,
+        agent: &str,
+        thread_id: &str,
+        folder: &Path,
+        prompt: &str,
+    ) -> Self {
+        let review_id = crate::review::worktree_id(folder).unwrap_or_default();
+        let turn = Self {
+            state: Arc::new(Mutex::new(TurnState {
+                log: log.clone(),
+                agent: agent.to_string(),
+                thread_id: thread_id.to_string(),
+                folder: folder.to_path_buf(),
+                review_id,
+                pending_kind: None,
+                pending: String::new(),
+                checkpoints: 0,
+                finished: false,
+            })),
+        };
+        turn.push(LogKind::User, prompt);
+        turn
+    }
+
+    fn push(&self, kind: LogKind, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut state = lock(&self.state);
+        if state.pending_kind == Some(kind) {
+            state.pending.push_str(text);
+            return;
+        }
+        state.flush();
+        state.pending_kind = Some(kind);
+        state.pending = text.to_string();
+    }
+
+    fn tool(&self, title: &str, tool_id: &str, input: &str, output: &str) {
+        let mut state = lock(&self.state);
+        state.flush();
+        let mut text = title.to_string();
+        if !input.is_empty() {
+            text.push('\n');
+            text.push_str(input);
+        }
+        if !output.is_empty() {
+            text.push('\n');
+            text.push_str(output);
+        }
+        let _ = state.append(LogKind::Tool, &text, tool_id);
+        state.checkpoint();
+    }
+}
+
+impl Drop for TurnLog {
+    fn drop(&mut self) {
+        let mut state = lock(&self.state);
+        if state.finished {
+            return;
+        }
+        state.finished = true;
+        state.flush();
+        state.checkpoint();
+    }
+}
+
+impl TurnState {
+    fn flush(&mut self) {
+        let Some(kind) = self.pending_kind.take() else {
+            return;
+        };
+        let text = std::mem::take(&mut self.pending);
+        if text.is_empty() {
+            return;
+        }
+        let actor = if kind == LogKind::User {
+            "user".to_string()
+        } else {
+            self.agent.clone()
+        };
+        let _ = self.append_as(&actor, kind, &text, "");
+    }
+
+    fn append(&mut self, kind: LogKind, text: &str, tool_id: &str) -> Result<(), String> {
+        let actor = if kind == LogKind::User {
+            "user".to_string()
+        } else {
+            self.agent.clone()
+        };
+        self.append_as(&actor, kind, text, tool_id)
+    }
+
+    fn append_as(
+        &mut self,
+        actor: &str,
+        kind: LogKind,
+        text: &str,
+        tool_id: &str,
+    ) -> Result<(), String> {
+        self.log.append(
+            &self.agent,
+            &self.thread_id,
+            crate::thread_log::LogDraft {
+                actor: actor.to_string(),
+                kind,
+                text: text.to_string(),
+                tool_id: tool_id.to_string(),
+                paths: Vec::new(),
+                commit: String::new(),
+                parent: 0,
+            },
+        )?;
+        Ok(())
+    }
+
+    fn checkpoint(&mut self) {
+        if self.review_id.is_empty() || self.checkpoints >= MAX_CHECKPOINTS {
+            return;
+        }
+        let Ok(Some(captured)) =
+            crate::checkpoint::capture(&self.folder, &self.review_id, &self.agent)
+        else {
+            return;
+        };
+        self.checkpoints += 1;
+        let _ =
+            crate::thread_ops::record_capture(&self.log, &self.agent, &self.thread_id, &captured);
     }
 }
 

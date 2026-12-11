@@ -70,6 +70,15 @@ pub const METHOD_GIT_BRANCHES: &str = "git/branches";
 pub const METHOD_GIT_CHECKOUT: &str = "git/checkout";
 pub const METHOD_GIT_GRAPH: &str = "git/graph";
 pub const METHOD_GIT_GENERATE_COMMIT_MESSAGE: &str = "git/generate_commit_message";
+pub const METHOD_THREAD_LOG: &str = "thread/log";
+pub const METHOD_THREAD_REWIND: &str = "thread/rewind";
+pub const METHOD_THREAD_COMMENT: &str = "thread/comment";
+pub const METHOD_THREAD_MOUNT: &str = "thread/mount";
+
+/// Most characters in one log text field.
+pub const MAX_LOG_TEXT: usize = 8_000;
+/// Most records `session/open` and `thread/log` return.
+pub const MAX_LOG_PAGE: usize = 200;
 
 /// Most bytes in one workspace path.
 pub const MAX_FS_PATH: usize = 1_024;
@@ -544,6 +553,65 @@ pub struct TranscriptLine {
     pub text: String,
 }
 
+fn u64_is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// One kind of record in a thread log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogKind {
+    User,
+    Assistant,
+    Thinking,
+    Tool,
+    Files,
+    Comment,
+    Checkpoint,
+}
+
+/// One ordered change in an agent thread.
+///
+/// `parent` is the seq a comment refers to. Zero means the comment has no parent.
+/// `commit` is a git object id for a file checkpoint. Empty for a message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogRecord {
+    pub seq: u64,
+    pub actor: String,
+    pub kind: LogKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub commit: String,
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub parent: u64,
+}
+
+/// A page of a thread log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadLogPage {
+    pub records: Vec<LogRecord>,
+    pub head: u64,
+}
+
+/// The tree a rewind restored.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRewind {
+    pub seq: u64,
+    pub commit: String,
+}
+
+/// A worktree mounted again from an archive ref.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadMount {
+    pub folder: String,
+    pub review_id: String,
+}
+
 /// One slash command advertised by an ACP agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlashCommand {
@@ -573,6 +641,12 @@ pub struct OpenedThread {
     /// Slash commands from the ACP agent. Empty for the chief, a bot, and HTTP Harn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<SlashCommand>,
+    /// Tail of the thread log. Empty when the thread has no log yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<LogRecord>,
+    /// Highest seq in the log. Zero when the log is empty.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub log_seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

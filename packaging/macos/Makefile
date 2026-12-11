@@ -1,7 +1,7 @@
 .PHONY: start
 
-# Start mancerd, wait until it accepts, then open the window.
-# mancerd starts ./mancer-mcp when an agent connects.
+# Start mancerd, then mancer-mcp, then the window.
+# mancer-mcp starts immediately. It does not wait for the socket.
 start:
 	@set -eu; \
 	test -x ./mancerd; \
@@ -14,15 +14,12 @@ start:
 	fi; \
 	mkdir -p "$$(dirname "$$socket")"; \
 	log="$$(dirname "$$socket")/mancerd.log"; \
+	mcp_log="$$(dirname "$$socket")/mancer-mcp.log"; \
 	: >"$$log"; \
+	: >"$$mcp_log"; \
 	./mancerd --socket "$$socket" >>"$$log" 2>&1 & \
-	pid=$$!; \
-	trap 'kill "$$pid" 2>/dev/null || true; wait "$$pid" 2>/dev/null || true' EXIT INT TERM; \
-	while [ ! -S "$$socket" ]; do \
-		if ! kill -0 "$$pid" 2>/dev/null; then \
-			echo "mancerd exited before the socket was ready. See $$log" >&2; \
-			exit 1; \
-		fi; \
-		sleep 0.2; \
-	done; \
+	daemon_pid=$$!; \
+	./mancer-mcp "$$socket" >>"$$mcp_log" 2>&1 & \
+	mcp_pid=$$!; \
+	trap 'kill "$$daemon_pid" "$$mcp_pid" 2>/dev/null || true; wait "$$daemon_pid" "$$mcp_pid" 2>/dev/null || true' EXIT INT TERM; \
 	./mancer-ui

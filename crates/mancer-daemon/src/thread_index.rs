@@ -18,6 +18,7 @@ pub(crate) struct StoredThread {
     pub(crate) preview: String,
     pub(crate) updated_at: String,
     pub(crate) folder: String,
+    pub(crate) review_id: String,
     pub(crate) lines: Vec<TranscriptLine>,
 }
 
@@ -92,6 +93,7 @@ impl ThreadIndex {
                     "preview": row.preview,
                     "updated_at": row.updated_at,
                     "folder": row.folder,
+                    "review_id": row.review_id,
                     "lines": row.lines,
                 })
             })
@@ -146,6 +148,11 @@ fn read_threads(path: &Path) -> BTreeMap<(String, String), StoredThread> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let review_id = item
+            .get("review_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let lines = item
             .get("lines")
             .cloned()
@@ -159,6 +166,7 @@ fn read_threads(path: &Path) -> BTreeMap<(String, String), StoredThread> {
                 preview,
                 updated_at,
                 folder,
+                review_id,
                 lines,
             },
         );
@@ -182,6 +190,7 @@ mod tests {
             preview: "hi".to_string(),
             updated_at: "2026-12-02T18:00:00Z".to_string(),
             folder: "/work".to_string(),
+            review_id: String::new(),
             lines: vec![TranscriptLine {
                 role: LineRole::User,
                 text: "hi".to_string(),

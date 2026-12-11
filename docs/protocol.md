@@ -99,6 +99,8 @@ Result:
 
 `role` is `user`, `assistant`, `thinking`, or `tool`. `folder` is `null` when the target has no host directory.
 
+`records` is the tail of the thread log. `log_seq` is the highest seq. Both are absent when the log is empty. A record kind is `user`, `assistant`, `thinking`, `tool`, `files`, `comment`, or `checkpoint`.
+
 `commands` lists the slash commands the ACP agent advertised. Each command has `name`, `description`, and an optional `hint`. A missing `commands` field is an empty list. The chief, a bot, and an embedded Harn session send an empty list.
 
 ### `session/threads`
@@ -159,6 +161,95 @@ Params:
 Result: one `OpenedThread` for the same chat, with `lines` empty.
 
 The call drops the saved transcript for that target. A running turn is rejected. An agent clear can open a new thread id in the same folder. The result uses that id.
+
+## Thread log
+
+The log is one JSONL file per agent thread. A record stores `seq`, `actor`, and `kind`. A file record stores paths and a commit id. It does not store file bodies.
+
+A new agent thread on a git root runs in `.mancer/worktrees/<id>`. Checkpoint commits go to `refs/mancer/log/<id>`. They are not on branch `mancer/<id>`.
+
+### `thread/log`
+
+Params:
+
+```json
+{
+  "session_id": "...",
+  "target": { "kind": "agent", "agent": "harn", "thread_id": "t-1" },
+  "after": 0,
+  "limit": 200
+}
+```
+
+`after` and `limit` are optional. `limit` is at most 200.
+
+Result:
+
+```json
+{ "records": [], "head": 0 }
+```
+
+The call returns records with `seq` greater than `after`.
+
+### `thread/rewind`
+
+Params:
+
+```json
+{
+  "session_id": "...",
+  "target": { "kind": "agent", "agent": "harn", "thread_id": "t-1" },
+  "seq": 4
+}
+```
+
+Result:
+
+```json
+{ "seq": 4, "commit": "abc123" }
+```
+
+**Warning:** This call restores the worktree to the latest checkpoint at or before `seq` and drops later log records.
+
+The call is rejected while that thread has a running turn. The folder must be that thread's worktree.
+
+### `thread/comment`
+
+Params:
+
+```json
+{
+  "session_id": "...",
+  "target": { "kind": "agent", "agent": "harn", "thread_id": "t-1" },
+  "parent": 4,
+  "text": "look here"
+}
+```
+
+`parent` is optional. Zero means the comment has no parent.
+
+Result: one `comment` record.
+
+The call does not move the worktree or `HEAD`.
+
+### `thread/mount`
+
+Params:
+
+```json
+{
+  "session_id": "...",
+  "target": { "kind": "agent", "agent": "harn", "thread_id": "t-1" }
+}
+```
+
+Result:
+
+```json
+{ "folder": "/work/acme/.mancer/worktrees/abc", "review_id": "abc" }
+```
+
+The call puts an archived worktree back on disk and restores its log file.
 
 ### `session/models`
 
@@ -548,7 +639,7 @@ Result: `{}`
 
 **Warning:** This call discards uncommitted and unmerged work in `mancer/<id>`.
 
-`mancerd` removes the worktree and force-deletes `mancer/<id>`, even when the branch has unmerged commits.
+`mancerd` removes the worktree and force-deletes `mancer/<id>`, even when the branch has unmerged commits. It keeps `refs/mancer/archive/<id>` and moves the thread log to `archive/<agent>/<thread_id>.jsonl`. `thread/mount` puts them back.
 
 ## Git methods
 

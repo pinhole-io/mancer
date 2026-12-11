@@ -1,7 +1,7 @@
 //! Client frame router (`ConnId`-unicast replies) and headless queued job launcher.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mancer_lua::Runtime;
 use mancer_protocol::{
@@ -771,16 +771,98 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
             if reviews_off(parts) {
                 hub.send_error(conn_id, Some(id), CODE_INTERNAL, "reviews are off");
             } else {
-                review_call(
+                toss_review(
                     hub,
                     conn_id,
                     id,
                     &session_id,
+                    &parts.roster,
                     folder,
-                    ReviewOp::Toss(review_id),
+                    review_id,
                 );
             }
         }
+        ClientFrame::ThreadLog {
+            id,
+            session_id,
+            target,
+            after,
+            limit,
+        } => thread_call(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            &parts.roster,
+            false,
+            crate::thread_ops::ThreadOp::Log {
+                agent: agent_name(&target),
+                id: target.thread_id().to_string(),
+                after,
+                limit: limit as usize,
+            },
+            target,
+        ),
+        ClientFrame::ThreadRewind {
+            id,
+            session_id,
+            target,
+            seq,
+        } => {
+            let busy = hub.is_source_busy(&target);
+            thread_call(
+                hub,
+                conn_id,
+                id,
+                &session_id,
+                &parts.roster,
+                busy,
+                crate::thread_ops::ThreadOp::Rewind {
+                    agent: agent_name(&target),
+                    id: target.thread_id().to_string(),
+                    seq,
+                },
+                target,
+            );
+        }
+        ClientFrame::ThreadComment {
+            id,
+            session_id,
+            target,
+            parent,
+            text,
+        } => thread_call(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            &parts.roster,
+            false,
+            crate::thread_ops::ThreadOp::Comment {
+                agent: agent_name(&target),
+                id: target.thread_id().to_string(),
+                parent,
+                text,
+            },
+            target,
+        ),
+        ClientFrame::ThreadMount {
+            id,
+            session_id,
+            target,
+        } => thread_call(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            &parts.roster,
+            false,
+            crate::thread_ops::ThreadOp::Mount {
+                agent: agent_name(&target),
+                id: target.thread_id().to_string(),
+            },
+            target,
+        ),
         ClientFrame::GitRepos {
             id,
             session_id,
@@ -1374,6 +1456,75 @@ fn job_call(
         Ok(value) => worker.send_result(conn_id, id, &value),
         Err(message) => worker.send_error(conn_id, Some(id), CODE_INTERNAL, &message),
     });
+}
+
+fn agent_name(target: &TurnSource) -> String {
+    match target {
+        TurnSource::Agent { agent, .. } => agent.clone(),
+        TurnSource::Bot { bot_id, .. } => bot_id.as_str().to_string(),
+        TurnSource::Chief { .. } => "chief".to_string(),
+    }
+}
+
+fn thread_call(
+    hub: &Arc<Hub>,
+    conn_id: ConnId,
+    id: u64,
+    session: &SessionId,
+    roster: &Arc<Mutex<crate::agents::Roster>>,
+    busy: bool,
+    op: crate::thread_ops::ThreadOp,
+    target: TurnSource,
+) {
+    if let Err((code, message)) = hub.check_session(conn_id, session) {
+        hub.send_error(conn_id, Some(id), code, message);
+        return;
+    }
+    if let Err(message) = crate::thread_ops::agent_of(&target) {
+        hub.send_error(conn_id, Some(id), CODE_INTERNAL, &message);
+        return;
+    }
+    let worker = Arc::clone(hub);
+    let roster = Arc::clone(roster);
+    tokio::task::spawn_blocking(move || match crate::thread_ops::run(&roster, busy, op) {
+        Ok(value) => worker.send_result(conn_id, id, &value),
+        Err(message) => worker.send_error(conn_id, Some(id), CODE_INTERNAL, &message),
+    });
+}
+
+fn toss_review(
+    hub: &Arc<Hub>,
+    conn_id: ConnId,
+    id: u64,
+    session: &SessionId,
+    roster: &Arc<Mutex<crate::agents::Roster>>,
+    folder: String,
+    review_id: String,
+) {
+    if let Err((code, message)) = hub.check_session(conn_id, session) {
+        hub.send_error(conn_id, Some(id), code, message);
+        return;
+    }
+    let worker = Arc::clone(hub);
+    let roster = Arc::clone(roster);
+    let root = PathBuf::from(folder);
+    let tossed = review_id.clone();
+    tokio::task::spawn_blocking(
+        move || match review::run(&root, ReviewOp::Toss(review_id)) {
+            Ok(value) => {
+                crate::thread_ops::archive_for_review(&roster, &tossed);
+                worker.push_bus(
+                    "review.tossed",
+                    mancer_lua::EventPayload {
+                        review_id: tossed,
+                        ..mancer_lua::EventPayload::default()
+                    },
+                );
+                worker.send_result(conn_id, id, &value)
+            }
+            Err(message) => worker.send_error(conn_id, Some(id), CODE_INTERNAL, &message),
+        },
+    );
 }
 
 fn reviews_off(parts: &SharedParts) -> bool {

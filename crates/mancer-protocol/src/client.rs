@@ -16,7 +16,7 @@ use crate::git::{GitBranchList, GitCommitMessage, GitDiff, GitGraph, GitRepoList
 use crate::message::{
     AgentConfig, AgentSection, ApprovalList, BotConfig, BotId, BotList, BotSummary, Decision,
     DeletedThread, FeatureFlags, FsFile, FsListing, FsWritten, JobList, JobSave, LiveViewOpened,
-    METHOD_APPROVAL_LIST, METHOD_BOT_DELETE, METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW,
+    LogRecord, METHOD_APPROVAL_LIST, METHOD_BOT_DELETE, METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW,
     METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL,
     METHOD_CLEAR, METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE,
     METHOD_FEATURES_GET, METHOD_FEATURES_SET, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE,
@@ -29,10 +29,11 @@ use crate::message::{
     METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
     METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
     METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE,
-    METHOD_THINKING, METHOD_THREADS, ModelList, OpenTarget, OpenedThread, PathList,
+    METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG, METHOD_THREAD_MOUNT,
+    METHOD_THREAD_REWIND, METHOD_THREADS, ModelList, OpenTarget, OpenedThread, PathList,
     PermissionRequest, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList,
-    ServiceLogs, ServiceStatus, SessionId, SessionStarted, TerminalOpened, ThreadList, ThreadRow,
-    TurnSource,
+    ServiceLogs, ServiceStatus, SessionId, SessionStarted, TerminalOpened, ThreadList,
+    ThreadLogPage, ThreadMount, ThreadRewind, ThreadRow, TurnSource,
 };
 
 enum Pending {
@@ -449,6 +450,73 @@ impl Client {
             json!({ "session_id": session.as_str(), "folder": folder, "id": id }),
         )?;
         Ok(())
+    }
+
+    pub fn thread_log(
+        &self,
+        session: &SessionId,
+        target: &TurnSource,
+        after: u64,
+        limit: u32,
+    ) -> Result<ThreadLogPage, ProtocolError> {
+        let value = self.call(
+            METHOD_THREAD_LOG,
+            json!({
+                "session_id": session.as_str(),
+                "target": target,
+                "after": after,
+                "limit": limit,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn thread_rewind(
+        &self,
+        session: &SessionId,
+        target: &TurnSource,
+        seq: u64,
+    ) -> Result<ThreadRewind, ProtocolError> {
+        let value = self.call(
+            METHOD_THREAD_REWIND,
+            json!({
+                "session_id": session.as_str(),
+                "target": target,
+                "seq": seq,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn thread_comment(
+        &self,
+        session: &SessionId,
+        target: &TurnSource,
+        parent: u64,
+        text: &str,
+    ) -> Result<LogRecord, ProtocolError> {
+        let value = self.call(
+            METHOD_THREAD_COMMENT,
+            json!({
+                "session_id": session.as_str(),
+                "target": target,
+                "parent": parent,
+                "text": text,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn thread_mount(
+        &self,
+        session: &SessionId,
+        target: &TurnSource,
+    ) -> Result<ThreadMount, ProtocolError> {
+        let value = self.call(
+            METHOD_THREAD_MOUNT,
+            json!({ "session_id": session.as_str(), "target": target }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
     }
 
     /// Repositories under `folder`, including the repository that contains it.
@@ -1315,7 +1383,11 @@ mod tests {
             | ClientFrame::GitBranches { id, .. }
             | ClientFrame::GitCheckout { id, .. }
             | ClientFrame::GitGraph { id, .. }
-            | ClientFrame::GitGenerateCommitMessage { id, .. } => Some(*id),
+            | ClientFrame::GitGenerateCommitMessage { id, .. }
+            | ClientFrame::ThreadLog { id, .. }
+            | ClientFrame::ThreadRewind { id, .. }
+            | ClientFrame::ThreadComment { id, .. }
+            | ClientFrame::ThreadMount { id, .. } => Some(*id),
             ClientFrame::Reject { id, .. } => *id,
         }
     }

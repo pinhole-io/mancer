@@ -286,7 +286,23 @@ pub(super) async fn open_agent_thread_async(
     };
     let folder = folder.or(default_folder.as_deref());
     let path = open_folder(project, thread_id, folder)?;
-    let attached = agents::attach(roster, &name, thread_id, &path).await?;
+    let planned = {
+        let path = path.clone();
+        let thread_id = thread_id.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            crate::review::folder_for_thread(thread_id.as_deref(), &path)
+        })
+        .await
+        .map_err(|_| "the worktree call stopped".to_string())??
+    };
+    let path = planned.folder.clone();
+    let attached = match agents::attach(roster, &name, thread_id, &path).await {
+        Ok(attached) => attached,
+        Err(message) => {
+            abandon_fresh(&planned);
+            return Err(message);
+        }
+    };
     match attached {
         agents::Attach::Resume(live) => {
             let folder_path = if live.folder.is_empty() {
@@ -295,14 +311,23 @@ pub(super) async fn open_agent_thread_async(
                 PathBuf::from(&live.folder)
             };
             let id = live.id.clone();
-            let value = resume_value_async(&name, &live).await;
+            let mut value = resume_value_async(&name, &live).await;
+            apply_log(roster, &name, &id, &mut value);
             Ok((name, id, folder_path, value))
         }
         agents::Attach::Fresh { brain } => {
-            let (id, preview, updated, stored_folder, value) =
-                create_value_async(&brain, &name, &path).await?;
+            let created = match create_value_async(&brain, &name, &path).await {
+                Ok(created) => created,
+                Err(message) => {
+                    agents::release_brain(brain).await;
+                    abandon_fresh(&planned);
+                    return Err(message);
+                }
+            };
+            let (id, preview, updated, stored_folder, mut value) = created;
             if id.is_empty() {
                 agents::release_brain(brain).await;
+                abandon_fresh(&planned);
                 return Err("the thread did not open".to_string());
             }
             let folder_path = stored_folder
@@ -316,7 +341,7 @@ pub(super) async fn open_agent_thread_async(
             if let Some(thinking) = spec.thinking.as_deref().filter(|level| !level.is_empty()) {
                 let _ = agent_set_thinking_value(&brain, thinking).await;
             }
-            agents::store_thread(
+            if let Err(message) = agents::store_thread(
                 roster,
                 &name,
                 &id,
@@ -325,12 +350,16 @@ pub(super) async fn open_agent_thread_async(
                 &updated,
                 &folder_path,
                 &[],
-            )?;
+            ) {
+                abandon_fresh(&planned);
+                return Err(message);
+            }
+            apply_log(roster, &name, &id, &mut value);
             Ok((name, id, folder_path, value))
         }
         agents::Attach::Restore { brain, stored } => {
             let restored = restore_value_async(&brain, &name, &stored).await;
-            let (id, preview, updated, lines, value) = match restored {
+            let (id, preview, updated, lines, mut value) = match restored {
                 Ok(opened) => opened,
                 Err(message) => {
                     agents::release_brain(brain).await;
@@ -360,9 +389,46 @@ pub(super) async fn open_agent_thread_async(
                 &folder_path,
                 &lines,
             )?;
+            apply_log(roster, &name, &id, &mut value);
             Ok((name, id, folder_path, value))
         }
     }
+}
+
+fn abandon_fresh(planned: &crate::review::FreshCheckout) {
+    if !planned.created {
+        return;
+    }
+    let Some(repo) = planned.repo.as_deref() else {
+        return;
+    };
+    let _ = crate::review::abandon(repo, &planned.review_id);
+}
+
+fn apply_log(roster: &Mutex<Roster>, agent: &str, id: &str, value: &mut serde_json::Value) {
+    let seed: Vec<mancer_protocol::TranscriptLine> = value
+        .get("lines")
+        .cloned()
+        .and_then(|raw| serde_json::from_value(raw).ok())
+        .unwrap_or_default();
+    let log = agents::logs(roster);
+    let _ = log.seed(agent, id, &seed);
+    let Ok(view) = log.tail(agent, id, mancer_protocol::MAX_LOG_PAGE) else {
+        return;
+    };
+    if view.records.is_empty() {
+        return;
+    }
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    if let Ok(lines) = serde_json::to_value(&view.lines) {
+        obj.insert("lines".to_string(), lines);
+    }
+    if let Ok(records) = serde_json::to_value(&view.records) {
+        obj.insert("records".to_string(), records);
+    }
+    obj.insert("log_seq".to_string(), serde_json::json!(view.head));
 }
 
 async fn delete_agent_thread_async(
@@ -800,6 +866,8 @@ fn resume_opened(
         models: parts.models.to_vec(),
         lines,
         commands,
+        records: Vec::new(),
+        log_seq: 0,
     }
 }
 
@@ -842,6 +910,8 @@ async fn create_value_async(
                 models,
                 lines: Vec::new(),
                 commands: Vec::new(),
+                records: Vec::new(),
+                log_seq: 0,
             };
             let val = serde_json::to_value(&thread).unwrap_or_else(|_| serde_json::json!({}));
             Ok((id, String::new(), String::new(), Some(folder_str), val))
@@ -979,6 +1049,8 @@ pub(super) fn acp_opened_json(
             })
             .collect(),
         commands: slash_commands(&opened.commands),
+        records: Vec::new(),
+        log_seq: 0,
     };
     serde_json::to_value(&thread).unwrap_or_else(|_| serde_json::json!({}))
 }

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 pub(crate) use crate::thread_index::StoredThread;
 use crate::thread_index::ThreadIndex;
+use crate::thread_log::ThreadLog;
 
 pub(crate) enum Brain {
     Acp {
@@ -46,6 +47,7 @@ struct LiveThread {
     preview: String,
     updated_at: String,
     folder: String,
+    review_id: String,
     lines: Vec<TranscriptLine>,
 }
 
@@ -153,6 +155,7 @@ pub(crate) struct Roster {
     boot: Arc<Boot>,
     mcp: Option<McpCommand>,
     index: ThreadIndex,
+    logs: ThreadLog,
 }
 
 pub(crate) fn resolve_specs(cli: &[String], lua: Vec<AgentSpec>) -> (Vec<AgentSpec>, bool) {
@@ -217,6 +220,7 @@ impl Roster {
             boot: Boot::pending(),
             mcp,
             index: ThreadIndex::open(config_dir.as_deref()),
+            logs: ThreadLog::open(config_dir.as_deref()),
         }
     }
 
@@ -311,6 +315,11 @@ impl Roster {
                     stored.map(|row| row.folder.clone()).unwrap_or_default()
                 } else {
                     live.folder.clone()
+                },
+                review_id: if live.review_id.is_empty() {
+                    stored.map(|row| row.review_id.clone()).unwrap_or_default()
+                } else {
+                    live.review_id.clone()
                 },
                 lines: if live.lines.is_empty() {
                     stored.map(|row| row.lines.clone()).unwrap_or_default()
@@ -596,6 +605,13 @@ pub(crate) fn store_thread(
     }
     brain.set_thread_id(id);
     let mut roster = lock(roster);
+    let detected = crate::review::worktree_id(folder).unwrap_or_default();
+    let prior = roster
+        .index
+        .get(name, id)
+        .map(|row| row.review_id)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(detected);
     let snap = {
         let entry = roster
             .entries
@@ -611,6 +627,9 @@ pub(crate) fn store_thread(
             }
             if live.folder.is_empty() {
                 live.folder = folder.display().to_string();
+            }
+            if live.review_id.is_empty() {
+                live.review_id = prior.clone();
             }
             if !lines.is_empty() {
                 live.lines = lines.to_vec();
@@ -630,6 +649,7 @@ pub(crate) fn store_thread(
                     updated_at.to_string()
                 },
                 folder: folder.display().to_string(),
+                review_id: prior,
                 lines: lines.to_vec(),
             });
             entry
@@ -808,8 +828,70 @@ fn stored_from(name: &str, live: &LiveThread) -> StoredThread {
         preview: live.preview.clone(),
         updated_at: live.updated_at.clone(),
         folder: live.folder.clone(),
+        review_id: live.review_id.clone(),
         lines: live.lines.clone(),
     }
+}
+
+pub(crate) fn logs(roster: &Mutex<Roster>) -> ThreadLog {
+    lock(roster).logs.clone()
+}
+
+pub(crate) fn thread_checkout(
+    roster: &Mutex<Roster>,
+    agent: &str,
+    id: &str,
+) -> Result<(std::path::PathBuf, String), String> {
+    let roster = lock(roster);
+    if let Some(entry) = roster.entries.iter().find(|entry| entry.spec.name == agent)
+        && let Some(live) = entry.threads.iter().find(|live| live.id == id)
+    {
+        let review_id = if live.review_id.is_empty() {
+            crate::review::worktree_id(std::path::Path::new(&live.folder)).unwrap_or_default()
+        } else {
+            live.review_id.clone()
+        };
+        return Ok((std::path::PathBuf::from(&live.folder), review_id));
+    }
+    let Some(row) = roster.index.get(agent, id) else {
+        return Err("unknown thread".to_string());
+    };
+    let review_id = if row.review_id.is_empty() {
+        crate::review::worktree_id(std::path::Path::new(&row.folder)).unwrap_or_default()
+    } else {
+        row.review_id.clone()
+    };
+    Ok((std::path::PathBuf::from(row.folder), review_id))
+}
+
+pub(crate) fn thread_for_review(
+    roster: &Mutex<Roster>,
+    review_id: &str,
+) -> Option<(String, String)> {
+    if review_id.is_empty() {
+        return None;
+    }
+    let roster = lock(roster);
+    for entry in &roster.entries {
+        for live in &entry.threads {
+            let found = if live.review_id.is_empty() {
+                crate::review::worktree_id(std::path::Path::new(&live.folder))
+            } else {
+                Some(live.review_id.clone())
+            };
+            if found.as_deref() == Some(review_id) {
+                return Some((entry.spec.name.clone(), live.id.clone()));
+            }
+        }
+    }
+    roster.index.list().into_iter().find_map(|row| {
+        let found = if row.review_id.is_empty() {
+            crate::review::worktree_id(std::path::Path::new(&row.folder))
+        } else {
+            Some(row.review_id)
+        };
+        (found.as_deref() == Some(review_id)).then_some((row.agent, row.id))
+    })
 }
 
 pub(crate) fn install_missing(
@@ -1990,6 +2072,7 @@ mod tests {
             preview: "hi".to_string(),
             updated_at: "2026-12-02T18:00:00Z".to_string(),
             folder: dir.path().display().to_string(),
+            review_id: String::new(),
             lines: vec![TranscriptLine {
                 role: LineRole::User,
                 text: "hi".to_string(),
@@ -2034,6 +2117,7 @@ mod tests {
             preview: "New thread".to_string(),
             updated_at: "2026-12-07T03:47:59Z".to_string(),
             folder: dir.path().display().to_string(),
+            review_id: String::new(),
             lines,
         });
         index.upsert(StoredThread {
@@ -2042,6 +2126,7 @@ mod tests {
             preview: "other".to_string(),
             updated_at: "2026-12-07T03:48:00Z".to_string(),
             folder: dir.path().display().to_string(),
+            review_id: String::new(),
             lines: vec![TranscriptLine {
                 role: LineRole::User,
                 text: "other project".to_string(),

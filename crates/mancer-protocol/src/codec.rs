@@ -9,23 +9,24 @@ use crate::git::{
 };
 use crate::message::{
     AgentConfig, BotConfig, BotId, Decision, FeatureFlags, JobSave, MAX_AGENT_ARGS, MAX_AGENTS,
-    MAX_FS_BYTES, MAX_HOST_FOLDER, MAX_TERMINAL_WRITE, METHOD_APPROVAL_LIST, METHOD_BOT_DELETE,
-    METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER,
-    METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CLEAR, METHOD_CONFIG_GET,
-    METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_FEATURES_GET,
-    METHOD_FEATURES_SET, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_BRANCHES,
-    METHOD_GIT_CHECKOUT, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_FETCH,
-    METHOD_GIT_GENERATE_COMMIT_MESSAGE, METHOD_GIT_GRAPH, METHOD_GIT_PULL, METHOD_GIT_PUSH,
-    METHOD_GIT_REPOS, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_SYNC, METHOD_GIT_UNSTAGE,
-    METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN,
-    METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT,
-    METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS,
-    METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART,
-    METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START, METHOD_TERMINAL_CLOSE,
-    METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING,
-    METHOD_THREADS, OpenTarget, RequestId, ServerNotice, SessionId, TurnSource, valid_agent_name,
-    valid_agent_word, valid_host_folder, valid_job_target, valid_terminal_grid, valid_terminal_id,
-    valid_thread_id, valid_workspace_path,
+    MAX_FS_BYTES, MAX_HOST_FOLDER, MAX_LOG_TEXT, MAX_TERMINAL_WRITE, METHOD_APPROVAL_LIST,
+    METHOD_BOT_DELETE, METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE,
+    METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CLEAR,
+    METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT,
+    METHOD_FEATURES_GET, METHOD_FEATURES_SET, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE,
+    METHOD_GIT_BRANCHES, METHOD_GIT_CHECKOUT, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
+    METHOD_GIT_DISCARD, METHOD_GIT_FETCH, METHOD_GIT_GENERATE_COMMIT_MESSAGE, METHOD_GIT_GRAPH,
+    METHOD_GIT_PULL, METHOD_GIT_PUSH, METHOD_GIT_REPOS, METHOD_GIT_STAGE, METHOD_GIT_STATUS,
+    METHOD_GIT_SYNC, METHOD_GIT_UNSTAGE, METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE,
+    METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
+    METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
+    METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
+    METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
+    METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE,
+    METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG, METHOD_THREAD_MOUNT,
+    METHOD_THREAD_REWIND, METHOD_THREADS, OpenTarget, RequestId, ServerNotice, SessionId,
+    TurnSource, valid_agent_name, valid_agent_word, valid_host_folder, valid_job_target,
+    valid_terminal_grid, valid_terminal_id, valid_thread_id, valid_workspace_path,
 };
 use crate::socket::{MAX_FRAME_BYTES, set_mode};
 
@@ -383,6 +384,31 @@ pub enum ClientFrame {
         folder: String,
         repo: String,
     },
+    ThreadLog {
+        id: u64,
+        session_id: SessionId,
+        target: TurnSource,
+        after: u64,
+        limit: u32,
+    },
+    ThreadRewind {
+        id: u64,
+        session_id: SessionId,
+        target: TurnSource,
+        seq: u64,
+    },
+    ThreadComment {
+        id: u64,
+        session_id: SessionId,
+        target: TurnSource,
+        parent: u64,
+        text: String,
+    },
+    ThreadMount {
+        id: u64,
+        session_id: SessionId,
+        target: TurnSource,
+    },
     Reject {
         id: Option<u64>,
         code: i64,
@@ -708,6 +734,43 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 session_id,
                 folder,
                 review_id,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_THREAD_LOG => match thread_log_params(&params) {
+            Ok((session_id, target, after, limit)) => ClientFrame::ThreadLog {
+                id,
+                session_id,
+                target,
+                after,
+                limit,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_THREAD_REWIND => match thread_rewind_params(&params) {
+            Ok((session_id, target, seq)) => ClientFrame::ThreadRewind {
+                id,
+                session_id,
+                target,
+                seq,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_THREAD_COMMENT => match thread_comment_params(&params) {
+            Ok((session_id, target, parent, text)) => ClientFrame::ThreadComment {
+                id,
+                session_id,
+                target,
+                parent,
+                text,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_THREAD_MOUNT => match target_params(&params) {
+            Ok((session_id, target)) => ClientFrame::ThreadMount {
+                id,
+                session_id,
+                target,
             },
             Err(message) => reject_params(id, message),
         },
@@ -1079,6 +1142,50 @@ fn target_params(params: &Value) -> Result<(SessionId, TurnSource), String> {
     let session_id = session_params(params)?;
     let target = turn_source_field(params, "target")?;
     Ok((session_id, target))
+}
+
+fn optional_u64(params: &Value, key: &str) -> Result<u64, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(number)) => number.as_u64().ok_or_else(|| format!("invalid {key}")),
+        _ => Err(format!("invalid {key}")),
+    }
+}
+
+fn thread_log_params(params: &Value) -> Result<(SessionId, TurnSource, u64, u32), String> {
+    let (session_id, target) = target_params(params)?;
+    let after = optional_u64(params, "after")?;
+    let limit = match params.get("limit") {
+        None | Some(Value::Null) => 200,
+        Some(Value::Number(number)) => {
+            let value = number.as_u64().ok_or_else(|| "invalid limit".to_string())?;
+            if value == 0 || value > 200 {
+                return Err("the limit is too large".to_string());
+            }
+            value as u32
+        }
+        _ => return Err("invalid limit".to_string()),
+    };
+    Ok((session_id, target, after, limit))
+}
+
+fn thread_rewind_params(params: &Value) -> Result<(SessionId, TurnSource, u64), String> {
+    let (session_id, target) = target_params(params)?;
+    let seq = params
+        .get("seq")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing seq".to_string())?;
+    Ok((session_id, target, seq))
+}
+
+fn thread_comment_params(params: &Value) -> Result<(SessionId, TurnSource, u64, String), String> {
+    let (session_id, target) = target_params(params)?;
+    let parent = optional_u64(params, "parent")?;
+    let text = required_str(params, "text")?;
+    if text.chars().count() > MAX_LOG_TEXT || text.contains('\0') || text.trim().is_empty() {
+        return Err("the comment is empty or too large".to_string());
+    }
+    Ok((session_id, target, parent, text))
 }
 
 fn prompt_params(params: &Value) -> Result<(SessionId, TurnSource, String), String> {

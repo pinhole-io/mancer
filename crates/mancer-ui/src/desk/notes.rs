@@ -3,9 +3,9 @@
 use base64::Engine;
 use gpui::{Context, SharedString};
 use mancer_protocol::{
-    BotId, BotPresence, BotSummary, Decision, LineRole, LiveViewOpened, MemoryMarker, OpenTarget,
-    OpenedThread, PermissionRequest, RequestId, ServerNotice, ServiceStatus, SlashCommand,
-    ThreadRow, TurnSource, valid_host_folder,
+    BotId, BotPresence, BotSummary, Decision, LineRole, LiveViewOpened, LogKind, MemoryMarker,
+    OpenTarget, OpenedThread, PermissionRequest, RequestId, ServerNotice, ServiceStatus,
+    SlashCommand, ThreadRow, TurnSource, valid_host_folder,
 };
 
 use crate::session::{Link, Loaded, Note};
@@ -689,16 +689,35 @@ impl Desk {
             &self.bots,
         );
 
-        let mapped_history: Vec<Entry> = opened
-            .lines
-            .into_iter()
-            .map(|line| match line.role {
-                LineRole::User => Entry::User(line.text),
-                LineRole::Assistant => Entry::Reply(line.text),
-                LineRole::Thinking => Entry::Thinking(line.text),
-                LineRole::Tool => plain_tool(&line.text),
-            })
-            .collect();
+        let mapped_history: Vec<Entry> = if opened.records.is_empty() {
+            opened
+                .lines
+                .into_iter()
+                .map(|line| match line.role {
+                    LineRole::User => Entry::User(line.text),
+                    LineRole::Assistant => Entry::Reply(line.text),
+                    LineRole::Thinking => Entry::Thinking(line.text),
+                    LineRole::Tool => plain_tool(&line.text),
+                })
+                .collect()
+        } else {
+            opened
+                .records
+                .iter()
+                .filter_map(|record| match record.kind {
+                    LogKind::User => Some(Entry::User(record.text.clone())),
+                    LogKind::Assistant => Some(Entry::Reply(record.text.clone())),
+                    LogKind::Thinking => Some(Entry::Thinking(record.text.clone())),
+                    LogKind::Tool => Some(plain_tool(if record.text.is_empty() {
+                        &record.tool_id
+                    } else {
+                        &record.text
+                    })),
+                    LogKind::Comment => Some(Entry::Note(record.text.clone().into())),
+                    LogKind::Files | LogKind::Checkpoint => None,
+                })
+                .collect()
+        };
 
         let keep_lines = (pending && mapped_history.is_empty() && !self.lines.is_empty())
             || self.queued.as_ref().is_some_and(|queued| {
