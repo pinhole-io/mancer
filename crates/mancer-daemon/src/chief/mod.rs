@@ -338,7 +338,7 @@ impl ChiefHost {
         unattended: bool,
         cancel: CancellationToken,
     ) -> Result<String, String> {
-        let (prior_transcript, prior_loop, saved_model, saved_thinking, resolved_folder) = {
+        let (prior_transcript, saved_model, saved_thinking, resolved_folder) = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let entry = guard
                 .threads
@@ -358,7 +358,6 @@ impl ChiefHost {
                 .unwrap_or_else(|| self.project.clone());
             (
                 entry.transcript.clone(),
-                entry.loop_state.clone(),
                 guard.model.clone(),
                 guard.thinking.clone(),
                 folder,
@@ -475,7 +474,8 @@ impl ChiefHost {
                 thinking: &thinking,
                 temperature: None,
                 steering: None,
-                loop_state: prior_loop,
+                loop_state: None,
+                engineering: false,
             },
             |piece| match piece {
                 StreamPiece::Text(delta) => {
@@ -551,7 +551,7 @@ impl ChiefHost {
             if let Some(entry) = guard.threads.get_mut(thread_id) {
                 entry.lines.extend(new_lines);
                 entry.transcript = outcome.transcript;
-                entry.loop_state = Some(outcome.loop_state);
+                entry.loop_state = None;
                 entry.updated_at = utc_stamp();
                 if thread_id != CHIEF_DEFAULT_THREAD
                     && entry.title == "Chief"
