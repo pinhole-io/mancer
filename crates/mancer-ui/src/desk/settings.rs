@@ -1,9 +1,12 @@
-//! Settings pane. Appearance, editor, features, agents, and bots.
+//! Settings pane. Appearance, editor, features, models, agents, and bots.
 
 use crate::control::{button, icon_button, menu_rows};
-use gpui::{AnyElement, Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Entity, Focusable as _, SharedString, Window, div, prelude::*, px,
+};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::switch::Switch;
@@ -32,6 +35,7 @@ pub(crate) enum Section {
     Appearance,
     Editor,
     Features,
+    Models,
     Agents,
     Bots,
     Style,
@@ -67,11 +71,12 @@ const NAV: &[(&str, Section)] = &[
     ("Appearance", Section::Appearance),
     ("Editor", Section::Editor),
     ("Features", Section::Features),
+    ("Models", Section::Models),
     ("Agents", Section::Agents),
     ("Bots", Section::Bots),
 ];
 
-/// The settings page. A sidebar lists Appearance, Editor, Features, Agents, and Bots.
+/// The settings page. A sidebar lists Appearance, Editor, Features, Models, Agents, and Bots.
 pub(super) fn view(
     desk: &mut Desk,
     cx: &mut Context<Desk>,
@@ -144,6 +149,9 @@ fn nav_row(
         })
         .on_click(cx.listener(move |desk, _, _, cx| {
             desk.section = page;
+            if page == Section::Models && desk.bot_builder.models.is_empty() {
+                desk.request_bot_catalog();
+            }
             cx.notify();
         }))
         .child(label)
@@ -154,6 +162,7 @@ fn page(desk: &mut Desk, cx: &mut Context<Desk>, section: Section, fonts: &[Stri
         Section::Appearance => appearance(cx, fonts).into_any_element(),
         Section::Editor => editor(cx).into_any_element(),
         Section::Features => features(cx, desk.features).into_any_element(),
+        Section::Models => models_page(desk, cx).into_any_element(),
         Section::Agents => {
             let names = desk
                 .drafts
@@ -381,6 +390,90 @@ fn features(cx: &mut Context<Desk>, flags: FeatureFlags) -> impl gpui::IntoEleme
             desk,
         ));
     scroll_page(cx, "Features", false, |_, _| {}, body)
+}
+
+fn models_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
+    let entity = cx.entity();
+    let reset_desk = entity.clone();
+    let query = desk.model_query.read(cx).value().to_string();
+    let allow = prefs::current().picker_models;
+    let rows = super::pane::model_settings_rows(&desk.bot_builder.models, &[], &allow);
+    let shown = super::pane::menu_hits(&rows, &query);
+    let query_state = desk.model_query.clone();
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Checked models stay in the Mancer picker. An agent keeps its own list. An empty list shows every Mancer model."),
+        )
+        .child(crate::clipboard::primary_input(
+            query_state.clone(),
+            Input::new(&query_state).small(),
+        ));
+    if rows.is_empty() {
+        body = body.child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("The model catalog is loading."),
+        );
+    } else if shown.is_empty() {
+        body = body.child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("No models match the search."),
+        );
+    } else {
+        for id in shown {
+            let checked = allow.iter().any(|model| model == &id);
+            let toggle_id = id.clone();
+            let desk_for_check = entity.clone();
+            body = body.child(
+                Checkbox::new(SharedString::from(format!("settings-model-{id}")))
+                    .checked(checked)
+                    .label(SharedString::from(id))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        desk_for_check.update(cx, |desk, cx| {
+                            toggle_picker_model(desk, &toggle_id);
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+    }
+    let show_reset = !allow.is_empty();
+    scroll_page(
+        cx,
+        "Models",
+        show_reset,
+        move |_, cx| {
+            reset_desk.update(cx, |desk, cx| {
+                prefs::update(|prefs| prefs.picker_models.clear());
+                desk.pickers_dirty = true;
+                desk.bot_builder.pickers_dirty = true;
+                cx.notify();
+            });
+        },
+        body,
+    )
+}
+
+fn toggle_picker_model(desk: &mut Desk, id: &str) {
+    prefs::update(|prefs| {
+        if let Some(index) = prefs.picker_models.iter().position(|model| model == id) {
+            prefs.picker_models.remove(index);
+        } else {
+            prefs.picker_models.push(id.to_string());
+        }
+    });
+    desk.pickers_dirty = true;
+    desk.bot_builder.pickers_dirty = true;
 }
 
 fn scroll_page<R, E>(
@@ -921,6 +1014,19 @@ fn field_slot(field: Entity<InputState>) -> gpui::Div {
 }
 
 impl Desk {
+    /// Open the Models page.
+    ///
+    /// Focus leaves the model menu first, so the menu closes.
+    pub(super) fn open_model_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.focus_handle(cx).focus(window, cx);
+        self.section = Section::Models;
+        if self.bot_builder.models.is_empty() {
+            self.request_bot_catalog();
+        }
+        self.open_settings(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pane = Pane::Settings;
         self.settings_error.clear();

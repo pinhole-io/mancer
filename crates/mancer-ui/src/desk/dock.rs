@@ -40,7 +40,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, size,
 };
 
-use super::pane::{BAR_HEIGHT, chip_trigger, thread_actions};
+use super::pane::{BAR_HEIGHT, chip_trigger, manage_models_link, thread_actions};
 use super::rail::{
     JobView, RailList, ReviewView, ServiceView, job_pane_body, review_diff_body, review_pane_body,
     target_short_label, threads_panel_body,
@@ -2247,13 +2247,17 @@ fn plan_footer(
         .bg(cx.theme().background)
         .child(
             Combobox::new(&combo)
-                .xsmall()
+                .small()
                 .appearance(false)
                 .p_0()
                 .border_0()
                 .h_auto()
                 .menu_width(px(280.))
                 .search_placeholder("Search models...")
+                .footer({
+                    let desk = cx.entity();
+                    move |_, cx| manage_models_link("manage-plan-models", desk.clone(), cx)
+                })
                 .render_trigger(move |trigger, _, cx| {
                     let label = trigger
                         .selection()

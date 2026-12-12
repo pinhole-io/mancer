@@ -183,6 +183,7 @@ pub(crate) fn assemble_model_list(
     let thinking = trimmed(configured_thinking)
         .map(str::to_string)
         .unwrap_or(default_thinking);
+    let thinking = harn::runtime::accepted_thinking(&current, &thinking);
     let levels = thinking_levels(&current);
     let mut catalog_levels = BTreeMap::new();
     for model in &models {
@@ -209,6 +210,28 @@ fn qualify_saved_model(model: &str, models: &[String]) -> String {
         }
     }
     model.to_string()
+}
+
+pub(crate) fn attach_catalog_levels(
+    current: String,
+    thinking: String,
+    mut models: Vec<String>,
+    levels: Vec<String>,
+) -> ModelList {
+    if !current.is_empty() && !models.iter().any(|id| id == &current) {
+        models.insert(0, current.clone());
+    }
+    let mut catalog_levels = BTreeMap::new();
+    for model in &models {
+        catalog_levels.insert(model.clone(), thinking_levels(model));
+    }
+    ModelList {
+        current,
+        thinking,
+        models,
+        levels,
+        catalog_levels,
+    }
 }
 
 fn trimmed(value: Option<&str>) -> Option<&str> {
@@ -267,6 +290,28 @@ mod tests {
                 .get("openai:gpt-6-luna")
                 .map(Vec::as_slice),
             Some(thinking_levels("openai:gpt-6-luna").as_slice())
+        );
+    }
+
+    #[test]
+    fn luna_with_high_thinking_snaps_to_none() {
+        let list = assemble_model_list(
+            vec![
+                "openai:gpt-6-luna".to_string(),
+                "openai:gpt-5.4".to_string(),
+            ],
+            Some("openai:gpt-6-luna"),
+            Some("high"),
+        );
+        assert_eq!(list.current, "openai:gpt-6-luna");
+        assert_eq!(list.thinking, "none");
+        assert_eq!(list.levels, vec!["none".to_string()]);
+        assert_eq!(list.models.len(), 2);
+        assert_eq!(
+            list.catalog_levels
+                .get("openai:gpt-5.4")
+                .map(|levels| levels.iter().any(|level| level == "high")),
+            Some(true)
         );
     }
 

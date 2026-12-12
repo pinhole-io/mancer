@@ -119,11 +119,13 @@ impl Desk {
                         let changed = self.model != list.current
                             || self.thinking != list.thinking
                             || self.models != list.models
-                            || self.levels != list.levels;
+                            || self.levels != list.levels
+                            || self.catalog_levels != list.catalog_levels;
                         self.model = list.current;
                         self.thinking = list.thinking;
                         self.models = list.models;
                         self.levels = list.levels;
+                        self.catalog_levels = list.catalog_levels;
                         if changed {
                             self.pickers_dirty = true;
                         }
@@ -826,9 +828,7 @@ impl Desk {
             self.link.delete(retire_target);
         }
         self.sync_workspace_after_target_change();
-        if matches!(target, TurnSource::Chief { .. }) {
-            self.link.models(target);
-        }
+        self.link.models(target);
     }
 
     fn align_open_title(&mut self) {

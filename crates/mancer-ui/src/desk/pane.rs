@@ -1,5 +1,7 @@
 //! Thread header and the composer chrome.
 
+use std::collections::BTreeMap;
+
 use crate::control::{button, icon_button};
 use gpui::{
     Anchor, Context, Div, Entity, Focusable as _, ScrollHandle, SharedString, div, prelude::*, px,
@@ -315,13 +317,17 @@ pub(super) fn input_panel(
                 )
                 .child(
                     Combobox::new(&model_combo)
-                        .xsmall()
+                        .small()
                         .appearance(false)
                         .p_0()
                         .border_0()
                         .h_auto()
                         .menu_width(px(280.))
                         .search_placeholder("Search models...")
+                        .footer({
+                            let desk = cx.entity();
+                            move |_, cx| manage_models_link("manage-models", desk.clone(), cx)
+                        })
                         .render_trigger(move |trigger, _, cx| {
                             let label = trigger
                                 .selection()
@@ -335,7 +341,7 @@ pub(super) fn input_panel(
         .child(
             div().flex_shrink_0().child(
                 Combobox::new(&thinking_combo)
-                    .xsmall()
+                    .small()
                     .appearance(false)
                     .p_0()
                     .border_0()
@@ -572,6 +578,33 @@ impl RenderOnce for MentionAnchor {
     }
 }
 
+/// A row at the bottom of a model menu. It opens the Models settings page.
+pub(super) fn manage_models_link(
+    id: &'static str,
+    desk: Entity<Desk>,
+    cx: &gpui::App,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .px_2()
+        .py_1p5()
+        .flex()
+        .items_center()
+        .rounded(cx.theme().radius)
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .cursor_pointer()
+        .hover(|row| {
+            row.bg(cx.theme().list_hover)
+                .text_color(cx.theme().foreground)
+        })
+        .child("Manage models")
+        .on_click(move |_, window, cx| {
+            desk.update(cx, |desk, cx| desk.open_model_settings(window, cx));
+        })
+}
+
 pub(super) fn chip_trigger(
     id: &'static str,
     label: SharedString,
@@ -614,6 +647,57 @@ pub(super) fn chip_trigger(
         )
 }
 
+/// Models for the open picker.
+///
+/// An ACP agent keeps `models`. Mancer uses [`listed_models`].
+pub(super) fn models_for_picker(models: &[String], allow: &[String], agent: bool) -> Vec<String> {
+    if agent {
+        models.to_vec()
+    } else {
+        listed_models(models, allow)
+    }
+}
+
+/// Models the Mancer picker may offer.
+///
+/// An empty allowlist keeps every model.
+/// A non-empty allowlist keeps catalog ids that are allowed, in catalog order.
+pub(super) fn listed_models(models: &[String], allow: &[String]) -> Vec<String> {
+    if allow.is_empty() {
+        return models.to_vec();
+    }
+    models
+        .iter()
+        .filter(|model| allow.iter().any(|id| id == *model))
+        .cloned()
+        .collect()
+}
+
+/// Rows for the Models settings page.
+///
+/// The Mancer catalog comes first. Extra ids in `bots` follow.
+/// A checked id that is not in either list stays at the top.
+pub(super) fn model_settings_rows(
+    thread: &[String],
+    bots: &[String],
+    allow: &[String],
+) -> Vec<String> {
+    let mut catalog = thread.to_vec();
+    for id in bots {
+        if !catalog.iter().any(|seen| seen == id) {
+            catalog.push(id.clone());
+        }
+    }
+    let mut rows = Vec::new();
+    for id in allow {
+        if !catalog.iter().any(|seen| seen == id) {
+            rows.push(id.clone());
+        }
+    }
+    rows.extend(catalog);
+    rows
+}
+
 /// Keep `current` in the list when the catalog has not reported it yet.
 pub(super) fn picker_names(current: &str, listed: &[String]) -> Vec<String> {
     let mut names = listed.to_vec();
@@ -630,6 +714,61 @@ pub(super) fn menu_hits(names: &[String], query: &str) -> Vec<String> {
         .filter(|name| needle.is_empty() || name.to_lowercase().contains(&needle))
         .cloned()
         .collect()
+}
+
+/// Models that accept `thinking`.
+///
+/// An empty catalog or an empty thinking value keeps every model.
+/// A model with no published levels stays, because its table is unknown.
+/// An empty compatible set keeps the original list so the menu is not blank.
+pub(super) fn compatible_models(
+    models: &[String],
+    catalog_levels: &BTreeMap<String, Vec<String>>,
+    thinking: &str,
+) -> Vec<String> {
+    let thinking = thinking.trim();
+    if thinking.is_empty() || catalog_levels.is_empty() {
+        return models.to_vec();
+    }
+    let compatible: Vec<String> = models
+        .iter()
+        .filter(|model| match catalog_levels.get(model.as_str()) {
+            Some(levels) if !levels.is_empty() => levels.iter().any(|level| level == thinking),
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    if compatible.is_empty() {
+        models.to_vec()
+    } else {
+        compatible
+    }
+}
+
+/// Model menu for the current thinking level.
+///
+/// A current model that the catalog rejects is left out.
+/// A current model the catalog has not listed yet stays when the list is empty.
+pub(super) fn menu_models(
+    current: &str,
+    models: &[String],
+    catalog_levels: &BTreeMap<String, Vec<String>>,
+    thinking: &str,
+) -> Vec<String> {
+    let listed = compatible_models(models, catalog_levels, thinking);
+    if listed.is_empty() {
+        return picker_names(current, models);
+    }
+    if current.is_empty() || listed.iter().any(|model| model == current) {
+        return listed;
+    }
+    let rejected = catalog_levels.get(current).is_some_and(|levels| {
+        !levels.is_empty() && !levels.iter().any(|level| level == thinking.trim())
+    });
+    if rejected {
+        return listed;
+    }
+    picker_names(current, &listed)
 }
 
 pub(super) fn shown_levels(levels: &[String]) -> Vec<String> {
@@ -657,7 +796,12 @@ pub(super) fn folder_label(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{folder_label, menu_hits, shown_levels};
+    use std::collections::BTreeMap;
+
+    use super::{
+        compatible_models, folder_label, listed_models, menu_hits, menu_models,
+        model_settings_rows, models_for_picker, shown_levels,
+    };
 
     #[test]
     fn a_menu_search_keeps_matching_names() {
@@ -668,6 +812,111 @@ mod tests {
         let hits = menu_hits(&names, "Jev");
         assert_eq!(hits, vec!["typesafe:jev-latest".to_string()]);
         assert_eq!(menu_hits(&names, "  ").len(), 2);
+    }
+
+    #[test]
+    fn a_reasoning_level_hides_models_that_reject_it() {
+        let models = vec![
+            "openai:gpt-6-luna".to_string(),
+            "openai:gpt-5.4".to_string(),
+        ];
+        let mut catalog = BTreeMap::new();
+        catalog.insert("openai:gpt-6-luna".to_string(), vec!["none".to_string()]);
+        catalog.insert(
+            "openai:gpt-5.4".to_string(),
+            vec!["none".to_string(), "high".to_string()],
+        );
+        assert_eq!(
+            compatible_models(&models, &catalog, "high"),
+            vec!["openai:gpt-5.4".to_string()]
+        );
+        assert_eq!(compatible_models(&models, &catalog, "none"), models);
+        assert_eq!(compatible_models(&models, &catalog, ""), models);
+        let menu = menu_models("openai:gpt-6-luna", &models, &catalog, "high");
+        assert_eq!(menu, vec!["openai:gpt-5.4".to_string()]);
+    }
+
+    #[test]
+    fn an_agent_picker_keeps_its_own_models() {
+        let models = vec![
+            "claude-sonnet-4-6".to_string(),
+            "openai:gpt-5.4".to_string(),
+        ];
+        let allow = vec!["openai:gpt-5.4".to_string()];
+        assert_eq!(models_for_picker(&models, &allow, true), models);
+        assert_eq!(
+            models_for_picker(&models, &allow, false),
+            vec!["openai:gpt-5.4".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_empty_allowlist_keeps_every_model() {
+        let models = vec![
+            "openai:gpt-6-luna".to_string(),
+            "openai:gpt-5.4".to_string(),
+        ];
+        assert_eq!(listed_models(&models, &[]), models);
+    }
+
+    #[test]
+    fn an_allowlist_keeps_catalog_order() {
+        let models = vec![
+            "openai:gpt-6-luna".to_string(),
+            "openai:gpt-5.4".to_string(),
+            "openai:gpt-5.5".to_string(),
+        ];
+        let allow = vec!["openai:gpt-5.5".to_string(), "openai:gpt-5.4".to_string()];
+        assert_eq!(
+            listed_models(&models, &allow),
+            vec!["openai:gpt-5.4".to_string(), "openai:gpt-5.5".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_allowlist_still_respects_the_thinking_table() {
+        let models = vec![
+            "openai:gpt-6-luna".to_string(),
+            "openai:gpt-5.4".to_string(),
+        ];
+        let mut catalog = BTreeMap::new();
+        catalog.insert("openai:gpt-6-luna".to_string(), vec!["none".to_string()]);
+        catalog.insert(
+            "openai:gpt-5.4".to_string(),
+            vec!["none".to_string(), "high".to_string()],
+        );
+        let allow = vec![
+            "openai:gpt-6-luna".to_string(),
+            "openai:gpt-5.4".to_string(),
+        ];
+        let listed = listed_models(&models, &allow);
+        assert_eq!(
+            menu_models("openai:gpt-6-luna", &listed, &catalog, "high"),
+            vec!["openai:gpt-5.4".to_string()]
+        );
+        let only_gpt54 = listed_models(&models, &["openai:gpt-5.4".to_string()]);
+        assert_eq!(
+            menu_models("openai:gpt-6-luna", &only_gpt54, &catalog, "none"),
+            models
+        );
+    }
+
+    #[test]
+    fn settings_rows_keep_a_saved_id_that_left_the_catalog() {
+        let thread = vec!["openai:gpt-5.4".to_string()];
+        let bots = vec!["openai:gpt-5.4".to_string(), "openai:gpt-5.5".to_string()];
+        let allow = vec![
+            "openai:gpt-6-luna".to_string(),
+            "openai:gpt-5.5".to_string(),
+        ];
+        assert_eq!(
+            model_settings_rows(&thread, &bots, &allow),
+            vec![
+                "openai:gpt-6-luna".to_string(),
+                "openai:gpt-5.4".to_string(),
+                "openai:gpt-5.5".to_string(),
+            ]
+        );
     }
 
     #[test]

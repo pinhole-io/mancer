@@ -331,6 +331,8 @@ pub(super) struct ThreadPlan {
 pub(super) struct Desk {
     composer: Entity<TextareaState>,
     search: Entity<InputState>,
+    /// Search box on the Models settings page. This is not the thread filter.
+    model_query: Entity<InputState>,
     model_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
     thinking_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
     build_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
@@ -368,6 +370,8 @@ pub(super) struct Desk {
     thinking: String,
     models: Vec<String>,
     levels: Vec<String>,
+    /// Reasoning levels for each catalog id. Empty until the server sends them.
+    catalog_levels: BTreeMap<String, Vec<String>>,
     pickers_dirty: bool,
     paths: Vec<String>,
     service: ServicePane,
@@ -601,6 +605,7 @@ pub(crate) fn launch() {
                             if let ComboboxEvent::Change(values) = event {
                                 desk.bot_builder.thinking =
                                     values.first().cloned().unwrap_or_default();
+                                desk.bot_builder.pickers_dirty = true;
                                 cx.notify();
                             }
                         },

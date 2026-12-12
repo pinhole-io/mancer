@@ -1002,21 +1002,23 @@ async fn agent_models_value(brain: &Brain) -> Result<serde_json::Value, String> 
                 .models_async()
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok(serde_json::json!({
-                "current": list.current,
-                "thinking": list.thinking,
-                "models": list.models,
-                "levels": list.levels,
-            }))
+            serde_json::to_value(crate::models::attach_catalog_levels(
+                list.current,
+                list.thinking,
+                list.models,
+                list.levels,
+            ))
+            .map_err(|err| err.to_string())
         }
         Brain::Harn(session) => {
             let choices = session.models().await.map_err(|error| error.to_string())?;
-            Ok(serde_json::json!({
-                "current": choices.current,
-                "thinking": choices.thinking,
-                "models": choices.models,
-                "levels": choices.levels,
-            }))
+            serde_json::to_value(crate::models::attach_catalog_levels(
+                choices.current,
+                choices.thinking,
+                choices.models,
+                choices.levels,
+            ))
+            .map_err(|err| err.to_string())
         }
     }
 }
@@ -1030,12 +1032,13 @@ async fn agent_set_model_value(brain: &Brain, model: &str) -> Result<serde_json:
                 .await
                 .map_err(|_| "the model call stopped".to_string())?
                 .map_err(|error| error.to_string())?;
-            Ok(serde_json::json!({
-                "current": list.current,
-                "thinking": list.thinking,
-                "models": list.models,
-                "levels": list.levels,
-            }))
+            serde_json::to_value(crate::models::attach_catalog_levels(
+                list.current,
+                list.thinking,
+                list.models,
+                list.levels,
+            ))
+            .map_err(|err| err.to_string())
         }
         Brain::Harn(session) => {
             let levels = session
@@ -1043,12 +1046,13 @@ async fn agent_set_model_value(brain: &Brain, model: &str) -> Result<serde_json:
                 .await
                 .map_err(|error| error.to_string())?;
             let choices = session.models().await.map_err(|error| error.to_string())?;
-            Ok(serde_json::json!({
-                "current": choices.current,
-                "thinking": choices.thinking,
-                "models": choices.models,
-                "levels": levels,
-            }))
+            serde_json::to_value(crate::models::attach_catalog_levels(
+                choices.current,
+                choices.thinking,
+                choices.models,
+                levels,
+            ))
+            .map_err(|err| err.to_string())
         }
     }
 }
@@ -1114,7 +1118,10 @@ pub(super) fn acp_opened_json(
             &opened.plan_title,
             mancer_protocol::MAX_PLAN_TITLE,
         ),
-        plan_body: mancer_protocol::clip_plan_text(&opened.plan_body, mancer_protocol::MAX_PLAN_BODY),
+        plan_body: mancer_protocol::clip_plan_text(
+            &opened.plan_body,
+            mancer_protocol::MAX_PLAN_BODY,
+        ),
         records: Vec::new(),
         log_seq: 0,
     };
@@ -1474,7 +1481,7 @@ mod tests {
                 name: "compact".to_string(),
                 description: "Summarize this conversation".to_string(),
                 hint: String::new(),
-            }            ],
+            }],
             Vec::new(),
             "",
             "",

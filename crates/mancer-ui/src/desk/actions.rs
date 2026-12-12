@@ -1,10 +1,12 @@
 //! Desk actions for prompts, menus, targets, and side lists.
 
+use std::collections::BTreeMap;
+
 use gpui::{AppContext as _, Context, Entity, Focusable as _, ScrollHandle, Window};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::combobox::ComboboxState;
 use gpui_kit::component::diff::DiffState;
-use gpui_kit::component::input::{InlineToken, InputState, TextareaState};
+use gpui_kit::component::input::{InlineToken, InputEvent, InputState, TextareaState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::searchable_list::SearchableVec;
 use mancer_protocol::{
@@ -125,9 +127,17 @@ impl Desk {
         let build_combo = cx.new(|cx| {
             ComboboxState::new(SearchableVec::new(Vec::new()), vec![], window, cx).searchable(true)
         });
+        let model_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
+        cx.subscribe(&model_query, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let desk = Self {
             composer,
             search,
+            model_query,
             model_combo,
             thinking_combo,
             build_combo,
@@ -178,6 +188,7 @@ impl Desk {
             thinking: String::new(),
             models: Vec::new(),
             levels: Vec::new(),
+            catalog_levels: BTreeMap::new(),
             pickers_dirty: true,
             paths: Vec::new(),
             service: ServicePane {
@@ -248,22 +259,37 @@ impl Desk {
     pub(super) fn sync_ui_states(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pickers_dirty {
             self.pickers_dirty = false;
-            let models = pane::picker_names(&self.model, &self.models);
+            if !self.levels.is_empty()
+                && !self.thinking.is_empty()
+                && !self.levels.iter().any(|level| level == &self.thinking)
+            {
+                self.thinking = self.levels[0].clone();
+            }
+            let agent = matches!(self.thread.target, Some(TurnSource::Agent { .. }));
+            let allowed = pane::models_for_picker(
+                &self.models,
+                &crate::prefs::current().picker_models,
+                agent,
+            );
+            let models =
+                pane::menu_models(&self.model, &allowed, &self.catalog_levels, &self.thinking);
             let current_model = self.model.clone();
             self.model_combo.update(cx, |combo, cx| {
                 combo.set_items(string_choice_vec(&models), window, cx);
-                if current_model.is_empty() {
+                if current_model.is_empty() || !models.iter().any(|model| model == &current_model) {
                     combo.set_selected_values(&[], window, cx);
                 } else {
                     combo.set_selected_values(&[current_model], window, cx);
                 }
             });
 
-            let levels = pane::picker_names(&self.thinking, &pane::shown_levels(&self.levels));
+            let levels = pane::shown_levels(&self.levels);
             let current_thinking = self.thinking.clone();
             self.thinking_combo.update(cx, |combo, cx| {
                 combo.set_items(string_choice_vec(&levels), window, cx);
-                if current_thinking.is_empty() {
+                if current_thinking.is_empty()
+                    || !levels.iter().any(|level| level == &current_thinking)
+                {
                     combo.set_selected_values(&[], window, cx);
                 } else {
                     combo.set_selected_values(&[current_thinking], window, cx);
@@ -275,10 +301,17 @@ impl Desk {
             } else {
                 self.build_model.clone()
             };
-            let build_names = pane::picker_names(&build_selected, &self.models);
+            let build_names = pane::menu_models(
+                &build_selected,
+                &allowed,
+                &self.catalog_levels,
+                &self.thinking,
+            );
             self.build_combo.update(cx, |combo, cx| {
                 combo.set_items(string_choice_vec(&build_names), window, cx);
-                if build_selected.is_empty() {
+                if build_selected.is_empty()
+                    || !build_names.iter().any(|model| model == &build_selected)
+                {
                     combo.set_selected_values(&[], window, cx);
                 } else {
                     combo.set_selected_values(&[build_selected], window, cx);

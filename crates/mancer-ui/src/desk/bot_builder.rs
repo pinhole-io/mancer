@@ -300,7 +300,13 @@ pub(super) fn view(
                 Combobox::new(&builder.fields.model_combo)
                     .small()
                     .search_placeholder("Search models...")
-                    .w_full(),
+                    .w_full()
+                    .footer({
+                        let desk = cx.entity();
+                        move |_, cx| {
+                            super::pane::manage_models_link("manage-bot-models", desk.clone(), cx)
+                        }
+                    }),
             ),
         )
         .child(
@@ -455,8 +461,8 @@ pub(super) fn filtered_model_choices(
     rows
 }
 
-pub(super) fn thinking_choices(levels: &[String], selected: &str) -> Vec<(String, String)> {
-    let mut levels = if levels.is_empty() {
+pub(super) fn thinking_choices(levels: &[String], _selected: &str) -> Vec<(String, String)> {
+    let levels = if levels.is_empty() {
         FALLBACK_THINKING
             .iter()
             .map(|level| (*level).to_string())
@@ -464,9 +470,6 @@ pub(super) fn thinking_choices(levels: &[String], selected: &str) -> Vec<(String
     } else {
         levels.to_vec()
     };
-    if !selected.is_empty() && !levels.iter().any(|level| level == selected) {
-        levels.insert(0, selected.to_string());
-    }
     let mut rows = vec![(String::new(), "Default".to_string())];
     for level in levels {
         rows.push((level.clone(), level));
@@ -525,8 +528,31 @@ impl Desk {
         }
         if self.bot_builder.pickers_dirty {
             self.bot_builder.pickers_dirty = false;
-            let model_items = choice_vec(filtered_model_choices(
+            let reject_thinking = self
+                .bot_builder
+                .catalog_levels
+                .get(&self.bot_builder.model)
+                .is_some_and(|levels| {
+                    !levels.is_empty()
+                        && !self.bot_builder.thinking.is_empty()
+                        && !levels
+                            .iter()
+                            .any(|level| level == &self.bot_builder.thinking)
+                });
+            if reject_thinking {
+                self.bot_builder.thinking.clear();
+            }
+            let allowed = super::pane::listed_models(
                 &self.bot_builder.models,
+                &crate::prefs::current().picker_models,
+            );
+            let model_source = super::pane::compatible_models(
+                &allowed,
+                &self.bot_builder.catalog_levels,
+                &self.bot_builder.thinking,
+            );
+            let model_items = choice_vec(filtered_model_choices(
+                &model_source,
                 &self.bot_builder.model,
                 "",
             ));
@@ -779,10 +805,10 @@ mod tests {
     }
 
     #[test]
-    fn thinking_choices_use_catalog_levels_and_keep_a_saved_value() {
+    fn thinking_choices_use_published_levels_only() {
         let rows = thinking_choices(&["low".to_string(), "high".to_string()], "max");
         assert_eq!(rows[0].1, "Default");
-        assert_eq!(rows[1].0, "max");
+        assert!(rows.iter().all(|(value, _)| value != "max"));
         assert!(rows.iter().any(|(value, _)| value == "high"));
     }
 

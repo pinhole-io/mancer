@@ -87,6 +87,10 @@ pub(crate) struct WindowPrefs {
     /// Indent the next line from the line above.
     #[serde(default = "default_true")]
     pub smart_indent: bool,
+    /// Model ids the Mancer picker offers. Empty keeps the full Mancer catalog.
+    /// An ACP agent keeps the list it sends.
+    #[serde(default)]
+    pub picker_models: Vec<String>,
 }
 
 impl Default for WindowPrefs {
@@ -102,8 +106,21 @@ impl Default for WindowPrefs {
             tab_size: default_tab_size(),
             auto_close: true,
             smart_indent: true,
+            picker_models: Vec::new(),
         }
     }
+}
+
+fn normalize_model_ids(ids: Vec<String>) -> Vec<String> {
+    let mut kept = Vec::new();
+    for id in ids {
+        let id = id.trim();
+        if id.is_empty() || kept.iter().any(|seen| seen == id) {
+            continue;
+        }
+        kept.push(id.to_string());
+    }
+    kept
 }
 
 impl WindowPrefs {
@@ -114,6 +131,7 @@ impl WindowPrefs {
         self.font_family = self.font_family.trim().to_string();
         self.mono_font_family = self.mono_font_family.trim().to_string();
         self.tab_size = self.tab_size.clamp(1, 8);
+        self.picker_models = normalize_model_ids(std::mem::take(&mut self.picker_models));
         self
     }
 }
@@ -257,11 +275,31 @@ mod tests {
             tab_size: 4,
             auto_close: false,
             smart_indent: false,
+            picker_models: vec![
+                "openai:gpt-5.4".to_string(),
+                "openai:gpt-6-luna".to_string(),
+            ],
         };
         save_to(&path, &prefs).unwrap();
         assert_eq!(load_from(&path), prefs);
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        std::fs::write(&path, "theme = \"ink\"\n").unwrap();
+        let old = load_from(&path);
+        assert_eq!(old.theme, "ink");
+        assert!(old.picker_models.is_empty());
+        std::fs::write(
+            &path,
+            "picker_models = [\" openai:gpt-5.4 \", \"openai:gpt-5.4\", \"\", \"openai:gpt-6-luna\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_from(&path).picker_models,
+            vec![
+                "openai:gpt-5.4".to_string(),
+                "openai:gpt-6-luna".to_string()
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
