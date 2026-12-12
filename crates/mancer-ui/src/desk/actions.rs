@@ -122,11 +122,16 @@ impl Desk {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx));
         let tree = FileTree::new(cx);
+        let build_combo = cx.new(|cx| {
+            ComboboxState::new(SearchableVec::new(Vec::new()), vec![], window, cx).searchable(true)
+        });
         let desk = Self {
             composer,
             search,
             model_combo,
             thinking_combo,
+            build_combo,
+            build_model: String::new(),
             schedule: SchedulePane {
                 job_fields,
                 job_form: None,
@@ -201,6 +206,8 @@ impl Desk {
             suggest_dismissed: None,
             suggest_scroll: ScrollHandle::new(),
             commands: HashMap::new(),
+            plans: HashMap::new(),
+            plan_view: None,
             lines: Vec::new(),
             lua_issues: Vec::new(),
             tools: ToolFace::new(),
@@ -260,6 +267,21 @@ impl Desk {
                     combo.set_selected_values(&[], window, cx);
                 } else {
                     combo.set_selected_values(&[current_thinking], window, cx);
+                }
+            });
+
+            let build_selected = if self.build_model.is_empty() {
+                self.model.clone()
+            } else {
+                self.build_model.clone()
+            };
+            let build_names = pane::picker_names(&build_selected, &self.models);
+            self.build_combo.update(cx, |combo, cx| {
+                combo.set_items(string_choice_vec(&build_names), window, cx);
+                if build_selected.is_empty() {
+                    combo.set_selected_values(&[], window, cx);
+                } else {
+                    combo.set_selected_values(&[build_selected], window, cx);
                 }
             });
         }
@@ -461,7 +483,12 @@ impl Desk {
     }
 
     fn begin_prompt(&mut self, target: TurnSource, text: String) {
-        if self.runs.len() < MAX_CONCURRENT_RUNS || self.runs.contains_key(&target) {
+        self.start_run(&target);
+        self.link.prompt(target, text);
+    }
+
+    fn start_run(&mut self, target: &TurnSource) {
+        if self.runs.len() < MAX_CONCURRENT_RUNS || self.runs.contains_key(target) {
             self.runs.insert(
                 target.clone(),
                 ActiveRun {
@@ -479,7 +506,56 @@ impl Desk {
             );
         }
         self.phase = 0;
-        self.link.prompt(target, text);
+    }
+
+    pub(super) fn set_thread_target(&mut self, next: Option<TurnSource>) {
+        if self.thread.target != next {
+            self.build_model.clear();
+            self.pickers_dirty = true;
+        }
+        self.thread.target = next;
+    }
+
+    pub(super) fn build_plan(&mut self, cx: &mut Context<Self>) {
+        if self.is_current_busy() {
+            return;
+        }
+        let Some(target) = self.thread.target.clone() else {
+            return;
+        };
+        let Some(plan) = self.plans.get(&target).cloned() else {
+            return;
+        };
+        if plan.body.is_empty() && plan.steps.is_empty() {
+            return;
+        }
+        let text = super::dock::build_prompt(&plan);
+        let chosen = if self.build_model.is_empty() || self.build_model == self.model {
+            String::new()
+        } else {
+            let chosen = self.build_model.clone();
+            self.model = chosen.clone();
+            self.pickers_dirty = true;
+            chosen
+        };
+        self.lines.push(Entry::User(text.clone()));
+        self.thread.chosen = true;
+        if self.preview == "New thread" {
+            self.preview = clip_preview(&text);
+            if let Some(row) = self
+                .thread
+                .threads
+                .iter_mut()
+                .find(|row| row.target == target)
+            {
+                row.title = self.preview.clone();
+            }
+        }
+        self.trim_lines();
+        self.start_run(&target);
+        self.link.build(target, chosen, text);
+        cx.emit(DeskEvent::ShowChat);
+        cx.notify();
     }
 
     pub(super) fn cancel_current_turn(&mut self) {
@@ -754,7 +830,7 @@ impl Desk {
         self.open_tool = None;
         self.agent_open = None;
         self.preview = run.name;
-        self.thread.target = None;
+        self.set_thread_target(None);
         self.thread.pending_target = None;
         if !run.message.is_empty() {
             self.lines.push(Entry::User(run.message));
@@ -835,10 +911,13 @@ impl Desk {
     }
 
     pub(super) fn restore_active_run(&mut self, target: &TurnSource) -> bool {
+        if !self.runs.contains_key(target) {
+            return false;
+        }
+        self.set_thread_target(Some(target.clone()));
         let Some(run) = self.runs.get_mut(target) else {
             return false;
         };
-        self.thread.target = Some(target.clone());
         self.thread.pending_target = Some(OpenTarget::from(target.clone()));
         if !run.title.is_empty() {
             self.preview = run.title.clone();
@@ -890,7 +969,7 @@ impl Desk {
         self.thread.chosen = true;
 
         let Some(turn_source) = exact else {
-            self.thread.target = None;
+            self.set_thread_target(None);
             self.lines.clear();
             self.preview = match target {
                 OpenTarget::Chief { .. } => "Chief".to_string(),
@@ -911,7 +990,7 @@ impl Desk {
             return;
         };
 
-        self.thread.target = Some(turn_source.clone());
+        self.set_thread_target(Some(turn_source.clone()));
         if let Some(seen) = self.thread.seen.get(&turn_source) {
             self.preview = seen.title.clone();
             self.model = seen.model.clone();

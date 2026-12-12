@@ -8,11 +8,11 @@ use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::combobox::{Combobox, ComboboxState};
-use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::input::{InputToken, Textarea, TextareaState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable, Sizable as _, StyledExt as _,
     h_flex,
@@ -572,7 +572,7 @@ impl RenderOnce for MentionAnchor {
     }
 }
 
-fn chip_trigger(
+pub(super) fn chip_trigger(
     id: &'static str,
     label: SharedString,
     open: bool,

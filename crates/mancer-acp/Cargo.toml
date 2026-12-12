@@ -8,7 +8,7 @@ license = "LicenseRef-Mancer-Proprietary"
 description = "ACP client that spawns one agent"
 
 [dependencies]
-agent-client-protocol = { workspace = true, features = ["process"] }
+agent-client-protocol = { workspace = true, features = ["process", "unstable_plan_operations"] }
 mancer-protocol.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -35,8 +35,8 @@ use gpui_kit::{
 };
 use mancer_protocol::{
     AgentConfig, BotId, BotSummary, FeatureFlags, JobRun, JobStatus, LiveViewOpened, OpenTarget,
-    PermissionRequest, RequestId, ReviewRow, ServiceStatus, SlashCommand, ThreadRow, TurnSource,
-    default_socket_path,
+    PermissionRequest, PlanStep, RequestId, ReviewRow, ServiceStatus, SlashCommand, ThreadRow,
+    TurnSource, default_socket_path,
 };
 
 use crate::mention::Mention;
@@ -237,6 +237,8 @@ pub(super) enum DeskEvent {
     CloseSettings,
     SyncFeatures,
     OpenDiff,
+    OpenPlan,
+    ShowChat,
     /// Show `path` as a tab in the center, next to the thread and settings.
     OpenFile(String),
     CloseDialog,
@@ -318,11 +320,22 @@ pub(super) struct ReviewPane {
     pub(super) diff_parse_error: Option<String>,
 }
 
+/// One thread's plan: the markdown document and the task list.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ThreadPlan {
+    pub title: String,
+    pub body: String,
+    pub steps: Vec<PlanStep>,
+}
+
 pub(super) struct Desk {
     composer: Entity<TextareaState>,
     search: Entity<InputState>,
     model_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
     thinking_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
+    build_combo: Entity<ComboboxState<SearchableVec<ChoiceItem>>>,
+    /// Model chosen on the plan tab. Empty follows `model`.
+    build_model: String,
     schedule: SchedulePane,
     link: Link,
     scroller: Entity<MessageScrollerState>,
@@ -376,6 +389,9 @@ pub(super) struct Desk {
     suggest_dismissed: Option<Mention>,
     suggest_scroll: ScrollHandle,
     commands: HashMap<TurnSource, Vec<SlashCommand>>,
+    plans: HashMap<TurnSource, ThreadPlan>,
+    /// Markdown view for the open plan document.
+    plan_view: Option<(TurnSource, String, Entity<TextViewState>)>,
     lines: Vec<Entry>,
     lua_issues: Vec<String>,
     tools: ToolFace,
@@ -541,6 +557,24 @@ pub(crate) fn launch() {
                                 && let Some(level) = values.first().cloned()
                             {
                                 desk.choose_thinking(level);
+                                cx.notify();
+                            }
+                        },
+                    )
+                    .detach();
+
+                    let build_combo = desk.build_combo.clone();
+                    cx.subscribe(
+                        &build_combo,
+                        |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, cx| {
+                            if let ComboboxEvent::Change(values) = event
+                                && let Some(model) = values.first().cloned()
+                            {
+                                if model == desk.model {
+                                    desk.build_model.clear();
+                                } else {
+                                    desk.build_model = model;
+                                }
                                 cx.notify();
                             }
                         },

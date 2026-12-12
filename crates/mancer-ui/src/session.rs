@@ -168,6 +168,12 @@ pub(crate) enum Command {
         target: TurnSource,
         model: String,
     },
+    /// Set `model` when it is not empty, then send `text` on the same thread.
+    Build {
+        target: TurnSource,
+        model: String,
+        text: String,
+    },
     Thinking {
         target: TurnSource,
         level: String,
@@ -381,6 +387,14 @@ impl Link {
 
     pub(crate) fn set_model(&self, target: TurnSource, model: String) {
         let _ = self.commands.send(Command::Model { target, model });
+    }
+
+    pub(crate) fn build(&self, target: TurnSource, model: String, text: String) {
+        let _ = self.commands.send(Command::Build {
+            target,
+            model,
+            text,
+        });
     }
 
     pub(crate) fn set_thinking(&self, target: TurnSource, level: String) {
@@ -853,7 +867,9 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
     let (Some(client), Some(session)) = (client, session) else {
         let message = "The daemon has no session yet.".to_string();
         let note = match command {
-            Command::Prompt { target, .. } => Note::PromptFailed { target, message },
+            Command::Prompt { target, .. } | Command::Build { target, .. } => {
+                Note::PromptFailed { target, message }
+            }
             Command::Decide(request_id, _) => Note::DecideFailed {
                 request_id,
                 message,
@@ -912,6 +928,30 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             Ok(list) => Note::Models { target, list },
             Err(error) => Note::CallFailed(error.to_string()),
         },
+        Command::Build {
+            target,
+            model,
+            text,
+        } => 'build: {
+            if !model.is_empty() {
+                match client.set_model(&session, &target, &model) {
+                    Ok(list) => {
+                        let _ = notes.send(Note::Models {
+                            target: target.clone(),
+                            list,
+                        });
+                    }
+                    Err(error) => break 'build Note::CallFailed(error.to_string()),
+                }
+            }
+            match client.prompt(&session, &target, &text) {
+                Ok(()) => Note::PromptDone { target },
+                Err(error) => Note::PromptFailed {
+                    target,
+                    message: error.to_string(),
+                },
+            }
+        }
         Command::Thinking { target, level } => match client.set_thinking(&session, &target, &level)
         {
             Ok(()) => Note::Thinking { target, level },

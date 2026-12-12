@@ -10,8 +10,9 @@ use mancer_lua::{
     EventPayload, HookScope, InMemoryStore, Reload, Runtime, TurnEnd, UpdateEffect, UpdateInput,
 };
 use mancer_protocol::{
-    BotId, CODE_TURN, Decision, FileChange, LogKind, MAX_LOG_TEXT, MemoryMarker, RequestSource,
-    ServerNotice, ToolKind, TurnSource, cap, valid_workspace_path,
+    BotId, CODE_TURN, Decision, FileChange, LogKind, MAX_LOG_TEXT, MAX_PLAN_BODY, MAX_PLAN_TITLE,
+    MemoryMarker, PlanStep, RequestSource, ServerNotice, ToolKind, TurnSource, cap, clip_plan_text,
+    valid_workspace_path,
 };
 use porque::turn::TurnContextPacket;
 use porque::{AgentScope, AppState};
@@ -132,6 +133,25 @@ const STORED_TURNS_NOTE: &str = "\
 
 These turns are a Porque copy. They are not the messages in this thread.
 Do not continue them as if you already said them.";
+
+fn send_plan(
+    hub: &Hub,
+    source: TurnSource,
+    entries: Vec<PlanStep>,
+    title: &str,
+    body: &str,
+    replace_body: bool,
+    replace_steps: bool,
+) {
+    hub.send_event(ServerNotice::Plan {
+        source,
+        entries: PlanStep::bound(entries),
+        title: clip_plan_text(title, MAX_PLAN_TITLE),
+        body: clip_plan_text(body, MAX_PLAN_BODY),
+        replace_body,
+        replace_steps,
+    });
+}
 
 fn label_stored_turns(markdown: &str) -> String {
     let mut out = String::with_capacity(markdown.len() + STORED_TURNS_NOTE.len());
@@ -555,12 +575,33 @@ async fn run_agent_exec(
                         });
                         update_log.push(LogKind::Thinking, &shown);
                     }
+                    UpdateKind::Plan => {
+                        send_plan(
+                            &update_hub,
+                            update_source.clone(),
+                            update.plan.clone(),
+                            &update.plan_title,
+                            &update.plan_body,
+                            update.replace_body,
+                            update.replace_steps,
+                        );
+                    }
                     UpdateKind::Assistant
                     | UpdateKind::ToolCall
                     | UpdateKind::Thinking
-                    | UpdateKind::Plan
                     | UpdateKind::User
                     | UpdateKind::Other => {}
+                }
+                if !update.plan_body.is_empty() && update.kind != UpdateKind::Plan {
+                    send_plan(
+                        &update_hub,
+                        update_source.clone(),
+                        update.plan.clone(),
+                        &update.plan_title,
+                        &update.plan_body,
+                        false,
+                        false,
+                    );
                 }
             }));
 
@@ -654,6 +695,26 @@ async fn run_agent_exec(
                             source: update_source.clone(),
                             text: clip(&shown, 8_000),
                         });
+                    }
+                    TurnTrace::Plan(draw) => {
+                        let entries = draw
+                            .steps
+                            .into_iter()
+                            .map(|step| PlanStep {
+                                content: step.content,
+                                priority: step.priority,
+                                status: step.status,
+                            })
+                            .collect();
+                        send_plan(
+                            &update_hub,
+                            update_source.clone(),
+                            entries,
+                            &draw.title,
+                            &draw.body,
+                            false,
+                            false,
+                        );
                     }
                     TurnTrace::Tool(text) => {
                         if text.is_empty() {

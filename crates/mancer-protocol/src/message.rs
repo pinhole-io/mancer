@@ -655,6 +655,15 @@ pub struct OpenedThread {
     /// Slash commands from the ACP agent. Empty for the chief, a bot, and HTTP Harn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<SlashCommand>,
+    /// Latest plan for this thread. Empty when the agent has not sent one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<PlanStep>,
+    /// Title of the latest plan. Empty when the update had no title.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_title: String,
+    /// Markdown body of the latest plan. Empty when the update had no document.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_body: String,
     /// Tail of the thread log. Empty when the thread has no log yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub records: Vec<LogRecord>,
@@ -875,6 +884,86 @@ pub struct FsWritten {
     pub version: String,
 }
 
+/// One step in an agent plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub content: String,
+    /// `high`, `medium`, or `low`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub priority: String,
+    /// `pending`, `in_progress`, or `completed`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+}
+
+/// The socket accepts at most this many plan steps.
+pub const MAX_PLAN_ENTRIES: usize = 200;
+
+/// Each plan step keeps at most this many characters.
+pub const MAX_PLAN_CONTENT: usize = 500;
+
+/// A plan title keeps at most this many characters.
+pub const MAX_PLAN_TITLE: usize = 200;
+
+/// A plan document keeps at most this many characters.
+pub const MAX_PLAN_BODY: usize = 24_000;
+
+/// Trim `text` and keep at most `max` characters.
+#[must_use]
+pub fn clip_plan_text(text: &str, max: usize) -> String {
+    text.trim().chars().take(max).collect()
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl PlanStep {
+    /// Drop an empty step, cap the list, and clip each line.
+    ///
+    /// An unknown priority becomes `medium`. An unknown status becomes `pending`.
+    #[must_use]
+    pub fn bound(entries: impl IntoIterator<Item = Self>) -> Vec<Self> {
+        entries
+            .into_iter()
+            .filter_map(Self::checked)
+            .take(MAX_PLAN_ENTRIES)
+            .collect()
+    }
+
+    fn checked(step: Self) -> Option<Self> {
+        let content = clip_plan(&step.content);
+        if content.is_empty() {
+            return None;
+        }
+        Some(Self {
+            content,
+            priority: plan_priority(&step.priority),
+            status: plan_status(&step.status),
+        })
+    }
+}
+
+fn clip_plan(text: &str) -> String {
+    text.chars().take(MAX_PLAN_CONTENT).collect()
+}
+
+fn plan_priority(value: &str) -> String {
+    match value {
+        "high" => "high".to_string(),
+        "low" => "low".to_string(),
+        _ => "medium".to_string(),
+    }
+}
+
+fn plan_status(value: &str) -> String {
+    match value {
+        "in_progress" => "in_progress".to_string(),
+        "completed" => "completed".to_string(),
+        _ => "pending".to_string(),
+    }
+}
+
 /// A live terminal in a host folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalOpened {
@@ -959,6 +1048,26 @@ pub enum ServerNotice {
         terminal_id: String,
         code: i32,
     },
+    /// The plan for one thread.
+    ///
+    /// A non-empty `entries` list replaces the to-dos. A non-empty `body` replaces
+    /// the document. An empty list and an empty body, with both flags false, clears
+    /// the plan. `replace_body` stores `body` even when it is empty. `replace_steps`
+    /// stores `entries` even when the list is empty.
+    Plan {
+        source: TurnSource,
+        entries: Vec<PlanStep>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        body: String,
+        /// Store `body` even when it is empty.
+        #[serde(default, skip_serializing_if = "is_false")]
+        replace_body: bool,
+        /// Store `entries` even when the list is empty.
+        #[serde(default, skip_serializing_if = "is_false")]
+        replace_steps: bool,
+    },
     /// Slash commands for one thread. A later event replaces the list.
     Commands {
         source: TurnSource,
@@ -972,7 +1081,7 @@ pub enum ServerNotice {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileChange, LogKind, LogRecord, ServerNotice};
+    use super::{FileChange, LogKind, LogRecord, MAX_PLAN_CONTENT, PlanStep, ServerNotice};
 
     #[test]
     fn a_tool_event_without_changes_decodes_as_empty() {
@@ -1007,5 +1116,82 @@ mod tests {
         let again: LogRecord =
             serde_json::from_str(&serde_json::to_string(&stored).expect("json")).expect("record");
         assert_eq!(again.changes[0].path, "src/main.rs");
+    }
+
+    #[test]
+    fn a_plan_event_round_trips_and_a_missing_plan_is_empty() {
+        let notice = ServerNotice::Plan {
+            source: super::TurnSource::Agent {
+                agent: "harn".to_string(),
+                thread_id: "t1".to_string(),
+            },
+            entries: vec![PlanStep {
+                content: "Add the route".to_string(),
+                priority: "high".to_string(),
+                status: "pending".to_string(),
+            }],
+            title: "Add the route".to_string(),
+            body: "# Add the route\n\n## Overview\n\nShip the route.\n".to_string(),
+            replace_body: false,
+            replace_steps: false,
+        };
+        let raw = serde_json::to_string(&notice).expect("json");
+        let again: ServerNotice = serde_json::from_str(&raw).expect("notice");
+        let ServerNotice::Plan {
+            entries,
+            title,
+            body,
+            replace_body,
+            replace_steps,
+            ..
+        } = again
+        else {
+            panic!("the event was not a plan");
+        };
+        assert_eq!(entries[0].content, "Add the route");
+        assert_eq!(entries[0].priority, "high");
+        assert_eq!(title, "Add the route");
+        assert!(body.contains("## Overview"));
+        assert!(!replace_body);
+        assert!(!replace_steps);
+        let bare: ServerNotice = serde_json::from_str(
+            r#"{"type":"plan","source":{"kind":"agent","agent":"harn","thread_id":"t1"},"entries":[]}"#,
+        )
+        .expect("plan");
+        let ServerNotice::Plan {
+            replace_body,
+            replace_steps,
+            entries,
+            ..
+        } = bare
+        else {
+            panic!("the event was not a plan");
+        };
+        assert!(entries.is_empty());
+        assert!(!replace_body);
+        assert!(!replace_steps);
+        let opened: super::OpenedThread = serde_json::from_str(
+            r#"{"target":{"kind":"agent","agent":"harn","thread_id":"t1"},"model":"m","thinking":"none","lines":[]}"#,
+        )
+        .expect("opened");
+        assert!(opened.plan.is_empty());
+        assert!(opened.plan_title.is_empty());
+        assert!(opened.plan_body.is_empty());
+        let bounded = PlanStep::bound([
+            PlanStep {
+                content: String::new(),
+                priority: String::new(),
+                status: String::new(),
+            },
+            PlanStep {
+                content: "x".repeat(MAX_PLAN_CONTENT + 8),
+                priority: "nope".to_string(),
+                status: "skipped".to_string(),
+            },
+        ]);
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[0].content.chars().count(), MAX_PLAN_CONTENT);
+        assert_eq!(bounded[0].priority, "medium");
+        assert_eq!(bounded[0].status, "pending");
     }
 }

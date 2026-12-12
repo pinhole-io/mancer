@@ -304,9 +304,11 @@ pub(super) fn view(
             ),
         )
         .child(
-            Field::new()
-                .label("Thinking")
-                .child(Combobox::new(&builder.fields.thinking_combo).small().w_full()),
+            Field::new().label("Thinking").child(
+                Combobox::new(&builder.fields.thinking_combo)
+                    .small()
+                    .w_full(),
+            ),
         )
         .child(
             Field::new()

@@ -599,6 +599,9 @@ async fn replace_with_empty(
                 },
                 lines,
                 Vec::new(),
+                Vec::new(),
+                "",
+                "",
             ))
             .unwrap_or_else(|_| serde_json::json!({}));
             Ok((view.id, view.preview, view.updated_at, value))
@@ -625,7 +628,7 @@ async fn restore_value_async(
     } else {
         PathBuf::from(&stored.folder)
     };
-    let (id, preview, updated_at, lines, commands) = match brain {
+    let (id, preview, updated_at, lines, commands, plan, plan_title, plan_body) = match brain {
         Brain::Acp { handle, .. } => {
             let opened = handle
                 .open_async(Some(&stored.id), &folder)
@@ -653,6 +656,9 @@ async fn restore_value_async(
                 updated_at,
                 lines,
                 slash_commands(&opened.commands),
+                opened.plan,
+                opened.plan_title,
+                opened.plan_body,
             )
         }
         Brain::Harn(session) => {
@@ -676,7 +682,16 @@ async fn restore_value_async(
             } else {
                 view.updated_at
             };
-            (view.id, preview, updated_at, lines, Vec::new())
+            (
+                view.id,
+                preview,
+                updated_at,
+                lines,
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+                String::new(),
+            )
         }
     };
     let (model, thinking, models, levels) = model_fields_async(brain).await;
@@ -694,6 +709,9 @@ async fn restore_value_async(
         },
         lines.clone(),
         commands,
+        plan,
+        &plan_title,
+        &plan_body,
     ))
     .unwrap_or_else(|_| serde_json::json!({}));
     Ok((id, preview, updated_at, lines, value))
@@ -740,6 +758,9 @@ async fn resume_value_async(name: &str, live: &agents::LiveRef) -> serde_json::V
         },
         lines,
         commands,
+        Vec::new(),
+        "",
+        "",
     ))
     .unwrap_or_else(|_| serde_json::json!({}))
 }
@@ -879,6 +900,9 @@ fn resume_opened(
     parts: ResumeParts<'_>,
     lines: Vec<mancer_protocol::TranscriptLine>,
     commands: Vec<mancer_protocol::SlashCommand>,
+    plan: Vec<mancer_protocol::PlanStep>,
+    plan_title: &str,
+    plan_body: &str,
 ) -> OpenedThread {
     OpenedThread {
         target: TurnSource::Agent {
@@ -894,6 +918,9 @@ fn resume_opened(
         models: parts.models.to_vec(),
         lines,
         commands,
+        plan: mancer_protocol::PlanStep::bound(plan),
+        plan_title: mancer_protocol::clip_plan_text(plan_title, mancer_protocol::MAX_PLAN_TITLE),
+        plan_body: mancer_protocol::clip_plan_text(plan_body, mancer_protocol::MAX_PLAN_BODY),
         records: Vec::new(),
         log_seq: 0,
     }
@@ -938,6 +965,9 @@ async fn create_value_async(
                 models,
                 lines: Vec::new(),
                 commands: Vec::new(),
+                plan: Vec::new(),
+                plan_title: String::new(),
+                plan_body: String::new(),
                 records: Vec::new(),
                 log_seq: 0,
             };
@@ -1079,6 +1109,12 @@ pub(super) fn acp_opened_json(
             })
             .collect(),
         commands: slash_commands(&opened.commands),
+        plan: mancer_protocol::PlanStep::bound(opened.plan.clone()),
+        plan_title: mancer_protocol::clip_plan_text(
+            &opened.plan_title,
+            mancer_protocol::MAX_PLAN_TITLE,
+        ),
+        plan_body: mancer_protocol::clip_plan_text(&opened.plan_body, mancer_protocol::MAX_PLAN_BODY),
         records: Vec::new(),
         log_seq: 0,
     };
@@ -1396,6 +1432,9 @@ mod tests {
             },
             lines,
             Vec::new(),
+            Vec::new(),
+            "",
+            "",
         );
         assert_eq!(opened.title, "New thread");
         assert_eq!(opened.lines.len(), 4);
@@ -1435,7 +1474,10 @@ mod tests {
                 name: "compact".to_string(),
                 description: "Summarize this conversation".to_string(),
                 hint: String::new(),
-            }],
+            }            ],
+            Vec::new(),
+            "",
+            "",
         );
         assert_eq!(opened.title, "A Friendly Hello");
         assert_eq!(opened.target.thread_id(), "thread-1");

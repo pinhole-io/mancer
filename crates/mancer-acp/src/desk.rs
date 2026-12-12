@@ -50,6 +50,20 @@ pub struct AcpOpened {
     pub folder: String,
     pub lines: Vec<AcpLine>,
     pub commands: Vec<AcpCommand>,
+    /// Latest plan from a `plan` session update. Empty when the load sent none.
+    pub plan: Vec<mancer_protocol::PlanStep>,
+    /// Title kept from the newest plan document in the load.
+    pub plan_title: String,
+    /// Markdown kept from the newest plan document in the load.
+    pub plan_body: String,
+}
+
+/// One plan restored from a session load.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AcpPlan {
+    pub steps: Vec<mancer_protocol::PlanStep>,
+    pub title: String,
+    pub body: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,6 +230,7 @@ pub(crate) fn opened_from(
     folder: &str,
     lines: Vec<AcpLine>,
     commands: Vec<AcpCommand>,
+    plan: AcpPlan,
 ) -> AcpOpened {
     let picked = picker(options);
     let preview = if preview.is_empty() {
@@ -243,7 +258,48 @@ pub(crate) fn opened_from(
         folder: folder.to_string(),
         lines,
         commands,
+        plan: plan.steps,
+        plan_title: plan.title,
+        plan_body: plan.body,
     }
+}
+
+/// The last plan in a captured load.
+///
+/// An empty plan update with both replace flags false clears the list and the
+/// document. `replace_body` stores the document, including an empty one.
+/// `replace_steps` stores the to-do list, including an empty one.
+pub(crate) fn plan_from(updates: &[AgentUpdate]) -> AcpPlan {
+    let mut found = AcpPlan::default();
+    for update in updates {
+        let carries = update.kind == UpdateKind::Plan
+            || !update.plan_body.is_empty()
+            || update.replace_body
+            || update.replace_steps;
+        if !carries {
+            continue;
+        }
+        let clear_all = update.kind == UpdateKind::Plan
+            && update.plan.is_empty()
+            && update.plan_body.is_empty()
+            && !update.replace_body
+            && !update.replace_steps;
+        if clear_all {
+            found = AcpPlan::default();
+            continue;
+        }
+        if update.replace_steps || !update.plan.is_empty() {
+            found.steps = update.plan.clone();
+        }
+        if update.replace_body || !update.plan_body.is_empty() {
+            found.title = update.plan_title.clone();
+            found.body = update.plan_body.clone();
+        }
+        if found.steps.is_empty() && found.body.is_empty() {
+            found = AcpPlan::default();
+        }
+    }
+    found
 }
 
 pub(crate) fn lines_from(updates: &[AgentUpdate]) -> Vec<AcpLine> {
@@ -424,7 +480,7 @@ mod tests {
             ),
             AgentUpdate::text(UpdateKind::Assistant, "Nick".to_string()),
         ]);
-        let opened = opened_from("t", "", "", &[], "", lines, Vec::new());
+        let opened = opened_from("t", "", "", &[], "", lines, Vec::new(), AcpPlan::default());
         assert_eq!(opened.lines[0].role, "user");
         assert_eq!(opened.lines[0].text, "Whats my name?\nstill here");
         assert_eq!(opened.lines[1].text, "Nick");
@@ -474,6 +530,7 @@ mod tests {
             "",
             Vec::new(),
             Vec::new(),
+            AcpPlan::default(),
         );
         assert_eq!(opened.preview, "Whats my name?");
     }

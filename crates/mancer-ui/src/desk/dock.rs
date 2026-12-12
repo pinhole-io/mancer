@@ -15,6 +15,7 @@ use gpui_kit::base::{LogicalStyledExt as _, ResizeHandleContext};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::combobox::Combobox;
 use gpui_kit::component::diff::{Diff, DiffFile, DiffParseOptions};
 use gpui_kit::component::dock::{
     AnyDrag, BasePanel, BasePanelView, DockArea, DockAreaRenderer, DockAreaState, DockContext,
@@ -24,7 +25,9 @@ use gpui_kit::component::dock::{
 };
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     StyledExt as _, ThemeStyled as _, h_flex,
@@ -37,17 +40,20 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, size,
 };
 
-use super::pane::{BAR_HEIGHT, thread_actions};
+use super::pane::{BAR_HEIGHT, chip_trigger, thread_actions};
 use super::rail::{
     JobView, RailList, ReviewView, ServiceView, job_pane_body, review_diff_body, review_pane_body,
     target_short_label, threads_panel_body,
 };
 use super::services::service_pane_body;
 use super::settings::{self, Pane};
-use super::{Desk, DeskEvent, DiffSource, ResetLayout, ToggleCode, ToggleGit, ToggleTerminal};
+use super::{
+    ChoiceItem, Desk, DeskEvent, DiffSource, ResetLayout, ThreadPlan, ToggleCode, ToggleGit,
+    ToggleTerminal,
+};
 
-/// 2: a file opens as a center tab. The right dock is the tree, not an editor.
-const LAYOUT_VERSION: usize = 2;
+/// 4: a plan opens as a center tab beside the chat.
+const LAYOUT_VERSION: usize = 4;
 const LEFT_DOCK_WIDTH: f32 = 260.;
 const RIGHT_DOCK_WIDTH: f32 = 280.;
 const BOTTOM_DOCK_HEIGHT: f32 = 220.;
@@ -62,6 +68,10 @@ pub(super) fn register_all_panels(cx: &mut App) {
     register_panel(cx, ThreadsPanel::NAME, |_, _, cx| {
         let desk = cx.global::<DeskGlobal>().0.clone();
         panel_handle(cx.new(|cx| ThreadsPanel::new(desk, cx)))
+    });
+    register_panel(cx, PlanPanel::NAME, |_, _, cx| {
+        let desk = cx.global::<DeskGlobal>().0.clone();
+        panel_handle(cx.new(|cx| PlanPanel::new(desk, cx)))
     });
     register_panel(cx, ReviewsPanel::NAME, |_, _, cx| {
         let desk = cx.global::<DeskGlobal>().0.clone();
@@ -280,6 +290,19 @@ impl MancerWorkspace {
                 let desk = self.desk.clone();
                 self.dock_area.update(cx, |area, cx| {
                     open_or_focus_diff(area, &desk, window, cx);
+                });
+            }
+            DeskEvent::OpenPlan => {
+                let desk = self.desk.clone();
+                self.dock_area.update(cx, |area, cx| {
+                    open_or_focus_plan(area, &desk, window, cx);
+                });
+            }
+            DeskEvent::ShowChat => {
+                self.dock_area.update(cx, |area, cx| {
+                    if let Some(id) = find_panel_by_name(area, ChatPanel::NAME, cx) {
+                        area.select_panel(id, window, cx);
+                    }
                 });
             }
             DeskEvent::OpenFile(path) => {
@@ -981,28 +1004,27 @@ fn sync_feature_panels(
     let open = area.is_dock_open(DockPlacement::Left);
     let size = area.dock_size(DockPlacement::Left);
     let threads_panel = cx.new(|cx| ThreadsPanel::new(desk.clone(), cx));
-    let mut ops = DockLayout::tabs();
-    if flags.reviews {
-        let panel = cx.new(|cx| ReviewsPanel::new(desk.clone(), cx));
-        ops = ops.panel_view(panel_handle(panel), cx);
-    }
-    if flags.jobs {
-        let panel = cx.new(|cx| JobsPanel::new(desk.clone(), cx));
-        ops = ops.panel_view(panel_handle(panel), cx);
-    }
-    if flags.services {
-        let panel = cx.new(|cx| ServicesPanel::new(desk.clone(), cx));
-        ops = ops.panel_view(panel_handle(panel), cx);
-    }
-    let left = if flags.reviews || flags.jobs || flags.services {
+    let threads = DockLayout::tabs().panel_view(panel_handle(threads_panel), cx);
+    let any_ops = flags.reviews || flags.jobs || flags.services;
+    let left = if any_ops {
+        let mut ops = DockLayout::tabs();
+        if flags.reviews {
+            let panel = cx.new(|cx| ReviewsPanel::new(desk.clone(), cx));
+            ops = ops.panel_view(panel_handle(panel), cx);
+        }
+        if flags.jobs {
+            let panel = cx.new(|cx| JobsPanel::new(desk.clone(), cx));
+            ops = ops.panel_view(panel_handle(panel), cx);
+        }
+        if flags.services {
+            let panel = cx.new(|cx| ServicesPanel::new(desk.clone(), cx));
+            ops = ops.panel_view(panel_handle(panel), cx);
+        }
         DockLayout::v_split()
-            .child(
-                DockLayout::tabs().panel_view(panel_handle(threads_panel), cx),
-                Some(px(THREADS_SPLIT_HEIGHT)),
-            )
+            .child(threads, Some(px(THREADS_SPLIT_HEIGHT)))
             .child(ops, Some(px(OPS_SPLIT_HEIGHT)))
     } else {
-        DockLayout::tabs().panel_view(panel_handle(threads_panel), cx)
+        threads
     };
     area.set_dock(DockPlacement::Left, left, window, cx);
     if let Some(size) = size {
@@ -1224,6 +1246,20 @@ fn file_tab_state(info: &PanelInfo) -> (String, String) {
         .and_then(|item| item.as_str())
         .unwrap_or("");
     (path.to_string(), folder.to_string())
+}
+
+fn open_or_focus_plan(
+    area: &mut DockArea,
+    desk: &Entity<Desk>,
+    window: &mut Window,
+    cx: &mut Context<DockArea>,
+) {
+    if let Some(id) = find_panel_by_name(area, PlanPanel::NAME, cx) {
+        area.select_panel(id, window, cx);
+        return;
+    }
+    let panel = cx.new(|cx| PlanPanel::new(desk.clone(), cx));
+    area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
 }
 
 fn open_or_focus_diff(
@@ -2058,6 +2094,245 @@ impl Render for ServicesPanel {
 }
 
 define_desk_panel!(
+    PlanPanel,
+    panel_name = "mancer-plan",
+    closable = true,
+    title_bar = true,
+    inner_padding = false
+);
+
+impl Panel for PlanPanel {
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        Some("Plan".into())
+    }
+
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        "Plan"
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        None
+    }
+}
+
+impl Render for PlanPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.desk.update(cx, |desk, cx| {
+            let target = desk.thread.target.clone();
+            let plan = target
+                .as_ref()
+                .and_then(|source| desk.plans.get(source))
+                .cloned()
+                .unwrap_or_default();
+            let view = plan_text_view(desk, target.as_ref(), &plan.body, cx);
+            let busy = desk.is_current_busy();
+            let combo = desk.build_combo.clone();
+            let model_label = if desk.build_model.is_empty() {
+                desk.model.clone()
+            } else {
+                desk.build_model.clone()
+            };
+            plan_pane(cx, &plan, view, combo, model_label, busy, target.is_some())
+        })
+    }
+}
+
+pub(super) fn build_prompt(plan: &ThreadPlan) -> String {
+    let mut text = if plan.title.trim().is_empty() {
+        "Implement the plan.".to_string()
+    } else {
+        format!("Implement the plan \"{}\".", plan.title.trim())
+    };
+    for step in &plan.steps {
+        let content = step.content.trim();
+        if content.is_empty() {
+            continue;
+        }
+        text.push('\n');
+        text.push_str("- ");
+        text.push_str(content);
+    }
+    text
+}
+
+fn plan_text_view(
+    desk: &mut Desk,
+    target: Option<&mancer_protocol::TurnSource>,
+    body: &str,
+    cx: &mut Context<Desk>,
+) -> Option<Entity<TextViewState>> {
+    let target = target?;
+    if body.is_empty() {
+        return None;
+    }
+    let refresh = desk
+        .plan_view
+        .as_ref()
+        .is_none_or(|(source, cached, _)| source != target || cached != body);
+    if refresh {
+        let entity = cx.new(|cx| TextViewState::markdown(body, cx));
+        desk.plan_view = Some((target.clone(), body.to_string(), entity.clone()));
+        return Some(entity);
+    }
+    desk.plan_view.as_ref().map(|(_, _, entity)| entity.clone())
+}
+
+fn plan_pane(
+    cx: &mut Context<Desk>,
+    plan: &ThreadPlan,
+    document: Option<Entity<TextViewState>>,
+    combo: Entity<gpui_kit::component::combobox::ComboboxState<SearchableVec<ChoiceItem>>>,
+    model_label: String,
+    busy: bool,
+    has_thread: bool,
+) -> AnyElement {
+    let can_build = has_thread && !busy && (!plan.body.is_empty() || !plan.steps.is_empty());
+    let body = if let Some(document) = document {
+        div()
+            .id("plan-doc")
+            .size_full()
+            .bg(cx.theme().background)
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .p_4()
+            .gap_4()
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .child(TextView::new(&document).selectable(true)),
+            )
+            .child(plan_rows(&plan.steps, cx, false))
+            .into_any_element()
+    } else {
+        plan_rows(&plan.steps, cx, true)
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(cx.theme().background)
+        .child(plan_footer(cx, combo, model_label, can_build))
+        .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
+        .into_any_element()
+}
+
+fn plan_footer(
+    cx: &mut Context<Desk>,
+    combo: Entity<gpui_kit::component::combobox::ComboboxState<SearchableVec<ChoiceItem>>>,
+    model_label: String,
+    can_build: bool,
+) -> AnyElement {
+    let fallback: SharedString = if model_label.is_empty() {
+        "model".into()
+    } else {
+        model_label.into()
+    };
+    h_flex()
+        .id("plan-build-bar")
+        .w_full()
+        .flex_shrink_0()
+        .justify_end()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().background)
+        .child(
+            Combobox::new(&combo)
+                .xsmall()
+                .appearance(false)
+                .p_0()
+                .border_0()
+                .h_auto()
+                .menu_width(px(280.))
+                .search_placeholder("Search models...")
+                .render_trigger(move |trigger, _, cx| {
+                    let label = trigger
+                        .selection()
+                        .first()
+                        .map(|(_, item)| item.label.clone())
+                        .unwrap_or_else(|| fallback.clone());
+                    chip_trigger("build-model-chip", label, trigger.is_open(), cx)
+                }),
+        )
+        .child(
+            button("plan-build")
+                .label("Build")
+                .xsmall()
+                .primary()
+                .disabled(!can_build)
+                .on_click(cx.listener(|desk, _, _, cx| {
+                    desk.build_plan(cx);
+                })),
+        )
+        .into_any_element()
+}
+
+fn plan_rows(steps: &[mancer_protocol::PlanStep], cx: &App, fill: bool) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    if steps.is_empty() {
+        if !fill {
+            return div().into_any_element();
+        }
+        return div()
+            .size_full()
+            .bg(cx.theme().background)
+            .p_4()
+            .text_sm()
+            .text_color(muted)
+            .child("No plan.")
+            .into_any_element();
+    }
+    let foreground = cx.theme().foreground;
+    let active = cx.theme().info;
+    let heading = if steps.len() == 1 {
+        "1 To-do".to_string()
+    } else {
+        format!("{} To-dos", steps.len())
+    };
+    let mut column = div().id("plan-todos").flex().flex_col().gap_3();
+    if fill {
+        column = column
+            .size_full()
+            .bg(cx.theme().background)
+            .overflow_y_scroll()
+            .p_4();
+    }
+    column = column.child(div().text_sm().text_color(muted).child(heading));
+    for step in steps {
+        let (icon, mark, text) = match step.status.as_str() {
+            "completed" => (AssetIcon::CircleCheck, muted, muted),
+            "in_progress" => (AssetIcon::CircleDot, active, foreground),
+            _ => (AssetIcon::Circle, muted, foreground),
+        };
+        column = column.child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_2()
+                .child(Icon::from(icon).small().text_color(mark))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_sm()
+                        .text_color(text)
+                        .child(step.content.clone()),
+                ),
+        );
+    }
+    column.into_any_element()
+}
+
+define_desk_panel!(
     ChatPanel,
     panel_name = "mancer-chat",
     closable = false,
@@ -2883,14 +3158,52 @@ mod tests {
         DockArea, DockAreaState, DockPlacement, DockSkin, PanelInfo, PanelState,
     };
     use gpui_kit::{AppContext as _, Entity, px, size};
-    use mancer_protocol::{GitRepoInfo, GitRepoKind, ReviewRow};
+    use mancer_protocol::{GitRepoInfo, GitRepoKind, PlanStep, ReviewRow};
 
     use super::{
         DeskGlobal, LAYOUT_VERSION, MancerWorkspace, load_layout_state, register_all_panels,
         save_layout_state,
     };
-    use crate::desk::{Desk, DiffSource, ToggleCode, ToggleGit, ToggleTerminal};
+    use crate::desk::{Desk, DiffSource, ThreadPlan, ToggleCode, ToggleGit, ToggleTerminal};
     use crate::session::Link;
+
+    #[test]
+    fn build_prompt_names_the_plan_and_lists_tasks() {
+        let plan = ThreadPlan {
+            title: "Add the route".to_string(),
+            body: "# Add the route\n".to_string(),
+            steps: vec![
+                PlanStep {
+                    content: "Add the route".to_string(),
+                    priority: "high".to_string(),
+                    status: "pending".to_string(),
+                },
+                PlanStep {
+                    content: "   ".to_string(),
+                    priority: "medium".to_string(),
+                    status: "pending".to_string(),
+                },
+            ],
+        };
+        assert_eq!(
+            super::build_prompt(&plan),
+            "Implement the plan \"Add the route\".\n- Add the route"
+        );
+    }
+
+    #[test]
+    fn build_prompt_without_a_title_still_lists_tasks() {
+        let plan = ThreadPlan {
+            title: "  ".to_string(),
+            body: String::new(),
+            steps: vec![PlanStep {
+                content: "Ship it".to_string(),
+                priority: "medium".to_string(),
+                status: "pending".to_string(),
+            }],
+        };
+        assert_eq!(super::build_prompt(&plan), "Implement the plan.\n- Ship it");
+    }
 
     fn init_test_workspace(
         cx: &mut TestAppContext,
@@ -3095,6 +3408,78 @@ index 1111111..2222222 100644
             assert!(!area.read(cx).is_zoomed());
         });
         assert!(cx.debug_bounds("dock-tab-bar-zoom-control").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_plan_adds_a_center_tab_beside_the_chat(cx: &mut TestAppContext) {
+        let (desk, workspace, cx) = init_test_workspace(cx);
+        let area = workspace.read_with(cx, |ws, _| ws.dock_area.clone());
+
+        cx.update(|_, cx| {
+            let left = panel_names(&area, DockPlacement::Left, cx);
+            assert!(!left.contains(&"mancer-plan"), "{left:?}");
+        });
+
+        cx.update(|_, cx| {
+            desk.update(cx, |_desk, cx| {
+                cx.emit(super::DeskEvent::OpenPlan);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let center = panel_names(&area, DockPlacement::Center, cx);
+            let left = panel_names(&area, DockPlacement::Left, cx);
+            assert!(center.contains(&"mancer-chat"), "{center:?}");
+            assert!(center.contains(&"mancer-plan"), "{center:?}");
+            assert!(!left.contains(&"mancer-plan"), "{left:?}");
+        });
+
+        cx.update(|_, cx| {
+            desk.update(cx, |_desk, cx| {
+                cx.emit(super::DeskEvent::OpenPlan);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let center = panel_names(&area, DockPlacement::Center, cx);
+            assert_eq!(
+                center.iter().filter(|name| **name == "mancer-plan").count(),
+                1
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_document_without_todos_opens_the_plan_tab(cx: &mut TestAppContext) {
+        let (desk, workspace, cx) = init_test_workspace(cx);
+        let area = workspace.read_with(cx, |ws, _| ws.dock_area.clone());
+        let source = mancer_protocol::TurnSource::Agent {
+            agent: "claude-code".to_string(),
+            thread_id: "t1".to_string(),
+        };
+        cx.update(|_, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.thread.target = Some(source.clone());
+                desk.apply(
+                    vec![crate::session::Note::Notice(
+                        mancer_protocol::ServerNotice::Plan {
+                            source,
+                            entries: Vec::new(),
+                            title: "Test plan".to_string(),
+                            body: "# Test plan\n\nShip it.\n".to_string(),
+                            replace_body: true,
+                            replace_steps: false,
+                        },
+                    )],
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let center = panel_names(&area, DockPlacement::Center, cx);
+            assert!(center.contains(&"mancer-plan"), "{center:?}");
+        });
     }
 
     #[gpui_kit::test]

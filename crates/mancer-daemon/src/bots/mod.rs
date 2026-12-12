@@ -550,6 +550,9 @@ impl BotHost {
             models: list.models,
             lines,
             commands: Vec::new(),
+            plan: Vec::new(),
+            plan_title: String::new(),
+            plan_body: String::new(),
             records: Vec::new(),
             log_seq: 0,
         })

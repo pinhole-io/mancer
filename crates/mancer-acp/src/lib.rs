@@ -1,9 +1,10 @@
 //! Spawns an ACP agent and drives one prompt at a time.
 //!
-//! The client advertises permission requests. It does not advertise file or
-//! terminal capabilities.
+//! The client advertises permission requests and plan updates. It does not
+//! advertise file or terminal capabilities.
 
 use std::collections::{HashSet, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -14,10 +15,11 @@ use agent_client_protocol::v1::schema::{
     AuthMethod, AuthenticateRequest, AvailableCommandInput, CancelNotification, ClientCapabilities,
     ContentBlock, DeleteSessionRequest, FileSystemCapabilities, Implementation, InitializeRequest,
     ListSessionsRequest, LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest,
-    PermissionOption, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SystemPrompt,
-    SystemPromptMode, TextContent, ToolCallContent, ToolKind as AcpToolKind,
+    PermissionOption, PermissionOptionKind, PlanCapabilities, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SystemPrompt, SystemPromptMode, TextContent, ToolCallContent,
+    ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, Client, ConnectTo, Protocol, on_receive_notification, on_receive_request,
@@ -200,6 +202,16 @@ pub struct AgentUpdate {
     pub tool_input: String,
     pub tool_output: String,
     pub changes: Vec<FileChange>,
+    /// Plan steps. Empty unless this update carries a plan.
+    pub plan: Vec<mancer_protocol::PlanStep>,
+    /// Plan title from a tool result. Empty when that result had none.
+    pub plan_title: String,
+    /// Plan markdown from a tool result. Empty when that result had none.
+    pub plan_body: String,
+    /// Store `plan_body` even when it is empty.
+    pub replace_body: bool,
+    /// Store `plan` even when the list is empty.
+    pub replace_steps: bool,
 }
 
 impl AgentUpdate {
@@ -211,6 +223,11 @@ impl AgentUpdate {
             tool_input: String::new(),
             tool_output: String::new(),
             changes: Vec::new(),
+            plan: Vec::new(),
+            plan_title: String::new(),
+            plan_body: String::new(),
+            replace_body: false,
+            replace_steps: false,
         }
     }
 }
@@ -789,7 +806,8 @@ where
                 .client_capabilities(
                     ClientCapabilities::new()
                         .terminal(false)
-                        .fs(FileSystemCapabilities::new()),
+                        .fs(FileSystemCapabilities::new())
+                        .plan(PlanCapabilities::new()),
                 )
                 .client_info(Implementation::new("mancerd", "0.1.0"));
             let started = connection.send_request(init).block_task().await?;
@@ -1024,6 +1042,7 @@ async fn create_thread(
         &cwd.to_string_lossy(),
         Vec::new(),
         listed,
+        desk::AcpPlan::default(),
     ))
 }
 
@@ -1083,6 +1102,7 @@ async fn load_thread(
         &session_cwd.to_string_lossy(),
         desk::lines_from(&captured),
         listed,
+        desk::plan_from(&captured),
     ))
 }
 
@@ -1311,7 +1331,321 @@ fn tool_update(
         tool_input: json_body(raw_input),
         tool_output: tool_body(raw_output, content),
         changes: diff::file_changes(content, raw_input, raw_output),
+        plan: Vec::new(),
+        plan_title: String::new(),
+        plan_body: String::new(),
+        replace_body: false,
+        replace_steps: false,
     }
+}
+
+fn attach_plan_document(update: &mut AgentUpdate, raw_output: Option<&serde_json::Value>) {
+    let Some(value) = raw_output else {
+        return;
+    };
+    let body = value
+        .get("document")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if body.trim().is_empty() {
+        return;
+    }
+    let title = value
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let steps = value
+        .get("tasks")
+        .and_then(serde_json::Value::as_array)
+        .map(|tasks| {
+            tasks
+                .iter()
+                .filter_map(|task| {
+                    let content = task
+                        .get("title")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| task.get("content").and_then(serde_json::Value::as_str))?
+                        .trim()
+                        .to_string();
+                    if content.is_empty() {
+                        return None;
+                    }
+                    let status = task
+                        .get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("pending");
+                    Some(mancer_protocol::PlanStep {
+                        content,
+                        priority: "medium".to_string(),
+                        status: status.to_string(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    update.plan_title = mancer_protocol::clip_plan_text(title, mancer_protocol::MAX_PLAN_TITLE);
+    update.plan_body = mancer_protocol::clip_plan_text(body, mancer_protocol::MAX_PLAN_BODY);
+    update.plan = mancer_protocol::PlanStep::bound(steps);
+}
+
+fn plan_update(plan: &agent_client_protocol::v1::schema::Plan) -> AgentUpdate {
+    let mut update = AgentUpdate::text(UpdateKind::Plan, String::new());
+    update.plan = steps_from_entries(&plan.entries);
+    update
+}
+
+fn steps_from_entries(
+    entries: &[agent_client_protocol::v1::schema::PlanEntry],
+) -> Vec<mancer_protocol::PlanStep> {
+    use agent_client_protocol::v1::schema::{PlanEntryPriority, PlanEntryStatus};
+    mancer_protocol::PlanStep::bound(entries.iter().map(|entry| mancer_protocol::PlanStep {
+        content: entry.content.clone(),
+        priority: match entry.priority {
+            PlanEntryPriority::High => "high".to_string(),
+            PlanEntryPriority::Low => "low".to_string(),
+            _ => "medium".to_string(),
+        },
+        status: match entry.status {
+            PlanEntryStatus::InProgress => "in_progress".to_string(),
+            PlanEntryStatus::Completed => "completed".to_string(),
+            _ => "pending".to_string(),
+        },
+    }))
+}
+
+fn heading_title(body: &str) -> String {
+    body.lines()
+        .find_map(|line| line.trim().strip_prefix("# ").map(str::trim))
+        .filter(|title| !title.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn document_plan(id: &str) -> bool {
+    id == "plan-mode" || id.starts_with("plan-mode:")
+}
+
+fn checklist_plan(id: &str) -> bool {
+    id == "plan" || id.starts_with("plan:")
+}
+
+fn plan_operation(update: &agent_client_protocol::v1::schema::PlanUpdate) -> Option<AgentUpdate> {
+    use agent_client_protocol::v1::schema::PlanUpdateContent;
+    match &update.plan {
+        PlanUpdateContent::Markdown(markdown) => {
+            let from_file = markdown.content.trim().is_empty();
+            let body = if from_file {
+                markdown
+                    .path
+                    .as_ref()
+                    .and_then(|path| read_plan_file(&path.display().to_string()))
+                    .unwrap_or_default()
+            } else {
+                markdown.content.clone()
+            };
+            markdown_plan_update(&body)
+        }
+        PlanUpdateContent::Items(items) => {
+            let mut mapped = AgentUpdate::text(UpdateKind::Plan, String::new());
+            mapped.replace_steps = true;
+            mapped.plan = steps_from_entries(&items.entries);
+            Some(mapped)
+        }
+        _ => None,
+    }
+}
+
+fn markdown_plan_update(body: &str) -> Option<AgentUpdate> {
+    let body = mancer_protocol::clip_plan_text(body, mancer_protocol::MAX_PLAN_BODY);
+    if body.is_empty() {
+        return None;
+    }
+    let mut mapped = AgentUpdate::text(UpdateKind::Plan, String::new());
+    mapped.replace_body = true;
+    mapped.plan_title =
+        mancer_protocol::clip_plan_text(&heading_title(&body), mancer_protocol::MAX_PLAN_TITLE);
+    mapped.plan_body = body;
+    Some(mapped)
+}
+
+/// A Claude or Cursor plan carried on a tool call.
+///
+/// A markdown write under a `plans` directory uses that file text. A tool
+/// object whose `plan` field is markdown uses that field. Other tools stay quiet.
+fn attach_harness_plan(
+    update: &mut AgentUpdate,
+    raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
+    content: &[ToolCallContent],
+) {
+    if !update.plan_body.is_empty() {
+        return;
+    }
+    let from_json = raw_input
+        .and_then(harness_plan_text)
+        .or_else(|| raw_output.and_then(harness_plan_text));
+    let Some(body) = from_json.or_else(|| plan_from_diffs(content)) else {
+        return;
+    };
+    let Some(mapped) = markdown_plan_update(&body) else {
+        return;
+    };
+    let steps_value = raw_input.or(raw_output);
+    update.replace_body = true;
+    update.plan_title = mapped.plan_title;
+    update.plan_body = mapped.plan_body;
+    if update.plan.is_empty()
+        && let Some(value) = steps_value
+    {
+        let steps = task_steps(value);
+        if !steps.is_empty() {
+            update.replace_steps = true;
+            update.plan = steps;
+        }
+    }
+}
+
+fn plan_from_diffs(content: &[ToolCallContent]) -> Option<String> {
+    content.iter().find_map(|item| {
+        let ToolCallContent::Diff(diff) = item else {
+            return None;
+        };
+        if !is_plan_path(&diff.path.display().to_string()) {
+            return None;
+        }
+        let text = diff.new_text.trim();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        }
+    })
+}
+
+fn harness_plan_text(value: &serde_json::Value) -> Option<String> {
+    let object = value.as_object()?;
+    if let Some(plan) = object.get("plan").and_then(serde_json::Value::as_str) {
+        let plan = plan.trim();
+        if plan.starts_with('#') {
+            return Some(plan.to_string());
+        }
+    }
+    let path = ["path", "file_path", "filePath", "planFilePath", "uri"]
+        .iter()
+        .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str))
+        .unwrap_or("");
+    if !is_plan_path(path) {
+        return None;
+    }
+    let inline = ["content", "contents", "file_text", "new_string", "newText"]
+        .iter()
+        .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if let Some(text) = inline {
+        return Some(text.to_string());
+    }
+    read_plan_file(path)
+}
+
+fn task_steps(value: &serde_json::Value) -> Vec<mancer_protocol::PlanStep> {
+    let Some(tasks) = value
+        .get("todos")
+        .or_else(|| value.get("tasks"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    mancer_protocol::PlanStep::bound(tasks.iter().filter_map(|task| {
+        let content = task
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| task.get("title").and_then(serde_json::Value::as_str))?
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            return None;
+        }
+        let status = task
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("pending");
+        Some(mancer_protocol::PlanStep {
+            content,
+            priority: "medium".to_string(),
+            status: status.to_string(),
+        })
+    }))
+}
+
+fn is_plan_path(raw: &str) -> bool {
+    let raw = raw.trim();
+    let raw = raw.strip_prefix("file://").unwrap_or(raw);
+    if raw.is_empty() || raw.contains('\0') {
+        return false;
+    }
+    let path = std::path::Path::new(raw);
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+        return false;
+    }
+    path.components().any(|component| {
+        matches!(component, std::path::Component::Normal(name) if name == "plans")
+    })
+}
+
+fn read_plan_file(raw: &str) -> Option<String> {
+    let path = plan_file_path(raw)?;
+    let file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    std::io::Read::take(file, (mancer_protocol::MAX_PLAN_BODY as u64).saturating_add(8))
+        .read_to_string(&mut text)
+        .ok()?;
+    let text = text.trim();
+    if text.is_empty() { None } else { Some(text.to_string()) }
+}
+
+/// An absolute plan file under `.claude/plans` or `.cursor/plans`.
+fn plan_file_path(raw: &str) -> Option<std::path::PathBuf> {
+    let raw = raw.trim();
+    let raw = raw.strip_prefix("file://").unwrap_or(raw);
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let path = std::path::Path::new(raw);
+    if !path.is_absolute() {
+        return None;
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let text = path.to_string_lossy().replace('\\', "/");
+    if !(text.contains("/.claude/plans/") || text.contains("/.cursor/plans/")) {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+fn removed_plan(removed: &agent_client_protocol::v1::schema::PlanRemoved) -> Option<AgentUpdate> {
+    let id = removed.plan_id.to_string();
+    let mut mapped = AgentUpdate::text(UpdateKind::Plan, String::new());
+    if document_plan(&id) {
+        mapped.replace_body = true;
+        return Some(mapped);
+    }
+    if checklist_plan(&id) {
+        mapped.replace_steps = true;
+        return Some(mapped);
+    }
+    None
 }
 
 fn note_to_update(note: &SessionNotification) -> Option<AgentUpdate> {
@@ -1334,24 +1668,44 @@ fn note_to_update(note: &SessionNotification) -> Option<AgentUpdate> {
             }
             _ => None,
         },
-        SessionUpdate::ToolCall(call) => Some(tool_update(
-            call.title.clone(),
-            call.tool_call_id.to_string(),
-            call.raw_input.as_ref(),
-            call.raw_output.as_ref(),
-            &call.content,
-        )),
+        SessionUpdate::ToolCall(call) => {
+            let mut update = tool_update(
+                call.title.clone(),
+                call.tool_call_id.to_string(),
+                call.raw_input.as_ref(),
+                call.raw_output.as_ref(),
+                &call.content,
+            );
+            attach_plan_document(&mut update, call.raw_output.as_ref());
+            attach_harness_plan(
+                &mut update,
+                call.raw_input.as_ref(),
+                call.raw_output.as_ref(),
+                &call.content,
+            );
+            Some(update)
+        }
         SessionUpdate::ToolCallUpdate(update) => {
             let content = update.fields.content.as_deref().unwrap_or(&[]);
-            Some(tool_update(
+            let mut mapped = tool_update(
                 update.fields.title.clone().unwrap_or_default(),
                 update.tool_call_id.to_string(),
                 update.fields.raw_input.as_ref(),
                 update.fields.raw_output.as_ref(),
                 content,
-            ))
+            );
+            attach_plan_document(&mut mapped, update.fields.raw_output.as_ref());
+            attach_harness_plan(
+                &mut mapped,
+                update.fields.raw_input.as_ref(),
+                update.fields.raw_output.as_ref(),
+                content,
+            );
+            Some(mapped)
         }
-        SessionUpdate::Plan(_) => Some(AgentUpdate::text(UpdateKind::Plan, String::new())),
+        SessionUpdate::Plan(plan) => Some(plan_update(plan)),
+        SessionUpdate::PlanUpdate(update) => plan_operation(update),
+        SessionUpdate::PlanRemoved(removed) => removed_plan(removed),
         SessionUpdate::AvailableCommandsUpdate(_) => None,
         _ => None,
     }
@@ -1434,7 +1788,9 @@ mod tests {
         AgentCapabilities, AuthMethod, AuthMethodAgent, AvailableCommand, AvailableCommandInput,
         AvailableCommandsUpdate, CancelNotification, ContentBlock, InitializeRequest,
         InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
-        PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
+        PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PlanMarkdown,
+        PlanRemoved, PlanUpdate, PlanUpdateContent, PromptRequest, PromptResponse,
+        RequestPermissionOutcome,
         RequestPermissionRequest, SessionCapabilities, SessionDeleteCapabilities, SessionId,
         SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
         ToolCallUpdate, ToolCallUpdateFields, UnstructuredCommandInput,
@@ -1463,6 +1819,202 @@ mod tests {
             update.changes[0].diff
         );
         assert!(update.changes[0].diff.contains("+fn main() {}"));
+    }
+
+    #[test]
+    fn a_plan_update_keeps_every_entry() {
+        let note = SessionNotification::new(
+            "s",
+            SessionUpdate::Plan(Plan::new(vec![
+                PlanEntry::new(
+                    "Add the route",
+                    PlanEntryPriority::High,
+                    PlanEntryStatus::Pending,
+                ),
+                PlanEntry::new(
+                    "Write the test",
+                    PlanEntryPriority::Low,
+                    PlanEntryStatus::Completed,
+                ),
+            ])),
+        );
+        let update = note_to_update(&note).expect("update");
+        assert_eq!(update.kind, crate::UpdateKind::Plan);
+        assert_eq!(update.plan.len(), 2);
+        assert_eq!(update.plan[0].content, "Add the route");
+        assert_eq!(update.plan[0].priority, "high");
+        assert_eq!(update.plan[0].status, "pending");
+        assert_eq!(update.plan[1].content, "Write the test");
+        assert_eq!(update.plan[1].priority, "low");
+        assert_eq!(update.plan[1].status, "completed");
+        assert!(crate::desk::lines_from(std::slice::from_ref(&update)).is_empty());
+        assert_eq!(
+            crate::desk::plan_from(std::slice::from_ref(&update))
+                .steps
+                .len(),
+            2
+        );
+    }
+
+    fn markdown_plan() -> crate::AgentUpdate {
+        let note = SessionNotification::new(
+            "s",
+            SessionUpdate::PlanUpdate(PlanUpdate::new(PlanUpdateContent::markdown(
+                "plan-mode",
+                "# Test plan\n\nShip it.\n",
+            ))),
+        );
+        note_to_update(&note).expect("markdown plan")
+    }
+
+    fn checklist_plan() -> crate::AgentUpdate {
+        let note = SessionNotification::new(
+            "s",
+            SessionUpdate::PlanUpdate(PlanUpdate::new(PlanUpdateContent::items(
+                "plan",
+                vec![PlanEntry::new(
+                    "Write the test",
+                    PlanEntryPriority::High,
+                    PlanEntryStatus::Pending,
+                )],
+            ))),
+        );
+        note_to_update(&note).expect("checklist")
+    }
+
+    #[test]
+    fn a_claude_plan_file_write_opens_the_document() {
+        let note = SessionNotification::new(
+            "s",
+            SessionUpdate::ToolCall(
+                ToolCall::new("call-plan", "Write").raw_input(serde_json::json!({
+                    "file_path": "/home/nick/.claude/plans/humble-greeting-yeti.md",
+                    "content": "# Test plan\n\nShip it.\n"
+                })),
+            ),
+        );
+        let update = note_to_update(&note).expect("update");
+        assert_eq!(update.plan_title, "Test plan");
+        assert!(update.plan_body.contains("Ship it."));
+        assert!(update.replace_body);
+        let plan = crate::desk::plan_from(std::slice::from_ref(&update));
+        assert!(plan.body.contains("Ship it."));
+    }
+
+    #[test]
+    fn a_cursor_plan_field_opens_the_document_and_the_todos() {
+        let note = SessionNotification::new(
+            "s",
+            SessionUpdate::ToolCall(
+                ToolCall::new("call-plan", "Create plan").raw_input(serde_json::json!({
+                    "plan": "# Add the route\n\n## Overview\n\nShip the route.\n",
+                    "todos": [{ "content": "Add the route", "status": "pending" }]
+                })),
+            ),
+        );
+        let update = note_to_update(&note).expect("update");
+        assert_eq!(update.plan_title, "Add the route");
+        assert!(update.plan_body.contains("Ship the route."));
+        assert_eq!(update.plan.len(), 1);
+        assert_eq!(update.plan[0].content, "Add the route");
+    }
+
+    #[test]
+    fn a_workspace_plans_file_opens_the_document() {
+        let note = SessionNotification::new(
+            "s",
+            SessionUpdate::ToolCall(
+                ToolCall::new("call-plan", "Write").raw_input(serde_json::json!({
+                    "file_path": "docs/plans/test-plan.md",
+                    "content": "# Test Plan (scratch)\n\nDo not implement it.\n"
+                })),
+            ),
+        );
+        let update = note_to_update(&note).expect("update");
+        assert_eq!(update.plan_title, "Test Plan (scratch)");
+        assert!(update.plan_body.contains("Do not implement it."));
+    }
+
+    #[test]
+    fn an_ordinary_write_does_not_open_a_plan() {
+        let note = SessionNotification::new(
+            "s",
+            SessionUpdate::ToolCall(
+                ToolCall::new("call-1", "Write").raw_input(serde_json::json!({
+                    "file_path": "/work/src/main.rs",
+                    "content": "# Not a plan\n"
+                })),
+            ),
+        );
+        let update = note_to_update(&note).expect("update");
+        assert!(update.plan_body.is_empty());
+        assert!(!update.replace_body);
+    }
+
+    #[test]
+    fn a_plan_file_update_reads_the_plan_directory() {
+        let dir = std::env::temp_dir().join(".cursor").join("plans");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("route.md");
+        std::fs::write(&path, "# Route\n\nShip it.\n").expect("write");
+        let note = SessionNotification::new(
+            "s",
+            SessionUpdate::PlanUpdate(PlanUpdate::new(PlanUpdateContent::Markdown(
+                PlanMarkdown::new("plan-mode", "").path(path.clone()),
+            ))),
+        );
+        let update = note_to_update(&note).expect("file plan");
+        assert_eq!(update.plan_title, "Route");
+        assert!(update.plan_body.contains("Ship it."));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_markdown_plan_keeps_the_document_and_an_empty_list() {
+        let update = markdown_plan();
+        assert!(update.replace_body);
+        assert!(!update.replace_steps);
+        assert!(update.plan.is_empty());
+        assert_eq!(update.plan_title, "Test plan");
+        assert!(update.plan_body.contains("Ship it."));
+        let plan = crate::desk::plan_from(std::slice::from_ref(&update));
+        assert!(plan.steps.is_empty());
+        assert!(plan.body.contains("Ship it."));
+    }
+
+    #[test]
+    fn an_items_plan_replaces_the_todos_and_keeps_the_document() {
+        let plan = crate::desk::plan_from(&[markdown_plan(), checklist_plan()]);
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].content, "Write the test");
+        assert!(plan.body.contains("Ship it."));
+    }
+
+    #[test]
+    fn removing_the_document_keeps_the_todos() {
+        let removed = note_to_update(&SessionNotification::new(
+            "s",
+            SessionUpdate::PlanRemoved(PlanRemoved::new("plan-mode")),
+        ))
+        .expect("removed");
+        let plan = crate::desk::plan_from(&[markdown_plan(), checklist_plan(), removed]);
+        assert!(plan.body.is_empty());
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].content, "Write the test");
+    }
+
+    #[test]
+    fn an_empty_legacy_plan_clears_the_document_and_the_todos() {
+        let clear = note_to_update(&SessionNotification::new(
+            "s",
+            SessionUpdate::Plan(Plan::new(vec![])),
+        ))
+        .expect("clear");
+        assert!(!clear.replace_body);
+        assert!(!clear.replace_steps);
+        let plan = crate::desk::plan_from(&[markdown_plan(), checklist_plan(), clear]);
+        assert!(plan.body.is_empty());
+        assert!(plan.steps.is_empty());
     }
 
     #[test]

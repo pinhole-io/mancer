@@ -14,9 +14,7 @@ use mancer_protocol::{PermissionRequest, TurnSource};
 use super::bots::{
     approval_is_focused, background_attention_banners, bot_header_bar, focused_approval_cards,
 };
-use super::pane::{
-    PanelState, agent_start, center_row, folder_label, input_panel, thread_column,
-};
+use super::pane::{PanelState, agent_start, center_row, folder_label, input_panel, thread_column};
 use super::transcript::{has_conversation, render_transcript_row};
 use super::*;
 

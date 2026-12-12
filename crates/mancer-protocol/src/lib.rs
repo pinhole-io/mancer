@@ -53,12 +53,13 @@ pub use message::{
     METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING,
     METHOD_THREAD_COMMENT, METHOD_THREAD_LOG, METHOD_THREAD_MOUNT, METHOD_THREAD_REWIND,
     METHOD_THREADS, MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS, MemoryMarker, ModelList, OpenTarget,
-    OpenedThread, PathList, PermissionRequest, RequestId, RequestSource, ReviewDiff, ReviewList,
-    ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId, SessionStarted,
-    SlashCommand, TerminalOpened, ThreadList, ThreadLogPage, ThreadMount, ThreadRewind, ThreadRow,
-    ToolKind, TranscriptLine, TurnSource, agent_name_from_program, valid_agent_name,
-    valid_agent_word, valid_bot_id, valid_host_folder, valid_job_target, valid_terminal_grid,
-    valid_terminal_id, valid_thread_id, valid_workspace_path,
+    OpenedThread, PathList, PermissionRequest, PlanStep, RequestId, RequestSource, ReviewDiff,
+    MAX_PLAN_BODY, MAX_PLAN_TITLE, clip_plan_text,
+    ReviewList, ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId,
+    SessionStarted, SlashCommand, TerminalOpened, ThreadList, ThreadLogPage, ThreadMount,
+    ThreadRewind, ThreadRow, ToolKind, TranscriptLine, TurnSource, agent_name_from_program,
+    valid_agent_name, valid_agent_word, valid_bot_id, valid_host_folder, valid_job_target,
+    valid_terminal_grid, valid_terminal_id, valid_thread_id, valid_workspace_path,
 };
 pub use schedule::{
     ScheduleLabel, daily_label, every_label, hourly_label, rate_label, read_schedule_label,
@@ -332,5 +333,6 @@ mod tests {
         let raw = r#"{"target":{"kind":"agent","agent":"harn","thread_id":"t-1"},"model":"m","thinking":"none","lines":[]}"#;
         let opened: OpenedThread = serde_json::from_str(raw).expect("opened thread");
         assert!(opened.commands.is_empty());
+        assert!(opened.plan.is_empty());
     }
 }

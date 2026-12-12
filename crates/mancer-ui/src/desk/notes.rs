@@ -18,6 +18,20 @@ use super::transcript::{
 };
 use super::*;
 
+fn store_opened_plan(desk: &mut Desk, target: &TurnSource, opened: &OpenedThread) {
+    if opened.plan.is_empty() && opened.plan_body.is_empty() {
+        return;
+    }
+    desk.plans.insert(
+        target.clone(),
+        ThreadPlan {
+            title: opened.plan_title.clone(),
+            body: opened.plan_body.clone(),
+            steps: opened.plan.clone(),
+        },
+    );
+}
+
 impl Desk {
     pub(super) fn apply(&mut self, notes: Vec<Note>, cx: &mut Context<Self>) {
         for note in notes {
@@ -370,6 +384,43 @@ impl Desk {
                 self.store_commands(&source, commands);
                 cx.notify();
             }
+            ServerNotice::Plan {
+                source,
+                entries,
+                title,
+                body,
+                replace_body,
+                replace_steps,
+            } => {
+                let clear_all =
+                    entries.is_empty() && body.is_empty() && !replace_body && !replace_steps;
+                if clear_all {
+                    self.plans.remove(&source);
+                } else {
+                    let mut saved = self.plans.remove(&source).unwrap_or_default();
+                    if replace_steps || !entries.is_empty() {
+                        saved.steps = entries;
+                    }
+                    if replace_body || !body.is_empty() {
+                        saved.title = title;
+                        saved.body = body;
+                    }
+                    if saved.steps.is_empty() && saved.body.is_empty() {
+                        self.plans.remove(&source);
+                    } else {
+                        self.plans.insert(source.clone(), saved);
+                    }
+                }
+                let show = self.thread.target.as_ref() == Some(&source)
+                    && self
+                        .plans
+                        .get(&source)
+                        .is_some_and(|plan| !plan.steps.is_empty() || !plan.body.is_empty());
+                if show {
+                    cx.emit(DeskEvent::OpenPlan);
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -465,7 +516,7 @@ impl Desk {
         }
         cx.emit(DeskEvent::NotifySuccess("Bot deleted.".into()));
         if self.active_bot_id().as_ref() == Some(&bot_id) {
-            self.thread.target = None;
+            self.set_thread_target(None);
             self.thread.pending_target = None;
             self.thread.chosen = false;
             self.thread.folder = self.thread.default_project.clone();
@@ -501,7 +552,7 @@ impl Desk {
             self.retargeting = false;
             self.queued = None;
             if let Some(previous) = self.retire.take() {
-                self.thread.target = Some(previous.clone());
+                self.set_thread_target(Some(previous.clone()));
                 self.thread.pending_target = Some(OpenTarget::from(previous));
             }
             self.thread.chosen = false;
@@ -556,6 +607,7 @@ impl Desk {
         self.thread.threads.retain(|row| row.target != target);
         self.thread.seen.remove(&target);
         self.commands.remove(&target);
+        self.plans.remove(&target);
         if quiet {
             self.quiet_delete = None;
         }
@@ -566,7 +618,7 @@ impl Desk {
             self.show_thread(opened);
             return;
         }
-        self.thread.target = None;
+        self.set_thread_target(None);
         self.thread.pending_target = None;
         self.thread.chosen = false;
         self.thread.folder = self.thread.default_project.clone();
@@ -580,6 +632,7 @@ impl Desk {
         self.runs.remove(&previous);
         self.thread.seen.remove(&previous);
         self.commands.remove(&previous);
+        self.plans.remove(&previous);
         self.thread.threads.retain(|row| row.target != previous);
         self.queued = None;
         self.lines.clear();
@@ -598,7 +651,8 @@ impl Desk {
         let previous = self.thread.target.clone();
         let target = opened.target.clone();
         self.store_commands(&target, opened.commands.clone());
-        self.thread.target = Some(target.clone());
+        store_opened_plan(self, &target, &opened);
+        self.set_thread_target(Some(target.clone()));
         self.thread.pending_target = Some(OpenTarget::from(target.clone()));
         self.thread.chosen = true;
         if !opened.model.is_empty() {
@@ -663,9 +717,10 @@ impl Desk {
         self.start_error.clear();
         let target = opened.target.clone();
         self.store_commands(&target, opened.commands.clone());
+        store_opened_plan(self, &target, &opened);
         let pending = self.thread.target.is_none() || self.thread.target.as_ref() == Some(&target);
         let keep_title = pending && real_title(&self.preview) && !real_title(&opened.title);
-        self.thread.target = Some(target.clone());
+        self.set_thread_target(Some(target.clone()));
         self.thread.pending_target = Some(OpenTarget::from(target.clone()));
         if !keep_title {
             self.preview = if real_title(&opened.title) {

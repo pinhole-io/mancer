@@ -103,6 +103,10 @@ Result:
 
 `commands` lists the slash commands the ACP agent advertised. Each command has `name`, `description`, and an optional `hint`. A missing `commands` field is an empty list. The chief, a bot, and an embedded Harn session send an empty list.
 
+`plan` is the latest plan for the thread. Each item has `content`, `priority` (`high`, `medium`, or `low`), and `status` (`pending`, `in_progress`, or `completed`). A missing `plan` field is an empty list. The list holds at most 200 items. Each `content` value holds at most 500 characters.
+
+`plan_title` and `plan_body` are the plan document. `plan_body` is markdown. A missing field is empty. The body holds at most 24,000 characters. The title holds at most 200 characters.
+
 ### `session/threads`
 
 Params:
@@ -1115,6 +1119,7 @@ Each notification carries a `type` tag in `params`.
 | `terminal_output` | `terminal_id`, `data` (base64 bytes) |
 | `terminal_exit` | `terminal_id`, `code` |
 | `commands` | `source` (`TurnSource`), `commands` (slash commands for that thread) |
+| `plan` | `source` (`TurnSource`), `entries` (`content`, `priority`, `status`), optional `title`, optional `body` (markdown), optional `replace_body`, optional `replace_steps`. An empty `entries` list and an empty `body`, with both flags false, clears the plan. `replace_body` stores `body` even when it is empty. `replace_steps` stores `entries` even when the list is empty. |
 
 ## Errors
 

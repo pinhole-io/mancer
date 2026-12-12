@@ -230,6 +230,9 @@ impl ChiefHost {
             models: list.models,
             lines: opened_lines,
             commands: Vec::new(),
+            plan: Vec::new(),
+            plan_title: String::new(),
+            plan_body: String::new(),
             records: Vec::new(),
             log_seq: 0,
         }
