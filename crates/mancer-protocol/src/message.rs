@@ -570,10 +570,22 @@ pub enum LogKind {
     Checkpoint,
 }
 
+/// One file an agent changed in a tool call.
+///
+/// `path` is relative to the thread folder. `diff` is a unified diff, or a
+/// short note when the change is too large to show.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub diff: String,
+}
+
 /// One ordered change in an agent thread.
 ///
 /// `parent` is the seq a comment refers to. Zero means the comment has no parent.
 /// `commit` is a git object id for a file checkpoint. Empty for a message.
+/// `changes` lists files a tool call edited. Empty for every other kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogRecord {
     pub seq: u64,
@@ -589,6 +601,8 @@ pub struct LogRecord {
     pub commit: String,
     #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub parent: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<FileChange>,
 }
 
 /// A page of a thread log.
@@ -891,6 +905,9 @@ pub enum ServerNotice {
         text: String,
         input: String,
         output: String,
+        /// Files this call edited. Empty for a tool that did not report a diff.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changes: Vec<FileChange>,
     },
     Memory {
         source: TurnSource,
@@ -951,4 +968,44 @@ pub enum ServerNotice {
     LuaConfig {
         issues: Vec<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FileChange, LogKind, LogRecord, ServerNotice};
+
+    #[test]
+    fn a_tool_event_without_changes_decodes_as_empty() {
+        let raw = r#"{"type":"tool","source":{"kind":"agent","agent":"harn","thread_id":"t1"},"id":"c","text":"Edit","input":"","output":""}"#;
+        let notice: ServerNotice = serde_json::from_str(raw).expect("notice");
+        let ServerNotice::Tool { changes, .. } = notice else {
+            panic!("the event was not a tool");
+        };
+        assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn a_log_record_without_changes_decodes_as_empty() {
+        let raw = r#"{"seq":1,"actor":"harn","kind":"tool","text":"Edit","tool_id":"c"}"#;
+        let record: LogRecord = serde_json::from_str(raw).expect("record");
+        assert_eq!(record.kind, LogKind::Tool);
+        assert!(record.changes.is_empty());
+        let stored = LogRecord {
+            seq: 2,
+            actor: "harn".to_string(),
+            kind: LogKind::Tool,
+            text: "Edit".to_string(),
+            tool_id: "c".to_string(),
+            paths: Vec::new(),
+            commit: String::new(),
+            parent: 0,
+            changes: vec![FileChange {
+                path: "src/main.rs".to_string(),
+                diff: "+ok\n".to_string(),
+            }],
+        };
+        let again: LogRecord =
+            serde_json::from_str(&serde_json::to_string(&stored).expect("json")).expect("record");
+        assert_eq!(again.changes[0].path, "src/main.rs");
+    }
 }

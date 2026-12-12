@@ -25,7 +25,6 @@ use gpui_kit::component::dock::{
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::status_bar::StatusBar;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     StyledExt as _, ThemeStyled as _, h_flex,
@@ -35,10 +34,10 @@ use gpui_kit::{
     FocusHandle, Focusable, Global, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px, rems, size,
+    prelude::FluentBuilder as _, px, size,
 };
 
-use super::pane::{BAR_HEIGHT, thread_head};
+use super::pane::{BAR_HEIGHT, thread_actions};
 use super::rail::{
     JobView, RailList, ReviewView, ServiceView, job_pane_body, review_diff_body, review_pane_body,
     target_short_label, threads_panel_body,
@@ -595,28 +594,6 @@ impl Render for MancerWorkspace {
 
         let surface_open = self.desk.read(cx).surface_open;
         let surface = surface_open.then(|| self.surface.clone());
-        let (show_thread_head, sidebar_inset) = {
-            let area = self.dock_area.read(cx);
-            let size = area
-                .dock_size(DockPlacement::Left)
-                .unwrap_or(px(LEFT_DOCK_WIDTH));
-            let zoomed = area.is_zoomed();
-            (
-                !zoomed,
-                thread_head_inset(area.is_dock_open(DockPlacement::Left), zoomed, size),
-            )
-        };
-        let thread_head = show_thread_head.then(|| {
-            div()
-                .absolute()
-                .top_0()
-                .h(px(BAR_HEIGHT))
-                .inset_s(sidebar_inset, cx)
-                .inset_e(px(0.), cx)
-                .occlude()
-                .bg(cx.theme().background)
-                .child(self.render_thread_head(cx))
-        });
 
         div()
             .relative()
@@ -652,33 +629,9 @@ impl Render for MancerWorkspace {
                         AnyView::from(self.dock_area.clone())
                             .cached(StyleRefinement::default().size_full()),
                     )
-                    // The bar paints over the gap the center and the right dock
-                    // leave. It starts after the sidebar, so that column is full height.
-                    .children(thread_head)
                     .children(surface),
             )
             .child(self.render_status_bar(cx))
-    }
-}
-
-impl MancerWorkspace {
-    /// Thread title and actions. They sit beside the sidebar, above the other panels.
-    fn render_thread_head(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        self.desk.update(cx, |desk, cx| {
-            let title: SharedString = if desk.preview.is_empty() {
-                "New thread".into()
-            } else {
-                desk.preview.clone().into()
-            };
-            thread_head(
-                cx,
-                title,
-                desk.pane,
-                desk.new_chat_choices(),
-                desk.surface_open,
-                desk.thread.target.is_some() && !desk.opening && !desk.is_current_busy(),
-            )
-        })
     }
 }
 
@@ -1410,43 +1363,6 @@ macro_rules! define_desk_panel {
     };
 }
 
-/// Width the thread bar yields on its start edge so the sidebar stays full height.
-fn thread_head_inset(sidebar_open: bool, zoomed: bool, sidebar_size: Pixels) -> Pixels {
-    if sidebar_open && !zoomed {
-        sidebar_size
-    } else {
-        px(0.)
-    }
-}
-
-/// Empty strip the thread bar paints over. The sidebar does not reserve one.
-fn thread_head_gap() -> Div {
-    div()
-        .h(px(BAR_HEIGHT))
-        .min_h(px(BAR_HEIGHT))
-        .max_h(px(BAR_HEIGHT))
-        .w_full()
-        .flex_none()
-}
-
-fn reserve_thread_head(content: AnyElement) -> AnyElement {
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .child(thread_head_gap())
-        .child(
-            div()
-                .flex_1()
-                .min_h(px(0.))
-                .min_w(px(0.))
-                .overflow_hidden()
-                .child(content),
-        )
-        .into_any_element()
-}
-
 struct MancerDockRenderer {
     inner: Rc<DockSkin>,
 }
@@ -1461,9 +1377,7 @@ impl DockAreaRenderer for MancerDockRenderer {
     }
 
     fn center_frame(&self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
-        // The thread bar is painted over this gap by the workspace. The sidebar
-        // has no gap, so it runs the full height of the dock.
-        self.inner.center_frame(window, cx).child(thread_head_gap())
+        self.inner.center_frame(window, cx)
     }
 
     fn render_split_handle(
@@ -1492,11 +1406,6 @@ impl DockAreaRenderer for MancerDockRenderer {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let content = if dock.placement() == DockPlacement::Right {
-            reserve_thread_head(content)
-        } else {
-            content
-        };
         self.inner.render_dock(dock, content, window, cx)
     }
 
@@ -1676,9 +1585,22 @@ impl MancerTabGroupRenderer {
             })
             .flatten();
 
-        TabBar::new("tab-bar")
-            .h(px(36.))
-            .track_scroll(&self.scroll_handle)
+        let header = cx.theme().tab_bar_segmented;
+        let editor = cx.theme().background;
+        let border = cx.theme().border;
+        let active_fg = cx.theme().tab_active_foreground;
+        let inactive_fg = cx.theme().tab_foreground;
+        let hover_bg = cx.theme().list_hover;
+        let scroll = self.scroll_handle.clone();
+
+        let strip = h_flex()
+            .id("editor-tab-bar")
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .items_stretch()
+            .overflow_x_scroll()
+            .track_scroll(&scroll)
             .children(visible.into_iter().map(|ix| {
                 let panel = &group.panels()[ix];
                 let handle = PanelHandle::of(panel);
@@ -1686,36 +1608,45 @@ impl MancerTabGroupRenderer {
                     .is_droppable()
                     .then(|| group.drag_panel(ix, cx))
                     .flatten();
+                let selected = !collapsed && Some(ix) == displayed_ix;
+                let closable = !collapsed && group.is_panel_closable(panel.panel_id(cx), cx);
+                let label = match handle.and_then(|handle| handle.tab_name(cx)) {
+                    Some(tab_name) => tab_name.into_any_element(),
+                    None => Self::panel_title(panel, window, cx),
+                };
+                let fg = if selected { active_fg } else { inactive_fg };
 
-                Tab::new()
+                h_flex()
+                    .id(("editor-tab", ix))
+                    .h(px(BAR_HEIGHT))
+                    .flex_shrink_0()
+                    .px_3()
+                    .gap_1()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
-                    .map(|this| match handle.and_then(|handle| handle.tab_name(cx)) {
-                        Some(tab_name) => this.child(tab_name),
-                        None => this.child(Self::panel_title(panel, window, cx)),
+                    .text_sm()
+                    .text_color(fg)
+                    .border_r_1()
+                    .border_color(border)
+                    .when(selected, |this| this.bg(editor))
+                    .when(!selected, |this| this.hover(|style| style.bg(hover_bg)))
+                    .child(label)
+                    .when(closable, |this| {
+                        let group = group.clone();
+                        let panel_id = panel.panel_id(cx);
+                        this.child(
+                            icon_button(("close-tab", ix))
+                                .icon(IconName::Close)
+                                .xsmall()
+                                .ghost()
+                                .tab_stop(false)
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    group.close(panel_id, window, cx);
+                                }),
+                        )
                     })
-                    .when(
-                        !collapsed && group.is_panel_closable(panel.panel_id(cx), cx),
-                        |this| {
-                            this.suffix(
-                                icon_button(("close-tab", ix))
-                                    .icon(IconName::Close)
-                                    .xsmall()
-                                    .ghost()
-                                    .ms(-px(8.), cx)
-                                    .me(rems(0.5), cx)
-                                    .tab_stop(false)
-                                    .on_click({
-                                        let group = group.clone();
-                                        let panel_id = panel.panel_id(cx);
-                                        move |_, window, cx| {
-                                            cx.stop_propagation();
-                                            group.close(panel_id, window, cx);
-                                        }
-                                    }),
-                            )
-                        },
-                    )
-                    .selected(!collapsed && Some(ix) == displayed_ix)
                     .on_click({
                         let group = group.clone();
                         let last_active_ix = self.last_active_ix.clone();
@@ -1766,7 +1697,7 @@ impl MancerTabGroupRenderer {
                         })
                     })
             }))
-            .last_empty_space(
+            .child(
                 div()
                     .id("tab-bar-empty-space")
                     .h_full()
@@ -1791,23 +1722,58 @@ impl MancerTabGroupRenderer {
                             }
                         })
                     }),
-            )
-            .when_some(suffix, |this, suffix| {
-                this.suffix(
+            );
+
+        let chat = group
+            .panels()
+            .iter()
+            .any(|panel| panel.panel_name(cx) == ChatPanel::NAME);
+        let actions = chat.then(|| {
+            let desk = cx.global::<DeskGlobal>().0.clone();
+            let (pane, choices, surface_open, can_clear) = {
+                let snap = desk.read(cx);
+                (
+                    snap.pane,
+                    snap.new_chat_choices(),
+                    snap.surface_open,
+                    snap.thread.target.is_some() && !snap.opening && !snap.is_current_busy(),
+                )
+            };
+            thread_actions(desk, pane, choices, surface_open, can_clear)
+        });
+        let show_end = suffix.is_some() || actions.is_some();
+
+        h_flex()
+            .relative()
+            .w_full()
+            .h(px(BAR_HEIGHT))
+            .min_h(px(BAR_HEIGHT))
+            .flex_shrink_0()
+            .items_stretch()
+            .bg(header)
+            .child(strip)
+            .when(show_end, |this| {
+                this.child(
                     h_flex()
                         .items_center()
-                        .top_0()
-                        .inset_e(px(0.), cx)
-                        .border_s(px(1.), cx)
-                        .border_b_1()
                         .h_full()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().tab_bar)
+                        .flex_shrink_0()
                         .px_2()
                         .gap_1()
-                        .child(suffix),
+                        .children(suffix)
+                        .children(actions),
                 )
             })
+            .child(
+                div()
+                    .id("editor-tab-border")
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w_full()
+                    .h(px(1.))
+                    .bg(border),
+            )
             .into_any_element()
     }
 }
@@ -1845,9 +1811,13 @@ impl TabGroupRenderer for MancerTabGroupRenderer {
             .map(|(ix, _)| ix)
             .collect();
 
+        let chat = group
+            .panels()
+            .iter()
+            .any(|panel| panel.panel_name(cx) == ChatPanel::NAME);
         match visible.as_slice() {
             [] => Empty.into_any_element(),
-            [ix] if self.dock_skin.panel_style() == PanelStyle::Auto => {
+            [ix] if !chat && self.dock_skin.panel_style() == PanelStyle::Auto => {
                 let panel = &group.panels()[*ix];
                 if PanelHandle::of(panel).is_some_and(|handle| !handle.title_bar(cx)) {
                     return Empty.into_any_element();
@@ -2180,6 +2150,10 @@ impl BasePanel for SettingsPanel {
 }
 
 impl Panel for SettingsPanel {
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        Some("Settings".into())
+    }
+
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         "Settings"
     }
@@ -2206,10 +2180,10 @@ impl Render for SettingsPanel {
                 .flex_col()
                 .bg(cx.theme().background)
                 .child(settings::view(
+                    desk,
                     cx,
                     settings::SettingsState {
                         section: desk.section,
-                        epoch: desk.settings_epoch,
                     },
                 ))
                 .into_any_element()
@@ -3306,12 +3280,5 @@ index 1111111..2222222 100644
 
         let _ = DockPlacement::Left;
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn thread_head_yields_its_start_edge_to_an_open_sidebar() {
-        assert_eq!(super::thread_head_inset(true, false, px(260.)), px(260.));
-        assert_eq!(super::thread_head_inset(false, false, px(260.)), px(0.));
-        assert_eq!(super::thread_head_inset(true, true, px(260.)), px(0.));
     }
 }

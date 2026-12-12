@@ -1,6 +1,6 @@
 //! Concurrent turn execution across `Agent`, `Bot`, and `Chief` sources.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,8 +10,8 @@ use mancer_lua::{
     EventPayload, HookScope, InMemoryStore, Reload, Runtime, TurnEnd, UpdateEffect, UpdateInput,
 };
 use mancer_protocol::{
-    BotId, CODE_TURN, Decision, LogKind, MemoryMarker, RequestSource, ServerNotice, ToolKind,
-    TurnSource, cap,
+    BotId, CODE_TURN, Decision, FileChange, LogKind, MAX_LOG_TEXT, MemoryMarker, RequestSource,
+    ServerNotice, ToolKind, TurnSource, cap, valid_workspace_path,
 };
 use porque::turn::TurnContextPacket;
 use porque::{AgentScope, AppState};
@@ -502,6 +502,7 @@ async fn run_agent_exec(
             let update_source = source.clone();
             let update_scope = scope.clone();
             let update_log = turn_log.clone();
+            let update_folder = folder.to_path_buf();
 
             let mut prompt_fut = Box::pin(handle.prompt_async(&prompt, move |update| {
                 let shown = observe(
@@ -527,20 +528,24 @@ async fn run_agent_exec(
                         if live
                             && (!shown.is_empty()
                                 || !update.tool_input.is_empty()
-                                || !update.tool_output.is_empty()) =>
+                                || !update.tool_output.is_empty()
+                                || !update.changes.is_empty()) =>
                     {
+                        let changes = placed_changes(&update_folder, &update.changes);
                         update_hub.send_event(ServerNotice::Tool {
                             source: update_source.clone(),
                             id: update.tool_id.clone(),
                             text: clip(&shown, 500),
                             input: update.tool_input.clone(),
                             output: update.tool_output.clone(),
+                            changes: changes.clone(),
                         });
                         update_log.tool(
                             &shown,
                             &update.tool_id,
                             &update.tool_input,
                             &update.tool_output,
+                            &changes,
                         );
                     }
                     UpdateKind::Thinking if live && !shown.is_empty() => {
@@ -666,7 +671,7 @@ async fn run_agent_exec(
                         if shown.is_empty() {
                             return;
                         }
-                        update_log.tool(&shown, "", "", "");
+                        update_log.tool(&shown, "", "", "", &[]);
                         if !live {
                             return;
                         }
@@ -676,6 +681,7 @@ async fn run_agent_exec(
                             text: clip(&shown, 500),
                             input: String::new(),
                             output: String::new(),
+                            changes: Vec::new(),
                         });
                     }
                 },
@@ -767,7 +773,7 @@ impl TurnLog {
         state.pending = text.to_string();
     }
 
-    fn tool(&self, title: &str, tool_id: &str, input: &str, output: &str) {
+    fn tool(&self, title: &str, tool_id: &str, input: &str, output: &str, changes: &[FileChange]) {
         let mut state = lock(&self.state);
         state.flush();
         let mut text = title.to_string();
@@ -779,7 +785,7 @@ impl TurnLog {
             text.push('\n');
             text.push_str(output);
         }
-        let _ = state.append(LogKind::Tool, &text, tool_id);
+        let _ = state.append_changes(LogKind::Tool, &text, tool_id, changes);
         state.checkpoint();
     }
 }
@@ -810,16 +816,22 @@ impl TurnState {
         } else {
             self.agent.clone()
         };
-        let _ = self.append_as(&actor, kind, &text, "");
+        let _ = self.append_as(&actor, kind, &text, "", &[]);
     }
 
-    fn append(&mut self, kind: LogKind, text: &str, tool_id: &str) -> Result<(), String> {
+    fn append_changes(
+        &mut self,
+        kind: LogKind,
+        text: &str,
+        tool_id: &str,
+        changes: &[FileChange],
+    ) -> Result<(), String> {
         let actor = if kind == LogKind::User {
             "user".to_string()
         } else {
             self.agent.clone()
         };
-        self.append_as(&actor, kind, text, tool_id)
+        self.append_as(&actor, kind, text, tool_id, changes)
     }
 
     fn append_as(
@@ -828,6 +840,7 @@ impl TurnState {
         kind: LogKind,
         text: &str,
         tool_id: &str,
+        changes: &[FileChange],
     ) -> Result<(), String> {
         self.log.append(
             &self.agent,
@@ -840,6 +853,7 @@ impl TurnState {
                 paths: Vec::new(),
                 commit: String::new(),
                 parent: 0,
+                changes: changes.to_vec(),
             },
         )?;
         Ok(())
@@ -1100,6 +1114,78 @@ pub(super) fn note_answer(jobs: &JobHost, hub: &Hub, source: &TurnSource, run: u
     }
 }
 
+const MAX_PLACED_CHANGES: usize = 32;
+
+/// Keep a change whose path stays inside `folder`.
+///
+/// An absolute path must sit under `folder`. A `..` segment is dropped.
+pub(super) fn placed_changes(folder: &Path, changes: &[FileChange]) -> Vec<FileChange> {
+    changes
+        .iter()
+        .filter_map(|change| place_one(folder, change))
+        .take(MAX_PLACED_CHANGES)
+        .collect()
+}
+
+fn place_one(folder: &Path, change: &FileChange) -> Option<FileChange> {
+    let path = workspace_relative(folder, &change.path)?;
+    if path.is_empty() || !valid_workspace_path(&path) {
+        return None;
+    }
+    Some(FileChange {
+        path,
+        diff: clip_diff(&change.diff),
+    })
+}
+
+fn workspace_relative(folder: &Path, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.contains(['\0', '\n', '\r']) {
+        return None;
+    }
+    let path = Path::new(raw);
+    let relative = if path.is_absolute() {
+        let folder = lexical_normal(folder);
+        let file = lexical_normal(path);
+        file.strip_prefix(&folder).ok()?.to_path_buf()
+    } else {
+        lexical_normal(path)
+    };
+    let text = relative_text(&relative);
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn relative_text(path: &Path) -> String {
+    path.components()
+        .filter(|component| !matches!(component, Component::RootDir | Component::Prefix(_)))
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn lexical_normal(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::ParentDir) | None => out.push(".."),
+                Some(Component::RootDir) | Some(Component::Prefix(_)) | Some(Component::CurDir) => {
+                }
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn clip_diff(text: &str) -> String {
+    text.chars().take(MAX_LOG_TEXT).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fail_turn(
     hub: &Hub,
@@ -1170,5 +1256,37 @@ impl<'a> TurnSourceGuard<'a> {
 impl Drop for TurnSourceGuard<'_> {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::placed_changes;
+    use mancer_protocol::FileChange;
+    use std::path::Path;
+
+    fn change(path: &str) -> FileChange {
+        FileChange {
+            path: path.to_string(),
+            diff: "-old\n+new\n".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_path_inside_the_folder_stays_relative() {
+        let folder = Path::new("/work/app");
+        let placed = placed_changes(
+            folder,
+            &[
+                change("/work/app/src/main.rs"),
+                change("src/lib.rs"),
+                change("/work/app/../secret.rs"),
+                change("../secret.rs"),
+                change("/other/file.rs"),
+                change("/work/app"),
+            ],
+        );
+        let paths: Vec<&str> = placed.iter().map(|item| item.path.as_str()).collect();
+        assert_eq!(paths, ["src/main.rs", "src/lib.rs"]);
     }
 }

@@ -393,6 +393,7 @@ pub(super) fn spawn_event_forwarder(
                             text: clip_chars(&tool_name, 500),
                             input: arguments,
                             output: String::new(),
+                            changes: Vec::new(),
                         });
                     }
                 }
@@ -412,6 +413,7 @@ pub(super) fn spawn_event_forwarder(
                             text: clip_chars(&tool_name, 500),
                             input: String::new(),
                             output,
+                            changes: Vec::new(),
                         });
                     }
                 }

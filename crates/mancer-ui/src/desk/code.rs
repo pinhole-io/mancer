@@ -2,7 +2,7 @@
 
 use gpui::{Context, Window};
 use gpui_kit::component::tree::TreeEvent;
-use mancer_protocol::FsEntry;
+use mancer_protocol::{FsEntry, valid_workspace_path};
 
 use crate::workspace::{EditorEvent, TerminalEvent, TerminalView};
 
@@ -96,6 +96,45 @@ impl Desk {
         };
         self.tree.selected = Some(path.to_string());
         self.link.fs_read(folder, path.to_string());
+    }
+
+    /// Open `path` in the file tree and the editor.
+    ///
+    /// The path must already be relative to the thread folder. `fs/read`
+    /// focuses the editor tab when the file arrives.
+    pub(crate) fn open_changed_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !can_open_workspace_path(path) || self.active_folder().is_none() {
+            return;
+        }
+        self.code_open = true;
+        self.sync_code_folder();
+        self.reveal_ancestors(path);
+        self.open_tree_file(path);
+        self.tree.sync_state(cx);
+        cx.emit(DeskEvent::SyncDocks);
+        cx.notify();
+    }
+
+    fn reveal_ancestors(&mut self, path: &str) {
+        let Some(folder) = self.active_folder().map(str::to_owned) else {
+            return;
+        };
+        let mut parents = Vec::new();
+        let mut rest = path;
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            parents.push(parent.to_string());
+            rest = parent;
+        }
+        for parent in parents.into_iter().rev() {
+            self.tree.expanded.insert(parent.clone());
+            if !self.tree.children.contains_key(&parent) && self.tree.loading.insert(parent.clone())
+            {
+                self.link.fs_list(folder.clone(), parent);
+            }
+        }
     }
 
     pub(super) fn on_tree_event(&mut self, event: &TreeEvent, cx: &mut Context<Self>) {
@@ -210,11 +249,29 @@ impl Desk {
     }
 }
 
+/// A click may open this path. An empty path, an absolute path, and `..` stay closed.
+fn can_open_workspace_path(path: &str) -> bool {
+    !path.is_empty() && valid_workspace_path(path)
+}
+
 /// Folder a file buffer belongs to. The saved folder wins over the active thread.
 fn file_folder(active: Option<&str>, saved: &str) -> Option<String> {
     if !saved.is_empty() {
         Some(saved.to_string())
     } else {
         active.map(str::to_string)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_open_workspace_path;
+
+    #[test]
+    fn a_changed_path_must_stay_in_the_workspace() {
+        assert!(can_open_workspace_path("src/main.rs"));
+        assert!(!can_open_workspace_path("../secret"));
+        assert!(!can_open_workspace_path("/etc/passwd"));
+        assert!(!can_open_workspace_path(""));
     }
 }

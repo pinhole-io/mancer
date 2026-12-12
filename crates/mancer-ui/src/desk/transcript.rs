@@ -21,7 +21,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
-use mancer_protocol::{MemoryMarker, PermissionRequest};
+use mancer_protocol::{FileChange, MemoryMarker, PermissionRequest};
 
 use crate::session::safe_browser_url;
 
@@ -34,6 +34,7 @@ pub(super) struct ToolCard {
     pub(super) title: String,
     pub(super) input: String,
     pub(super) output: String,
+    pub(super) changes: Vec<FileChange>,
 }
 
 pub(super) fn plain_tool(title: &str) -> Entry {
@@ -42,6 +43,7 @@ pub(super) fn plain_tool(title: &str) -> Entry {
         title: title.to_string(),
         input: String::new(),
         output: String::new(),
+        changes: Vec::new(),
     })
 }
 
@@ -277,7 +279,7 @@ fn agent_tool_card(card: &ToolCard) -> ToolCard {
     shown
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct AgentRow {
     pub(super) name: String,
     pub(super) summary: String,
@@ -287,29 +289,111 @@ pub(super) struct AgentRow {
 pub(super) fn agent_rows(items: &[String], fallback: &str) -> Vec<AgentRow> {
     let mut rows = Vec::new();
     for text in items {
-        if let Some(names) = text.strip_prefix("Spawn: ") {
-            note_agent(&mut rows, fallback, text, text);
+        let shown = visible_tool_line(text);
+        if shown.is_empty() {
+            continue;
+        }
+        if let Some(names) = shown.strip_prefix("Spawn: ") {
+            note_agent(&mut rows, fallback, &shown, &shown);
             for name in names.split(", ") {
                 let name = name.trim();
                 if !name.is_empty() {
                     note_new_agent(&mut rows, name);
                 }
             }
-        } else if parent_tool(text) {
-            note_agent(&mut rows, fallback, text, text);
-        } else if let Some((name, action)) = text.split_once(": ") {
+        } else if parent_tool(&shown) {
+            note_agent(&mut rows, fallback, &shown, &shown);
+        } else if let Some((name, action)) = shown.split_once(": ") {
             let name = name.trim();
             let action = action.trim();
             if !name.is_empty() && !action.is_empty() {
-                note_agent(&mut rows, name, action, text);
+                note_agent(&mut rows, name, action, &shown);
             } else {
-                note_agent(&mut rows, fallback, text, text);
+                note_agent(&mut rows, fallback, &shown, &shown);
             }
         } else {
-            note_agent(&mut rows, fallback, text, text);
+            note_agent(&mut rows, fallback, &shown, &shown);
         }
     }
     rows
+}
+
+/// Drop JSON objects and arrays so a tool row stays a sentence.
+pub(super) fn visible_tool_line(text: &str) -> String {
+    let stripped = strip_code_groups(text);
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in stripped.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out.trim_matches(|ch: char| matches!(ch, ',' | ':' | ';'))
+        .trim()
+        .to_string()
+}
+
+fn strip_code_groups(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let end = match chars[index] {
+            '{' => Some('}'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        if let Some(end) = end {
+            if let Some(close) = code_group_end(&chars, index, end) {
+                index = close + 1;
+                continue;
+            }
+            break;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn code_group_end(chars: &[char], open: usize, end: char) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut index = open + 1;
+    while index < chars.len() {
+        let ch = chars[index];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (ch == end).then_some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
 }
 
 pub(super) fn parent_tool(text: &str) -> bool {
@@ -531,6 +615,7 @@ impl Desk {
                             &card.title,
                             card.input.len(),
                             card.output.len(),
+                            &card.changes,
                             open,
                             active,
                         )));
@@ -567,6 +652,7 @@ impl Desk {
                             shown.title.clone(),
                             shown.input.len(),
                             shown.output.len(),
+                            shown.changes.clone(),
                         ));
                         nested.push(shown);
                     }
@@ -836,6 +922,14 @@ fn render_thinking_row(
         .into_any_element()
 }
 
+fn menu_lines(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| visible_tool_line(item))
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
 fn render_tool_menu(
     start: usize,
     items: &[String],
@@ -849,9 +943,22 @@ fn render_tool_menu(
     } else {
         IconName::ChevronRight
     };
-    let summary: SharedString = items
+    let lines = menu_lines(items);
+    if lines.len() <= 1 {
+        let label = lines.first().cloned().unwrap_or_else(|| "Tool".to_string());
+        return h_flex()
+            .w_full()
+            .min_w_0()
+            .max_w_full()
+            .py_0p5()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .into_any_element();
+    }
+    let summary: SharedString = lines
         .get(shown)
-        .or_else(|| items.last())
+        .or_else(|| lines.last())
         .cloned()
         .unwrap_or_default()
         .into();
@@ -861,6 +968,7 @@ fn render_tool_menu(
         .id(SharedString::from(format!("tool-head-{start}")))
         .w_full()
         .min_w_0()
+        .max_w_full()
         .py_0p5()
         .gap_1p5()
         .items_center()
@@ -875,31 +983,25 @@ fn render_tool_menu(
             });
         })
         .child(Icon::new(chevron).xsmall())
-        .child(div().flex_1().min_w_0().whitespace_normal().child(summary));
-    if items.len() > 1 {
-        trigger = trigger.child(Tag::secondary().xsmall().child(format!("{}", items.len())));
-    }
+        .child(div().flex_1().min_w_0().truncate().child(summary));
+    trigger = trigger.child(Tag::secondary().xsmall().child(format!("{}", lines.len())));
 
     let body = v_flex()
+        .w_full()
+        .min_w_0()
+        .max_w_full()
         .gap_1()
         .pl_4()
         .border_l_1()
         .border_color(cx.theme().border)
-        .children(items.iter().map(|item| {
-            div()
-                .w_full()
-                .min_w_0()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .whitespace_normal()
-                .child(item.clone())
-        }));
+        .children(lines.iter().map(|item| tool_text_block(item, cx)));
 
     Collapsible::new()
         .open(open)
         .motion_id(("tools-col", start))
         .w_full()
         .min_w_0()
+        .max_w_full()
         .gap_1()
         .child(trigger)
         .content(body)
@@ -913,13 +1015,14 @@ fn render_agent_board(
     desk: &Entity<Desk>,
     cx: &App,
 ) -> AnyElement {
-    let mut column = v_flex().w_full().min_w_0().gap_1();
+    let mut column = v_flex().w_full().min_w_0().max_w_full().gap_1();
     for (idx, agent) in agents.iter().enumerate() {
         let shown = open_name == Some(agent.name.as_str());
         let name = agent.name.clone();
         let toggle_name = name.clone();
-        let summary: SharedString = agent.summary.clone().into();
+        let summary: SharedString = clip_preview(&agent.summary).into();
         let desk_handle = desk.clone();
+        let interactive = agent.tools.len() > 1;
         let chevron = if shown {
             IconName::ChevronDown
         } else {
@@ -930,30 +1033,36 @@ fn render_agent_board(
             .id(SharedString::from(format!("agent-{start}-{name}")))
             .w_full()
             .min_w_0()
+            .max_w_full()
             .px_2()
             .py_1()
             .rounded(cx.theme().radius)
             .gap_2()
             .items_center()
-            .cursor_pointer()
-            .hover(|row| row.bg(cx.theme().list_hover))
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                desk_handle.update(cx, |desk, cx| {
-                    desk.toggle_agent(start, toggle_name.clone());
-                    cx.notify();
-                });
+            .when(interactive, |row| {
+                row.cursor_pointer()
+                    .hover(|row| row.bg(cx.theme().list_hover))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        desk_handle.update(cx, |desk, cx| {
+                            desk.toggle_agent(start, toggle_name.clone());
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        Icon::new(chevron)
+                            .xsmall()
+                            .text_color(cx.theme().muted_foreground),
+                    )
             })
-            .child(
-                Icon::new(chevron)
-                    .xsmall()
-                    .text_color(cx.theme().muted_foreground),
-            )
             .child(
                 div()
                     .flex_shrink_0()
+                    .max_w(px(220.))
+                    .min_w_0()
                     .text_sm()
                     .text_color(cx.theme().foreground)
-                    .child(name.clone()),
+                    .truncate()
+                    .child(clip_preview(&name)),
             )
             .child(
                 div()
@@ -964,30 +1073,31 @@ fn render_agent_board(
                     .truncate()
                     .child(summary),
             )
-            .when(!agent.tools.is_empty(), |row| {
+            .when(interactive, |row| {
                 row.child(
                     Tag::secondary()
                         .xsmall()
                         .child(format!("{}", agent.tools.len())),
                 )
             });
+        if !interactive {
+            column = column.child(trigger);
+            continue;
+        }
 
         let mut list = v_flex()
             .id(SharedString::from(format!("agent-tools-{start}-{name}")))
+            .w_full()
+            .min_w_0()
+            .max_w_full()
             .max_h(px(220.))
-            .overflow_y_scroll()
+            .overflow_scroll()
             .gap_1()
             .pl_4()
             .border_l_1()
             .border_color(cx.theme().border);
         for text in &agent.tools {
-            list = list.child(
-                div()
-                    .text_xs()
-                    .py_0p5()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(text.clone()),
-            );
+            list = list.child(tool_text_block(text, cx));
         }
 
         column = column.child(
@@ -1036,7 +1146,7 @@ fn render_sub_agent_dropdown(
     };
     let summary: SharedString = cards
         .last()
-        .map(|card| card.title.clone())
+        .map(|card| clip_preview(&card.title))
         .unwrap_or_default()
         .into();
     let toggle_id = agent_id.to_string();
@@ -1045,6 +1155,7 @@ fn render_sub_agent_dropdown(
         .id(SharedString::from(format!("sub-agent-{start}-{agent_id}")))
         .w_full()
         .min_w_0()
+        .max_w_full()
         .px_2()
         .py_1()
         .rounded(cx.theme().radius)
@@ -1069,9 +1180,12 @@ fn render_sub_agent_dropdown(
         .child(
             div()
                 .flex_shrink_0()
+                .max_w(px(220.))
+                .min_w_0()
                 .text_sm()
                 .text_color(cx.theme().foreground)
-                .child(name.to_string()),
+                .truncate()
+                .child(clip_preview(name)),
         )
         .child(
             div()
@@ -1091,6 +1205,7 @@ fn render_sub_agent_dropdown(
         )))
         .w_full()
         .min_w_0()
+        .max_w_full()
         .gap_1()
         .pl_4()
         .border_l_1()
@@ -1107,6 +1222,7 @@ fn render_sub_agent_dropdown(
         )))
         .w_full()
         .min_w_0()
+        .max_w_full()
         .gap_1()
         .child(trigger)
         .content(body)
@@ -1124,6 +1240,39 @@ fn render_tool_card(
     let toggle_id = id.clone();
     let label = tool_card_label(card, open);
     let desk_handle = desk.clone();
+    let input = visible_tool_line(&card.input);
+    let output = visible_tool_line(&card.output);
+    if input.is_empty() && output.is_empty() {
+        let mut column = v_flex().w_full().min_w_0().max_w_full().child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .max_w_full()
+                .py_0p5()
+                .gap_1p5()
+                .items_center()
+                .text_sm()
+                .text_color(if active {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .when(active, |row| {
+                    row.child(Spinner::new().xsmall().color(cx.theme().ring))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(card.title.clone()),
+                ),
+        );
+        for (index, change) in card.changes.iter().enumerate() {
+            column = column.child(file_change_block(&card.id, index, change, desk, cx));
+        }
+        return column.into_any_element();
+    }
     let chevron = if open {
         IconName::ChevronDown
     } else {
@@ -1155,27 +1304,28 @@ fn render_tool_card(
         .when(active, |row| {
             row.child(Spinner::new().xsmall().color(cx.theme().ring))
         })
-        .child(div().flex_1().min_w_0().whitespace_normal().child(label));
+        .child(div().flex_1().min_w_0().truncate().child(label));
 
-    let body = v_flex()
-        .gap_2()
-        .child(tool_section(
-            &card.id,
-            "input",
-            "Raw Input",
-            &card.input,
-            cx,
-        ))
-        .child(tool_section(&card.id, "output", "Output", &card.output, cx));
+    let mut body = v_flex().w_full().min_w_0().max_w_full().gap_2();
+    if !input.is_empty() {
+        body = body.child(tool_section(&card.id, "input", "Input", &input, cx));
+    }
+    if !output.is_empty() {
+        body = body.child(tool_section(&card.id, "output", "Output", &output, cx));
+    }
 
     let mut shell = Collapsible::new()
         .open(open)
         .motion_id(SharedString::from(format!("tool-card-col-{id}")))
         .w_full()
         .min_w_0()
+        .max_w_full()
         .gap_2()
-        .child(trigger)
-        .content(body);
+        .child(trigger);
+    for (index, change) in card.changes.iter().enumerate() {
+        shell = shell.child(file_change_block(&card.id, index, change, desk, cx));
+    }
+    let mut shell = shell.content(body);
     if open {
         shell = shell
             .p_2()
@@ -1187,6 +1337,72 @@ fn render_tool_card(
     shell.into_any_element()
 }
 
+fn file_change_block(
+    card_id: &str,
+    index: usize,
+    change: &FileChange,
+    desk: &Entity<Desk>,
+    cx: &App,
+) -> AnyElement {
+    let path = change.path.clone();
+    let desk_handle = desk.clone();
+    let mut block = v_flex()
+        .id(SharedString::from(format!("tool-diff-{card_id}-{index}")))
+        .w_full()
+        .min_w_0()
+        .max_w_full()
+        .max_h(px(220.))
+        .overflow_scroll()
+        .px_2()
+        .py_1()
+        .rounded(cx.theme().radius)
+        .bg(cx.theme().secondary)
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            desk_handle.update(cx, |desk, cx| {
+                desk.open_changed_file(&path, cx);
+            });
+        })
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().foreground)
+                .child(change.path.clone()),
+        );
+    let mono = crate::prefs::current().mono_font_family;
+    if !mono.is_empty() {
+        block = block.font_family(SharedString::from(mono));
+    }
+    for (line_index, line) in change.diff.lines().enumerate() {
+        let shown = if line.is_empty() { " " } else { line };
+        block = block.child(
+            div()
+                .id(SharedString::from(format!(
+                    "tool-diff-line-{card_id}-{index}-{line_index}"
+                )))
+                .w_full()
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(diff_line_color(line, cx))
+                .child(shown.to_string()),
+        );
+    }
+    block.into_any_element()
+}
+
+fn diff_line_color(line: &str, cx: &App) -> gpui::Hsla {
+    if line.starts_with('+') && !line.starts_with("+++") {
+        cx.theme().success
+    } else if line.starts_with('-') && !line.starts_with("---") {
+        cx.theme().danger
+    } else if line.starts_with("@@") || line == "diff omitted" || line == "no line changes" {
+        cx.theme().muted_foreground
+    } else {
+        cx.theme().foreground
+    }
+}
+
 fn tool_card_label(card: &ToolCard, open: bool) -> String {
     if open {
         return card.title.clone();
@@ -1196,33 +1412,12 @@ fn tool_card_label(card: &ToolCard, open: bool) -> String {
     } else {
         card.output.as_str()
     };
-    let preview = compact_tool_preview(preview_source, 96);
-    if preview.is_empty() {
+    let preview = visible_tool_line(preview_source);
+    if preview.is_empty() || preview == card.title {
         card.title.clone()
     } else {
         format!("{}  {preview}", card.title)
     }
-}
-
-fn compact_tool_preview(raw: &str, max_chars: usize) -> String {
-    let mut collapsed = String::new();
-    let mut prev_space = false;
-    for ch in raw.trim().chars() {
-        if ch.is_whitespace() {
-            if !prev_space {
-                collapsed.push(' ');
-                prev_space = true;
-            }
-        } else {
-            collapsed.push(ch);
-            prev_space = false;
-        }
-        if collapsed.chars().count() >= max_chars {
-            collapsed.push('…');
-            break;
-        }
-    }
-    collapsed
 }
 
 pub(super) fn tool_section(
@@ -1237,8 +1432,9 @@ pub(super) fn tool_section(
         .id(SharedString::from(format!("tool-{kind}-{card_id}")))
         .w_full()
         .min_w_0()
+        .max_w_full()
         .max_h(px(180.))
-        .overflow_y_scroll()
+        .overflow_scroll()
         .px_3()
         .py_2()
         .rounded(cx.theme().radius)
@@ -1253,7 +1449,8 @@ pub(super) fn tool_section(
                 )))
                 .w_full()
                 .min_w_0()
-                .whitespace_normal()
+                .max_w_full()
+                .truncate()
                 .child(line.clone()),
         );
     }
@@ -1319,6 +1516,27 @@ fn push_html_text(out: &mut String, text: &str) {
             _ => out.push(ch),
         }
     }
+}
+
+/// One source line per row, clipped to the column.
+///
+/// A single text child inside a centered row paints its extra lines over the
+/// rows above and below it.
+fn tool_text_block(text: &str, cx: &App) -> AnyElement {
+    let mut block = v_flex().w_full().min_w_0().max_w_full();
+    for line in tool_text_lines(text) {
+        block = block.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .max_w_full()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .truncate()
+                .child(line),
+        );
+    }
+    block.into_any_element()
 }
 
 /// One layout line per source line.
@@ -1392,8 +1610,9 @@ mod tests {
 
     use super::{
         Block, Entry, ToolCard, ToolFace, agent_rows, append_reply, append_thinking,
-        awaiting_model, describe, has_conversation, memory_mark, plain_message_html, plain_tool,
-        safe_text_view_link, sub_agent_card, tool_card_label, tool_text_lines, transcript_blocks,
+        awaiting_model, clip_preview, describe, has_conversation, memory_mark, plain_message_html,
+        plain_tool, safe_text_view_link, sub_agent_card, tool_card_label, tool_text_lines,
+        transcript_blocks, visible_tool_line,
     };
 
     #[test]
@@ -1411,11 +1630,17 @@ mod tests {
             title: "sessions_delegate".to_string(),
             input: r#"{"prompt":"tell me a fact"}"#.to_string(),
             output: r#"{"text":"Octopuses have three hearts."}"#.to_string(),
+            changes: Vec::new(),
         };
-        let closed = tool_card_label(&card, false);
-        assert!(closed.contains("three hearts"), "{closed}");
-        assert!(!closed.contains("tell me a fact"), "{closed}");
+        assert_eq!(tool_card_label(&card, false), "sessions_delegate");
         assert_eq!(tool_card_label(&card, true), "sessions_delegate");
+        let prose = ToolCard {
+            output: "Octopuses have three hearts.".to_string(),
+            input: String::new(),
+            ..card
+        };
+        let closed = tool_card_label(&prose, false);
+        assert!(closed.contains("three hearts"), "{closed}");
     }
 
     #[test]
@@ -1448,6 +1673,7 @@ mod tests {
             title: "web_search".to_string(),
             input: r#"{"query":"fresno weather"}"#.to_string(),
             output: String::new(),
+            changes: Vec::new(),
         });
         assert!(!awaiting_model(&[
             Entry::User("weather".to_string()),
@@ -1459,6 +1685,7 @@ mod tests {
             title: "web_search".to_string(),
             input: r#"{"query":"fresno weather"}"#.to_string(),
             output: r#"{"results":[]}"#.to_string(),
+            changes: Vec::new(),
         });
         assert!(awaiting_model(&[
             Entry::User("weather".to_string()),
@@ -1529,6 +1756,7 @@ mod tests {
             title: title.to_string(),
             input: String::new(),
             output: String::new(),
+            changes: Vec::new(),
         })
     }
 
@@ -1603,6 +1831,7 @@ mod tests {
             title: "Project inventory: Read README.md".to_string(),
             input: String::new(),
             output: String::new(),
+            changes: Vec::new(),
         };
         let (agent_id, name, action) = sub_agent_card(&card).ok_or("missing agent")?;
         if agent_id != "abc" || name != "Project inventory" || action != "Read README.md" {
@@ -1613,6 +1842,7 @@ mod tests {
             title: "Read README.md".to_string(),
             input: String::new(),
             output: String::new(),
+            changes: Vec::new(),
         };
         let (_, name, action) = sub_agent_card(&bare).ok_or("missing fallback")?;
         if name != "Agent" || action != "Read README.md" {
@@ -1623,6 +1853,7 @@ mod tests {
             title: "Run echo a: b".to_string(),
             input: String::new(),
             output: String::new(),
+            changes: Vec::new(),
         })
         .is_some()
         {
@@ -1672,6 +1903,19 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_row_summary_stays_on_one_line() -> Result<(), String> {
+        let raw = "{\n  \"path\": \"test.txt\",\n  \"content\": \"hi\"\n}";
+        let line = clip_preview(raw);
+        if line.contains('\n') {
+            return Err(format!("the summary kept a newline: {line}"));
+        }
+        if !line.contains("test.txt") {
+            return Err(format!("the summary dropped the path: {line}"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_tool_body_keeps_each_source_line() -> Result<(), String> {
         let lines = tool_text_lines("{\n  \"scope\": []\n}\n");
         if lines != ["{", "  \"scope\": []", "}", " "] {
@@ -1679,6 +1923,64 @@ mod tests {
         }
         if tool_text_lines("") != ["(empty)"] {
             return Err("an empty body was not marked".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_row_hides_json_and_a_single_step_has_no_menu() -> Result<(), String> {
+        let line = visible_tool_line(
+            r#"Create test.txt: Write test.txt {"path":"test.txt","content":"hello"}"#,
+        );
+        if line.contains('{') || line.contains("hello") {
+            return Err(format!("the row still shows code: {line}"));
+        }
+        if line != "Create test.txt: Write test.txt" {
+            return Err(format!("the action was {line}"));
+        }
+        let cut = visible_tool_line(r#"Create test.txt: List . { "ok": true, "path": ".""#);
+        if cut != "Create test.txt: List ." {
+            return Err(format!("a cut-off object stayed visible: {cut}"));
+        }
+        let starting = agent_rows(
+            &[r#"Spawn: Create test.txt {"action":"spawn"}"#.to_string()],
+            "harn",
+        );
+        let spawned = starting
+            .iter()
+            .find(|row| row.name == "Create test.txt")
+            .ok_or("missing agent")?;
+        if !spawned.tools.is_empty() || spawned.summary != "Starting" {
+            return Err(format!(
+                "a starting agent offered a menu: {} / {}",
+                spawned.summary,
+                spawned.tools.len()
+            ));
+        }
+        let rows = agent_rows(
+            &[
+                r#"Spawn: Create test.txt {"action":"spawn"}"#.to_string(),
+                r#"Wait for agents {"action":"wait","id":"abc"}"#.to_string(),
+                line.clone(),
+            ],
+            "harn",
+        );
+        let writer = rows
+            .iter()
+            .find(|row| row.name == "Create test.txt")
+            .ok_or("missing writer")?;
+        if writer.tools.len() != 1 {
+            return Err(format!(
+                "a single step became a menu: {}",
+                writer.tools.len()
+            ));
+        }
+        if rows.iter().any(|row| {
+            row.name.contains('{')
+                || row.summary.contains('{')
+                || row.tools.iter().any(|tool| tool.contains('{'))
+        }) {
+            return Err(format!("a row kept JSON: {rows:?}"));
         }
         Ok(())
     }

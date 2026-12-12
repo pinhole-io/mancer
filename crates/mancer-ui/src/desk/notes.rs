@@ -3,8 +3,8 @@
 use base64::Engine;
 use gpui::{Context, SharedString};
 use mancer_protocol::{
-    BotId, BotPresence, BotSummary, Decision, LineRole, LiveViewOpened, LogKind, LogRecord,
-    MemoryMarker, OpenTarget, OpenedThread, PermissionRequest, RequestId, ServerNotice,
+    BotId, BotPresence, BotSummary, Decision, FileChange, LineRole, LiveViewOpened, LogKind,
+    LogRecord, MemoryMarker, OpenTarget, OpenedThread, PermissionRequest, RequestId, ServerNotice,
     ServiceStatus, SlashCommand, ThreadRow, TranscriptLine, TurnSource, valid_host_folder,
 };
 
@@ -289,7 +289,8 @@ impl Desk {
                 text,
                 input,
                 output,
-            } => self.on_tool_chunk(source, id, text, input, output),
+                changes,
+            } => self.on_tool_chunk(source, id, text, input, output, changes),
             ServerNotice::Memory { source, marker, .. } => self.on_memory_chunk(source, marker),
             ServerNotice::TurnEnded { source } => self.on_turn_ended(source),
             ServerNotice::Error { source, message } => {
@@ -416,9 +417,10 @@ impl Desk {
         title: String,
         input: String,
         output: String,
+        changes: Vec<FileChange>,
     ) {
         self.turn_router()
-            .on_tool_chunk(source, id, title, input, output);
+            .on_tool_chunk(source, id, title, input, output, changes);
     }
 
     fn on_memory_chunk(&mut self, source: TurnSource, marker: MemoryMarker) {
@@ -469,6 +471,7 @@ impl Desk {
             self.thread.folder = self.thread.default_project.clone();
             self.preview = "New thread".to_string();
             self.lines.clear();
+            self.pickers_dirty = true;
             self.sync_workspace_after_target_change();
         }
     }
@@ -1020,8 +1023,9 @@ impl TurnRouter<'_> {
         title: String,
         input: String,
         output: String,
+        changes: Vec<FileChange>,
     ) {
-        if title.is_empty() && input.is_empty() && output.is_empty() {
+        if title.is_empty() && input.is_empty() && output.is_empty() && changes.is_empty() {
             return;
         }
         let active_view = self.thread.target.as_ref() == Some(&source);
@@ -1032,10 +1036,18 @@ impl TurnRouter<'_> {
             run.received_chunk = true;
         }
         if active_view {
-            push_tool_entry(self.lines, self.tools, id, title, input, output);
+            push_tool_entry(self.lines, self.tools, id, title, input, output, changes);
             self.trim_active();
         } else if let Some(run) = self.runs.get_mut(&source) {
-            push_tool_entry(&mut run.lines, &mut run.tools, id, title, input, output);
+            push_tool_entry(
+                &mut run.lines,
+                &mut run.tools,
+                id,
+                title,
+                input,
+                output,
+                changes,
+            );
             trim_entry_vec(&mut run.lines, &mut run.tools);
         }
     }
@@ -1205,6 +1217,7 @@ fn push_tool_entry(
     title: String,
     input: String,
     output: String,
+    changes: Vec<FileChange>,
 ) {
     if !id.is_empty() {
         for entry in lines.iter_mut().rev() {
@@ -1223,6 +1236,9 @@ fn push_tool_entry(
             if !output.is_empty() {
                 card.output = output;
             }
+            if !changes.is_empty() {
+                card.changes = changes;
+            }
             return;
         }
     }
@@ -1233,6 +1249,7 @@ fn push_tool_entry(
         title: titled,
         input,
         output,
+        changes,
     }));
     if id.is_empty() {
         let latest = lines.len() - 1;
@@ -1430,22 +1447,75 @@ fn history_entries(lines: Vec<TranscriptLine>, records: &[LogRecord]) -> Vec<Ent
             })
             .collect()
     } else {
-        records
-            .iter()
-            .filter_map(|record| match record.kind {
-                LogKind::User => user_entry(&record.text),
-                LogKind::Assistant => Some(Entry::Reply(record.text.clone())),
-                LogKind::Thinking => Some(Entry::Thinking(record.text.clone())),
-                LogKind::Tool => Some(plain_tool(if record.text.is_empty() {
-                    &record.tool_id
-                } else {
-                    &record.text
-                })),
-                LogKind::Comment => Some(Entry::Note(record.text.clone().into())),
-                LogKind::Files | LogKind::Checkpoint => None,
-            })
-            .collect()
+        let mut entries = Vec::new();
+        let mut tool_at: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for record in records {
+            match record.kind {
+                LogKind::User => {
+                    if let Some(entry) = user_entry(&record.text) {
+                        entries.push(entry);
+                    }
+                }
+                LogKind::Assistant => entries.push(Entry::Reply(record.text.clone())),
+                LogKind::Thinking => entries.push(Entry::Thinking(record.text.clone())),
+                LogKind::Comment => entries.push(Entry::Note(record.text.clone().into())),
+                LogKind::Files | LogKind::Checkpoint => {}
+                LogKind::Tool if !record.tool_id.is_empty() => {
+                    if let Some(&index) = tool_at.get(&record.tool_id) {
+                        if let Entry::Tool(card) = &mut entries[index] {
+                            merge_tool_card(card, record);
+                        }
+                    } else {
+                        tool_at.insert(record.tool_id.clone(), entries.len());
+                        entries.push(tool_history_entry(record));
+                    }
+                }
+                LogKind::Tool => entries.push(tool_history_entry(record)),
+            }
+        }
+        entries
     }
+}
+
+fn merge_tool_card(card: &mut ToolCard, record: &LogRecord) {
+    if let Some(title) = tool_title_line(&record.text) {
+        card.title = title;
+    }
+    if !record.changes.is_empty() {
+        card.changes = record.changes.clone();
+    }
+}
+
+fn tool_title_line(text: &str) -> Option<String> {
+    text.lines()
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+fn tool_history_entry(record: &LogRecord) -> Entry {
+    if record.tool_id.is_empty() && record.changes.is_empty() {
+        return plain_tool(if record.text.is_empty() {
+            &record.tool_id
+        } else {
+            &record.text
+        });
+    }
+    let title = tool_title_line(&record.text)
+        .or_else(|| record.changes.first().map(|change| change.path.clone()))
+        .unwrap_or_else(|| record.tool_id.clone());
+    let id = if record.tool_id.is_empty() {
+        format!("log-{}", record.seq)
+    } else {
+        record.tool_id.clone()
+    };
+    Entry::Tool(ToolCard {
+        id,
+        title,
+        input: String::new(),
+        output: String::new(),
+        changes: record.changes.clone(),
+    })
 }
 
 fn user_entry(text: &str) -> Option<Entry> {
@@ -1516,7 +1586,66 @@ mod tests {
             paths: Vec::new(),
             commit: String::new(),
             parent: 0,
+            changes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_reopened_tool_record_keeps_the_diff() {
+        let record = LogRecord {
+            seq: 4,
+            actor: "cursor".into(),
+            kind: LogKind::Tool,
+            text: "Edit src/main.rs\n{\"path\":\"src/main.rs\"}".into(),
+            tool_id: "call-9".into(),
+            paths: Vec::new(),
+            commit: String::new(),
+            parent: 0,
+            changes: vec![mancer_protocol::FileChange {
+                path: "src/main.rs".into(),
+                diff: "-old\n+new\n".into(),
+            }],
+        };
+        let entries = history_entries(Vec::new(), &[record]);
+        let Entry::Tool(card) = entries.first().expect("card") else {
+            panic!("the record was not a tool card");
+        };
+        assert_eq!(card.id, "call-9");
+        assert_eq!(card.title, "Edit src/main.rs");
+        assert_eq!(card.changes.len(), 1);
+        assert!(card.changes[0].diff.contains("+new"));
+    }
+
+    #[test]
+    fn a_tool_call_and_its_result_reopen_as_one_card() {
+        let call = LogRecord {
+            seq: 2,
+            actor: "harn".into(),
+            kind: LogKind::Tool,
+            text: "Create test.txt: Write test.txt".into(),
+            tool_id: "agent-abc-call-1".into(),
+            paths: Vec::new(),
+            commit: String::new(),
+            parent: 0,
+            changes: Vec::new(),
+        };
+        let result = LogRecord {
+            seq: 3,
+            text: "Create test.txt: Write test.txt\n{\"ok\":true}".into(),
+            changes: vec![mancer_protocol::FileChange {
+                path: "test.txt".into(),
+                diff: "@@ -0,0 +1,1 @@\n+hello\n".into(),
+            }],
+            ..call.clone()
+        };
+        let entries = history_entries(Vec::new(), &[call, result]);
+        assert_eq!(entries.len(), 1);
+        let Entry::Tool(card) = entries.first().expect("card") else {
+            panic!("the write was split");
+        };
+        assert_eq!(card.id, "agent-abc-call-1");
+        assert_eq!(card.changes.len(), 1);
+        assert!(card.changes[0].diff.contains("+hello"));
     }
 
     #[test]

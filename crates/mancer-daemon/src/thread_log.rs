@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use mancer_protocol::{
-    LineRole, LogKind, LogRecord, MAX_LOG_TEXT, TranscriptLine, valid_agent_name, valid_thread_id,
+    FileChange, LineRole, LogKind, LogRecord, MAX_LOG_TEXT, TranscriptLine, valid_agent_name,
+    valid_thread_id,
 };
 
 use crate::titles::state_dir;
@@ -35,6 +36,7 @@ pub(crate) struct LogDraft {
     pub paths: Vec<String>,
     pub commit: String,
     pub parent: u64,
+    pub changes: Vec<FileChange>,
 }
 
 pub(crate) struct LogView {
@@ -80,7 +82,17 @@ impl ThreadLog {
                 agent.to_string()
             };
             seq += 1;
-            records.push(record_from(seq, &actor, kind, &line.text, "", &[], "", 0));
+            records.push(record_from(
+                seq,
+                &actor,
+                kind,
+                &line.text,
+                "",
+                &[],
+                "",
+                0,
+                &[],
+            ));
         }
         write_records(&path, &records)
     }
@@ -108,6 +120,7 @@ impl ThreadLog {
             &draft.paths,
             &draft.commit,
             draft.parent,
+            &draft.changes,
         );
         let line = serde_json::to_string(&row).map_err(|error| error.to_string())?;
         let extra = (line.len() + 1) as u64;
@@ -230,6 +243,7 @@ fn record_from(
     paths: &[String],
     commit: &str,
     parent: u64,
+    changes: &[FileChange],
 ) -> LogRecord {
     LogRecord {
         seq,
@@ -240,7 +254,22 @@ fn record_from(
         paths: paths.iter().map(|path| clip(path)).take(64).collect(),
         commit: clip(commit),
         parent,
+        changes: clip_changes(changes),
     }
+}
+
+const MAX_FILE_CHANGES: usize = 32;
+
+fn clip_changes(changes: &[FileChange]) -> Vec<FileChange> {
+    changes
+        .iter()
+        .take(MAX_FILE_CHANGES)
+        .filter(|change| !change.path.is_empty())
+        .map(|change| FileChange {
+            path: clip(&change.path),
+            diff: clip(&change.diff),
+        })
+        .collect()
 }
 
 fn clip(text: &str) -> String {
@@ -366,6 +395,7 @@ mod tests {
             paths: Vec::new(),
             commit: String::new(),
             parent: 0,
+            changes: Vec::new(),
         }
     }
 

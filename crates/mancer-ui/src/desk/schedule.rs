@@ -1,6 +1,6 @@
 //! Job form (with target and worktree controls) and the run list.
 
-use crate::control::button;
+use crate::control::{button, menu_rows, string_rows};
 use gpui::{Div, Entity, MouseButton, SharedString, Window, div, prelude::*, px};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::ButtonVariants as _;
@@ -8,13 +8,61 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::form::{Field, v_form};
 use gpui_kit::component::input::{Input, Textarea};
-use gpui_kit::component::select::Select;
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::time_field::TimeField;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use mancer_protocol::{AgentConfig, BotSummary, JobRun, valid_job_target};
 
 use super::Desk;
 use super::*;
+
+fn form_menu<W>(
+    id: &'static str,
+    rows: Vec<(String, String)>,
+    current: &str,
+    scrollable: bool,
+    desk: Entity<Desk>,
+    write: W,
+) -> impl IntoElement
+where
+    W: Fn(&mut JobForm, String) + 'static,
+{
+    let options = string_rows(rows);
+    let label = options
+        .iter()
+        .find(|(value, _)| value.as_ref() == current)
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| SharedString::from(current));
+    let current = SharedString::from(current);
+    let write = std::rc::Rc::new(write);
+    button(id)
+        .label(label)
+        .dropdown_caret(true)
+        .outline()
+        .small()
+        .w_full()
+        .justify_start()
+        .dropdown_menu(move |menu, _, _| {
+            let desk = desk.clone();
+            let write = write.clone();
+            menu_rows(
+                menu,
+                &options,
+                current.as_ref(),
+                scrollable,
+                move |value, _, cx| {
+                    let write = write.clone();
+                    let value = value.to_string();
+                    desk.update(cx, move |desk, cx| {
+                        if let Some(form) = desk.schedule.job_form.as_mut() {
+                            write(form, value);
+                        }
+                        cx.notify();
+                    });
+                },
+            )
+        })
+}
 
 fn meta_label(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
@@ -117,7 +165,23 @@ pub(super) fn open_job_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut 
                     let fields = &desk.schedule.job_fields;
                     let kind = form.kind;
                     let worktree = form.worktree;
+                    let agent = form.agent.clone();
+                    let every = form.every.clone();
+                    let rate = form.rate.clone();
+                    let catch_up = form.catch_up.clone();
+                    let overlap = form.overlap.clone();
                     let desk_handle = cx.entity();
+                    let job_bots = if desk.features.bots {
+                        desk.bots.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let targets = with_current(job_target_choices(&desk.roster, &job_bots), &agent);
+                    let kinds = kind_choices();
+                    let intervals = with_current(every_choices(), &every);
+                    let rates = with_current(rate_choices(), &rate);
+                    let catches = catch_choices();
+                    let overlaps = overlap_choices();
 
                     let mut vform = v_form()
                         .columns(2)
@@ -128,17 +192,22 @@ pub(super) fn open_job_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut 
                                 Input::new(&fields.name).small(),
                             ),
                         ))
-                        .child(
-                            Field::new()
-                                .col_span(2)
-                                .label("Target")
-                                .child(Select::new(&fields.target).small()),
-                        )
-                        .child(
-                            Field::new()
-                                .label("When")
-                                .child(Select::new(&fields.kind).small()),
-                        );
+                        .child(Field::new().col_span(2).label("Target").child(form_menu(
+                            "job-target",
+                            targets,
+                            &agent,
+                            true,
+                            desk_handle.clone(),
+                            |form, value| form.agent = value,
+                        )))
+                        .child(Field::new().label("When").child(form_menu(
+                            "job-kind",
+                            kinds,
+                            kind_value(kind),
+                            false,
+                            desk_handle.clone(),
+                            |form, value| form.kind = kind_from(&value),
+                        )));
 
                     vform = match kind {
                         JobKind::Daily | JobKind::Weekdays => vform.child(
@@ -146,11 +215,16 @@ pub(super) fn open_job_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut 
                                 .label("Time")
                                 .child(TimeField::new(&fields.time).small()),
                         ),
-                        JobKind::Every => vform.child(
-                            Field::new()
-                                .label("Interval")
-                                .child(Select::new(&fields.every).small()),
-                        ),
+                        JobKind::Every => {
+                            vform.child(Field::new().label("Interval").child(form_menu(
+                                "job-every",
+                                intervals,
+                                &every,
+                                false,
+                                desk_handle.clone(),
+                                |form, value| form.every = value,
+                            )))
+                        }
                         JobKind::Hourly => vform.child(
                             Field::new()
                                 .label("Schedule")
@@ -160,22 +234,30 @@ pub(super) fn open_job_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut 
 
                     let desk_for_check = desk_handle.clone();
                     let body = vform
-                        .child(
-                            Field::new()
-                                .col_span(2)
-                                .label("Rate")
-                                .child(Select::new(&fields.rate).small()),
-                        )
-                        .child(
-                            Field::new()
-                                .label("Catch-up")
-                                .child(Select::new(&fields.catch_up).small()),
-                        )
-                        .child(
-                            Field::new()
-                                .label("Overlap")
-                                .child(Select::new(&fields.overlap).small()),
-                        )
+                        .child(Field::new().col_span(2).label("Rate").child(form_menu(
+                            "job-rate",
+                            rates,
+                            &rate,
+                            false,
+                            desk_handle.clone(),
+                            |form, value| form.rate = value,
+                        )))
+                        .child(Field::new().label("Catch-up").child(form_menu(
+                            "job-catch-up",
+                            catches,
+                            &catch_up,
+                            false,
+                            desk_handle.clone(),
+                            |form, value| form.catch_up = value,
+                        )))
+                        .child(Field::new().label("Overlap").child(form_menu(
+                            "job-overlap",
+                            overlaps,
+                            &overlap,
+                            false,
+                            desk_handle.clone(),
+                            |form, value| form.overlap = value,
+                        )))
                         .child(Field::new().col_span(2).label("Project").child(
                             crate::clipboard::primary_input(
                                 fields.project.clone(),

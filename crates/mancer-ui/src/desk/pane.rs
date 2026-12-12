@@ -8,11 +8,11 @@ use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::combobox::{Combobox, ComboboxState};
+use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::input::{InputToken, Textarea, TextareaState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable, Sizable as _, StyledExt as _,
     h_flex,
@@ -25,17 +25,15 @@ use super::*;
 pub(super) const THREAD_COLUMN_WIDTH: f32 = 560.;
 pub(super) const BAR_HEIGHT: f32 = 36.;
 
-/// Thread header bar. The title stays on the left and the actions stay on the right.
-pub(super) fn thread_head(
-    cx: &mut Context<Desk>,
-    title: SharedString,
+/// New, Clear, Open, and Settings. They sit on the right of the tab strip.
+pub(super) fn thread_actions(
+    desk_handle: Entity<Desk>,
     pane: Pane,
     choices: Vec<NewChatChoice>,
     surface_open: bool,
     can_clear: bool,
 ) -> Div {
     let settings_on = pane == Pane::Settings;
-    let desk_handle = cx.entity();
 
     let new_chat_btn = button("new-chat")
         .icon(IconName::Plus)
@@ -44,23 +42,27 @@ pub(super) fn thread_head(
         .xsmall()
         .outline()
         .tooltip("Start a new thread")
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-            if choices.is_empty() {
-                menu = menu.item(PopupMenuItem::new("No targets saved").disabled(true));
-            } else {
-                for choice in choices.clone() {
-                    let desk = desk_handle.clone();
-                    let label: SharedString = choice.menu_label().into();
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                        desk.update(cx, |desk, cx| {
-                            desk.choose_new_chat(choice.clone());
-                            desk.composer.focus_handle(cx).focus(window, cx);
-                            cx.notify();
-                        });
-                    }));
+        .dropdown_menu_with_anchor(Anchor::TopRight, {
+            let desk_handle = desk_handle.clone();
+            move |mut menu, _, _| {
+                if choices.is_empty() {
+                    menu = menu.item(PopupMenuItem::new("No targets saved").disabled(true));
+                } else {
+                    for choice in choices.clone() {
+                        let desk = desk_handle.clone();
+                        let label: SharedString = choice.menu_label().into();
+                        menu =
+                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                desk.update(cx, |desk, cx| {
+                                    desk.choose_new_chat(choice.clone());
+                                    desk.composer.focus_handle(cx).focus(window, cx);
+                                    cx.notify();
+                                });
+                            }));
+                    }
                 }
+                menu
             }
-            menu
         });
 
     let actions = h_flex()
@@ -75,10 +77,15 @@ pub(super) fn thread_head(
                 .ghost()
                 .disabled(!can_clear)
                 .tooltip("Clear this chat")
-                .on_click(cx.listener(|desk, _, _, cx| {
-                    desk.clear_chat();
-                    cx.notify();
-                })),
+                .on_click({
+                    let desk = desk_handle.clone();
+                    move |_, _, cx| {
+                        desk.update(cx, |desk, cx| {
+                            desk.clear_chat();
+                            cx.notify();
+                        });
+                    }
+                }),
         )
         .child(
             button("open-surface")
@@ -87,14 +94,19 @@ pub(super) fn thread_head(
                 .ghost()
                 .selected(surface_open)
                 .tooltip("Open a surface")
-                .on_click(cx.listener(move |desk, _, _, cx| {
-                    // A click outside closes the list first. Skip the toggle
-                    // when that click landed on this button.
-                    if desk.surface_open == surface_open {
-                        desk.surface_open = !desk.surface_open;
-                        cx.notify();
+                .on_click({
+                    let desk = desk_handle.clone();
+                    move |_, _, cx| {
+                        desk.update(cx, |desk, cx| {
+                            // A click outside closes the list first. Skip the toggle
+                            // when that click landed on this button.
+                            if desk.surface_open == surface_open {
+                                desk.surface_open = !desk.surface_open;
+                                cx.notify();
+                            }
+                        });
                     }
-                })),
+                }),
         )
         .child(
             button("settings")
@@ -108,40 +120,23 @@ pub(super) fn thread_head(
                 } else {
                     "Open Settings"
                 })
-                .on_click(cx.listener(move |desk, _, window, cx| {
-                    if settings_on {
-                        desk.pane = Pane::Chat;
-                        cx.emit(DeskEvent::CloseSettings);
-                    } else {
-                        desk.open_settings(window, cx);
+                .on_click({
+                    let desk = desk_handle.clone();
+                    move |_, window, cx| {
+                        desk.update(cx, |desk, cx| {
+                            if settings_on {
+                                desk.pane = Pane::Chat;
+                                cx.emit(DeskEvent::CloseSettings);
+                            } else {
+                                desk.open_settings(window, cx);
+                            }
+                            cx.notify();
+                        });
                     }
-                    cx.notify();
-                })),
+                }),
         );
 
-    h_flex()
-        .h(px(BAR_HEIGHT))
-        .min_h(px(BAR_HEIGHT))
-        .max_h(px(BAR_HEIGHT))
-        .w_full()
-        .flex_shrink_0()
-        .px_3()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .truncate()
-                .text_sm()
-                .font_medium()
-                .text_color(cx.theme().foreground)
-                .child(title),
-        )
-        .child(actions)
+    actions
 }
 
 /// Row that centers the thread column in the pane.
@@ -617,6 +612,15 @@ fn chip_trigger(
                 .flex_shrink_0()
                 .text_color(cx.theme().muted_foreground),
         )
+}
+
+/// Keep `current` in the list when the catalog has not reported it yet.
+pub(super) fn picker_names(current: &str, listed: &[String]) -> Vec<String> {
+    let mut names = listed.to_vec();
+    if !current.is_empty() && !names.iter().any(|name| name == current) {
+        names.insert(0, current.to_string());
+    }
+    names
 }
 
 pub(super) fn menu_hits(names: &[String], query: &str) -> Vec<String> {

@@ -1,6 +1,6 @@
 //! Theme and `gpui-kit` component showcase inside Settings -> Style.
 
-use crate::control::button;
+use crate::control::{button, menu_rows, string_rows};
 use gpui::{Context, Entity, Hsla, SharedString, Window, div, prelude::*, px};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::badge::Badge;
@@ -8,44 +8,70 @@ use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::searchable_list::SearchableVec;
-use gpui_kit::component::select::{Select, SelectState};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     WindowExt as _, h_flex, v_flex,
 };
 
-use crate::desk::{ChoiceItem, Desk, choice_vec};
+use crate::desk::Desk;
 
 /// Live widget states rendered by the Settings -> Style showcase.
 pub(crate) struct GuideShowcase {
     pub(crate) input: Entity<InputState>,
-    pub(crate) select: Entity<SelectState<SearchableVec<ChoiceItem>>>,
+    pub(crate) select_value: String,
     pub(crate) collapsible_open: bool,
 }
 
 impl GuideShowcase {
     pub(crate) fn new(window: &mut Window, cx: &mut gpui::App) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter or enter value"));
-        let select = cx.new(|cx| {
-            SelectState::new(
-                choice_vec([
-                    ("daily".to_string(), "Daily".to_string()),
-                    ("weekdays".to_string(), "Weekdays".to_string()),
-                    ("hourly".to_string(), "Hourly".to_string()),
-                ]),
-                Some(IndexPath::default()),
-                window,
-                cx,
-            )
-        });
         Self {
             input,
-            select,
+            select_value: "daily".to_string(),
             collapsible_open: false,
         }
     }
+}
+
+fn guide_select(cx: &mut Context<Desk>, current: &str) -> impl IntoElement {
+    let rows = [
+        ("daily", "Daily"),
+        ("weekdays", "Weekdays"),
+        ("hourly", "Hourly"),
+    ];
+    let options = string_rows(rows);
+    let label = options
+        .iter()
+        .find(|(value, _)| value.as_ref() == current)
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| SharedString::from(current));
+    let current = SharedString::from(current);
+    let desk = cx.entity();
+    button("guide-select")
+        .label(label)
+        .small()
+        .outline()
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu, _, _| {
+            let desk = desk.clone();
+            menu_rows(
+                menu,
+                &options,
+                current.as_ref(),
+                false,
+                move |value, _, cx| {
+                    let value = value.to_string();
+                    desk.update(cx, |desk, cx| {
+                        if let Some(guide) = desk.guide.as_mut() {
+                            guide.select_value = value;
+                        }
+                        cx.notify();
+                    });
+                },
+            )
+        })
 }
 
 /// Scrollable showcase of Mancer's `ThemeConfig` tokens and `gpui-kit` controls.
@@ -170,7 +196,7 @@ pub(crate) fn view(cx: &mut Context<Desk>, guide: &GuideShowcase) -> impl IntoEl
                                 .prefix(Icon::new(IconName::Search).small())
                                 .cleanable(true),
                         ))
-                        .child(Select::new(&guide.select).small()),
+                        .child(guide_select(cx, &guide.select_value)),
                     &theme,
                 ))
                 .child(group(

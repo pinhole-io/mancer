@@ -21,13 +21,11 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::ScrollHandle;
-use gpui_kit::component::IndexPath;
 use gpui_kit::component::combobox::{ComboboxEvent, ComboboxState};
 use gpui_kit::component::diff::DiffState;
 use gpui_kit::component::input::{Copy, Cut, InputEvent, InputState, Paste, TextareaState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
-use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::time_field::{TimeFieldEvent, TimeFieldState};
 use gpui_kit::component::tree::TreeEvent;
@@ -262,12 +260,6 @@ pub(super) struct JobFields {
     pub(super) project: Entity<InputState>,
     pub(super) prompt: Entity<TextareaState>,
     pub(super) time: Entity<TimeFieldState>,
-    pub(super) target: Entity<SelectState<SearchableVec<ChoiceItem>>>,
-    pub(super) kind: Entity<SelectState<SearchableVec<ChoiceItem>>>,
-    pub(super) every: Entity<SelectState<SearchableVec<ChoiceItem>>>,
-    pub(super) rate: Entity<SelectState<SearchableVec<ChoiceItem>>>,
-    pub(super) catch_up: Entity<SelectState<SearchableVec<ChoiceItem>>>,
-    pub(super) overlap: Entity<SelectState<SearchableVec<ChoiceItem>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -397,7 +389,6 @@ pub(super) struct Desk {
     opening: bool,
     phase: u8,
     section: Section,
-    settings_epoch: u64,
     features: FeatureFlags,
     pane: Pane,
     code_open: bool,
@@ -576,90 +567,6 @@ pub(crate) fn launch() {
                             if let ComboboxEvent::Change(values) = event {
                                 desk.bot_builder.thinking =
                                     values.first().cloned().unwrap_or_default();
-                                cx.notify();
-                            }
-                        },
-                    )
-                    .detach();
-
-                    let job_target = desk.schedule.job_fields.target.clone();
-                    cx.subscribe(
-                        &job_target,
-                        |desk, _, event: &SelectEvent<SearchableVec<ChoiceItem>>, cx| {
-                            if let SelectEvent::Confirm(Some(value)) = event
-                                && let Some(form) = desk.schedule.job_form.as_mut()
-                            {
-                                form.agent = value.clone();
-                                cx.notify();
-                            }
-                        },
-                    )
-                    .detach();
-
-                    let job_kind = desk.schedule.job_fields.kind.clone();
-                    cx.subscribe(
-                        &job_kind,
-                        |desk, _, event: &SelectEvent<SearchableVec<ChoiceItem>>, cx| {
-                            if let SelectEvent::Confirm(Some(value)) = event
-                                && let Some(form) = desk.schedule.job_form.as_mut()
-                            {
-                                form.kind = schedule::kind_from(value);
-                                cx.notify();
-                            }
-                        },
-                    )
-                    .detach();
-
-                    let job_every = desk.schedule.job_fields.every.clone();
-                    cx.subscribe(
-                        &job_every,
-                        |desk, _, event: &SelectEvent<SearchableVec<ChoiceItem>>, cx| {
-                            if let SelectEvent::Confirm(Some(value)) = event
-                                && let Some(form) = desk.schedule.job_form.as_mut()
-                            {
-                                form.every = value.clone();
-                                cx.notify();
-                            }
-                        },
-                    )
-                    .detach();
-
-                    let job_rate = desk.schedule.job_fields.rate.clone();
-                    cx.subscribe(
-                        &job_rate,
-                        |desk, _, event: &SelectEvent<SearchableVec<ChoiceItem>>, cx| {
-                            if let SelectEvent::Confirm(Some(value)) = event
-                                && let Some(form) = desk.schedule.job_form.as_mut()
-                            {
-                                form.rate = value.clone();
-                                cx.notify();
-                            }
-                        },
-                    )
-                    .detach();
-
-                    let job_catch_up = desk.schedule.job_fields.catch_up.clone();
-                    cx.subscribe(
-                        &job_catch_up,
-                        |desk, _, event: &SelectEvent<SearchableVec<ChoiceItem>>, cx| {
-                            if let SelectEvent::Confirm(Some(value)) = event
-                                && let Some(form) = desk.schedule.job_form.as_mut()
-                            {
-                                form.catch_up = value.clone();
-                                cx.notify();
-                            }
-                        },
-                    )
-                    .detach();
-
-                    let job_overlap = desk.schedule.job_fields.overlap.clone();
-                    cx.subscribe(
-                        &job_overlap,
-                        |desk, _, event: &SelectEvent<SearchableVec<ChoiceItem>>, cx| {
-                            if let SelectEvent::Confirm(Some(value)) = event
-                                && let Some(form) = desk.schedule.job_form.as_mut()
-                            {
-                                form.overlap = value.clone();
                                 cx.notify();
                             }
                         },

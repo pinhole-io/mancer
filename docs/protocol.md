@@ -99,7 +99,7 @@ Result:
 
 `role` is `user`, `assistant`, `thinking`, or `tool`. `folder` is `null` when the target has no host directory.
 
-`records` is the tail of the thread log. `log_seq` is the highest seq. Both are absent when the log is empty. A record kind is `user`, `assistant`, `thinking`, `tool`, `files`, `comment`, or `checkpoint`.
+`records` is the tail of the thread log. `log_seq` is the highest seq. Both are absent when the log is empty. A record kind is `user`, `assistant`, `thinking`, `tool`, `files`, `comment`, or `checkpoint`. A tool record may include `changes`. Each item has `path` and `diff`. An old record has no `changes` field.
 
 `commands` lists the slash commands the ACP agent advertised. Each command has `name`, `description`, and an optional `hint`. A missing `commands` field is an empty list. The chief, a bot, and an embedded Harn session send an empty list.
 
@@ -1101,7 +1101,7 @@ Each notification carries a `type` tag in `params`.
 | --- | --- |
 | `assistant` | `source` (`TurnSource`), `text` |
 | `thinking` | `source` (`TurnSource`), `text` |
-| `tool` | `source` (`TurnSource`), `id`, `text`, `input`, `output` |
+| `tool` | `source` (`TurnSource`), `id`, `text`, `input`, `output`, optional `changes` (`path` and `diff` for each edited file) |
 | `memory` | `source` (`TurnSource`), `marker` (`injected` or `saved`), `text` |
 | `turn_ended` | `source` (`TurnSource`) |
 | `error` | optional `source` (`TurnSource`), `message` |

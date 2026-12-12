@@ -1,6 +1,7 @@
 //! Desk actions for prompts, menus, targets, and side lists.
 
 use gpui::{AppContext as _, Context, Entity, Focusable as _, ScrollHandle, Window};
+use gpui_kit::component::IndexPath;
 use gpui_kit::component::combobox::ComboboxState;
 use gpui_kit::component::diff::DiffState;
 use gpui_kit::component::input::{InlineToken, InputState, TextareaState};
@@ -16,11 +17,7 @@ use crate::session::Link;
 use crate::workspace::{CodeEditor, FileTree, TerminalView};
 
 use super::bot_builder::{BotBuilderFields, BotBuilderPane};
-use super::pane::shown_levels;
-use super::schedule::{
-    clock_from, every_choices, job_target_choices, kind_value, open_job_dialog, open_runs_dialog,
-    rate_choices, when_text, with_current,
-};
+use super::schedule::{clock_from, open_job_dialog, open_runs_dialog, when_text};
 use super::settings::Pane;
 use super::settings::Section;
 use super::transcript::{ToolFace, clip_preview, has_conversation};
@@ -60,54 +57,6 @@ impl Desk {
                     .placeholder("prompt")
             }),
             time: cx.new(|cx| TimeFieldState::new(window, cx)),
-            target: cx.new(|cx| {
-                SelectState::new(
-                    choice_vec(schedule::job_target_choices(&[], &[])),
-                    Some(IndexPath::default()),
-                    window,
-                    cx,
-                )
-            }),
-            kind: cx.new(|cx| {
-                SelectState::new(
-                    choice_vec(schedule::kind_choices()),
-                    Some(IndexPath::default()),
-                    window,
-                    cx,
-                )
-            }),
-            every: cx.new(|cx| {
-                SelectState::new(
-                    choice_vec(schedule::every_choices()),
-                    Some(IndexPath::default()),
-                    window,
-                    cx,
-                )
-            }),
-            rate: cx.new(|cx| {
-                SelectState::new(
-                    choice_vec(schedule::rate_choices()),
-                    Some(IndexPath::default()),
-                    window,
-                    cx,
-                )
-            }),
-            catch_up: cx.new(|cx| {
-                SelectState::new(
-                    choice_vec(schedule::catch_choices()),
-                    Some(IndexPath::default()),
-                    window,
-                    cx,
-                )
-            }),
-            overlap: cx.new(|cx| {
-                SelectState::new(
-                    choice_vec(schedule::overlap_choices()),
-                    Some(IndexPath::default()),
-                    window,
-                    cx,
-                )
-            }),
         };
         let bot_fields = BotBuilderFields {
             id: cx.new(|cx| InputState::new(window, cx).placeholder("bot-id (a-z, 0-9, -)")),
@@ -269,7 +218,6 @@ impl Desk {
             } else {
                 Section::Appearance
             },
-            settings_epoch: 0,
             features: mancer_protocol::FeatureFlags::default(),
             pane: if std::env::var_os("MANCER_STYLEGUIDE").is_some() {
                 Pane::Settings
@@ -293,10 +241,7 @@ impl Desk {
     pub(super) fn sync_ui_states(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pickers_dirty {
             self.pickers_dirty = false;
-            let mut models = self.models.clone();
-            if !self.model.is_empty() && !models.iter().any(|m| m == &self.model) {
-                models.insert(0, self.model.clone());
-            }
+            let models = pane::picker_names(&self.model, &self.models);
             let current_model = self.model.clone();
             self.model_combo.update(cx, |combo, cx| {
                 combo.set_items(string_choice_vec(&models), window, cx);
@@ -307,10 +252,7 @@ impl Desk {
                 }
             });
 
-            let mut levels = shown_levels(&self.levels);
-            if !self.thinking.is_empty() && !levels.iter().any(|l| l == &self.thinking) {
-                levels.insert(0, self.thinking.clone());
-            }
+            let levels = pane::picker_names(&self.thinking, &pane::shown_levels(&self.levels));
             let current_thinking = self.thinking.clone();
             self.thinking_combo.update(cx, |combo, cx| {
                 combo.set_items(string_choice_vec(&levels), window, cx);
@@ -1271,38 +1213,6 @@ impl Desk {
                 .time
                 .update(cx, |s, cx| s.set_time(time, window, cx));
         }
-
-        let job_bots = if self.features.bots {
-            self.bots.as_slice()
-        } else {
-            &[]
-        };
-        let target_items = with_current(job_target_choices(&self.roster, job_bots), &agent);
-        let every_items = with_current(every_choices(), &clock.every);
-        let rate_items = with_current(rate_choices(), &rate);
-        let kind_str = kind_value(clock.kind).to_string();
-
-        self.schedule.job_fields.target.update(cx, |s, cx| {
-            s.set_items(choice_vec(target_items), window, cx);
-            s.set_selected_value(&agent, window, cx);
-        });
-        self.schedule.job_fields.kind.update(cx, |s, cx| {
-            s.set_selected_value(&kind_str, window, cx);
-        });
-        self.schedule.job_fields.every.update(cx, |s, cx| {
-            s.set_items(choice_vec(every_items), window, cx);
-            s.set_selected_value(&clock.every, window, cx);
-        });
-        self.schedule.job_fields.rate.update(cx, |s, cx| {
-            s.set_items(choice_vec(rate_items), window, cx);
-            s.set_selected_value(&rate, window, cx);
-        });
-        self.schedule.job_fields.catch_up.update(cx, |s, cx| {
-            s.set_selected_value(&catch_up, window, cx);
-        });
-        self.schedule.job_fields.overlap.update(cx, |s, cx| {
-            s.set_selected_value(&overlap, window, cx);
-        });
 
         self.schedule.job_form = Some(JobForm {
             previous,

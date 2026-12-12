@@ -503,6 +503,7 @@ impl ChiefHost {
                             text: tool_piece.name.chars().take(500).collect(),
                             input: tool_piece.arguments,
                             output: String::new(),
+                            changes: Vec::new(),
                         });
                     }
                     ToolPoint::Result | ToolPoint::Blocked => {
@@ -522,6 +523,7 @@ impl ChiefHost {
                             text: tool_piece.name.chars().take(500).collect(),
                             input: String::new(),
                             output,
+                            changes: Vec::new(),
                         });
                     }
                 },

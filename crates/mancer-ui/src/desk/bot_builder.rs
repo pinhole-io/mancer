@@ -304,11 +304,9 @@ pub(super) fn view(
             ),
         )
         .child(
-            Field::new().label("Thinking").child(
-                Combobox::new(&builder.fields.thinking_combo)
-                    .small()
-                    .w_full(),
-            ),
+            Field::new()
+                .label("Thinking")
+                .child(Combobox::new(&builder.fields.thinking_combo).small().w_full()),
         )
         .child(
             Field::new()
@@ -572,7 +570,6 @@ impl Desk {
     pub(super) fn open_bot_builder_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pane = Pane::Settings;
         self.section = Section::Bots;
-        self.settings_epoch = self.settings_epoch.wrapping_add(1);
         self.reset_bot_builder(window, cx);
         self.request_bot_catalog();
         self.link.bots();
@@ -587,7 +584,6 @@ impl Desk {
     ) {
         self.pane = Pane::Settings;
         self.section = Section::Bots;
-        self.settings_epoch = self.settings_epoch.wrapping_add(1);
         self.select_bot_in_builder(bot_id, window, cx);
         self.request_bot_catalog();
         self.link.bots();

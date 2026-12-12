@@ -22,11 +22,12 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{
     AcpAgent, Client, ConnectTo, Protocol, on_receive_notification, on_receive_request,
 };
-use mancer_protocol::{Decision, ToolKind};
+use mancer_protocol::{Decision, FileChange, ToolKind};
 use thiserror::Error;
 use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
 
 mod desk;
+mod diff;
 
 pub use desk::{
     AcpCommand, AcpLine, AcpModels, AcpOpened, AcpThread, MEMORY_CLOSE, MEMORY_OPEN, SYSTEM_CLOSE,
@@ -198,6 +199,7 @@ pub struct AgentUpdate {
     pub tool_id: String,
     pub tool_input: String,
     pub tool_output: String,
+    pub changes: Vec<FileChange>,
 }
 
 impl AgentUpdate {
@@ -208,6 +210,7 @@ impl AgentUpdate {
             tool_id: String::new(),
             tool_input: String::new(),
             tool_output: String::new(),
+            changes: Vec::new(),
         }
     }
 }
@@ -1294,6 +1297,23 @@ fn clip_body(text: String) -> String {
     out
 }
 
+fn tool_update(
+    text: String,
+    tool_id: String,
+    raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
+    content: &[ToolCallContent],
+) -> AgentUpdate {
+    AgentUpdate {
+        kind: UpdateKind::ToolCall,
+        text,
+        tool_id,
+        tool_input: json_body(raw_input),
+        tool_output: tool_body(raw_output, content),
+        changes: diff::file_changes(content, raw_input, raw_output),
+    }
+}
+
 fn note_to_update(note: &SessionNotification) -> Option<AgentUpdate> {
     match &note.update {
         SessionUpdate::UserMessageChunk(chunk) => match &chunk.content {
@@ -1314,23 +1334,23 @@ fn note_to_update(note: &SessionNotification) -> Option<AgentUpdate> {
             }
             _ => None,
         },
-        SessionUpdate::ToolCall(call) => Some(AgentUpdate {
-            kind: UpdateKind::ToolCall,
-            text: call.title.clone(),
-            tool_id: call.tool_call_id.to_string(),
-            tool_input: json_body(call.raw_input.as_ref()),
-            tool_output: tool_body(call.raw_output.as_ref(), &call.content),
-        }),
-        SessionUpdate::ToolCallUpdate(update) => Some(AgentUpdate {
-            kind: UpdateKind::ToolCall,
-            text: update.fields.title.clone().unwrap_or_default(),
-            tool_id: update.tool_call_id.to_string(),
-            tool_input: json_body(update.fields.raw_input.as_ref()),
-            tool_output: tool_body(
+        SessionUpdate::ToolCall(call) => Some(tool_update(
+            call.title.clone(),
+            call.tool_call_id.to_string(),
+            call.raw_input.as_ref(),
+            call.raw_output.as_ref(),
+            &call.content,
+        )),
+        SessionUpdate::ToolCallUpdate(update) => {
+            let content = update.fields.content.as_deref().unwrap_or(&[]);
+            Some(tool_update(
+                update.fields.title.clone().unwrap_or_default(),
+                update.tool_call_id.to_string(),
+                update.fields.raw_input.as_ref(),
                 update.fields.raw_output.as_ref(),
-                update.fields.content.as_deref().unwrap_or(&[]),
-            ),
-        }),
+                content,
+            ))
+        }
         SessionUpdate::Plan(_) => Some(AgentUpdate::text(UpdateKind::Plan, String::new())),
         SessionUpdate::AvailableCommandsUpdate(_) => None,
         _ => None,
@@ -1416,12 +1436,47 @@ mod tests {
         InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
         PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
         RequestPermissionRequest, SessionCapabilities, SessionDeleteCapabilities, SessionId,
-        SessionNotification, SessionUpdate, StopReason, ToolCallUpdate, ToolCallUpdateFields,
-        UnstructuredCommandInput,
+        SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
+        ToolCallUpdate, ToolCallUpdateFields, UnstructuredCommandInput,
     };
     use agent_client_protocol::{Agent, on_receive_notification, on_receive_request};
     use mancer_protocol::Decision;
     use tokio::sync::Notify;
+
+    #[test]
+    fn a_diff_tool_call_keeps_the_edited_line() {
+        let diff =
+            agent_client_protocol::v1::schema::Diff::new("/work/src/main.rs", "fn main() {}\n")
+                .old_text("fn main() { panic!(\"x\") }\n");
+        let note = SessionNotification::new(
+            "s",
+            SessionUpdate::ToolCall(
+                ToolCall::new("call-1", "Edit main").content(vec![ToolCallContent::from(diff)]),
+            ),
+        );
+        let update = note_to_update(&note).expect("update");
+        assert_eq!(update.changes.len(), 1);
+        assert_eq!(update.changes[0].path, "/work/src/main.rs");
+        assert!(
+            update.changes[0].diff.contains("panic"),
+            "{}",
+            update.changes[0].diff
+        );
+        assert!(update.changes[0].diff.contains("+fn main() {}"));
+    }
+
+    #[test]
+    fn a_text_tool_call_has_no_file_change() {
+        let note = SessionNotification::new(
+            "s",
+            SessionUpdate::ToolCall(ToolCall::new("call-2", "Read file").content(vec![
+                ToolCallContent::from(ContentBlock::Text(TextContent::new("hello"))),
+            ])),
+        );
+        let update = note_to_update(&note).expect("update");
+        assert!(update.changes.is_empty());
+        assert!(update.tool_output.contains("hello"));
+    }
 
     #[test]
     fn a_command_update_is_stored_and_not_a_transcript_line() {

@@ -115,6 +115,7 @@ fn comment(
             paths: Vec::new(),
             commit: String::new(),
             parent,
+            changes: Vec::new(),
         },
     )?;
     serde_json::to_value(row).map_err(|error| error.to_string())
@@ -170,6 +171,7 @@ pub(crate) fn record_capture(
             paths: captured.paths.clone(),
             commit: captured.commit.clone(),
             parent: 0,
+            changes: Vec::new(),
         },
     )?;
     log.append(
@@ -183,6 +185,7 @@ pub(crate) fn record_capture(
             paths: Vec::new(),
             commit: captured.commit.clone(),
             parent: 0,
+            changes: Vec::new(),
         },
     )?;
     Ok(())
