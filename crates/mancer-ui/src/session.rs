@@ -1413,5 +1413,12 @@ mod tests {
         assert!(safe_browser_url("file:///etc/passwd").is_none());
         assert!(safe_browser_url("javascript:alert(1)").is_none());
         assert!(safe_browser_url("http://127.0.0.1/has space").is_none());
+        assert!(safe_browser_url("").is_none());
+        assert!(safe_browser_url("   ").is_none());
+        assert!(safe_browser_url("data:text/html,hi").is_none());
+        assert_eq!(
+            safe_browser_url("  HTTPS://Example.com/a  ").as_deref(),
+            Some("HTTPS://Example.com/a")
+        );
     }
 }

@@ -1,5 +1,6 @@
 //! `DockArea` workspace shell, dockable panels, and persisted layout state.
 
+use super::browser::BrowserPanel;
 use crate::control::{button, icon_button};
 use std::cell::Cell;
 use std::fs::{self, OpenOptions};
@@ -113,6 +114,10 @@ pub(super) fn register_all_panels(cx: &mut App) {
     register_panel(cx, GitPanel::NAME, |_, _, cx| {
         let desk = cx.global::<DeskGlobal>().0.clone();
         panel_handle(cx.new(|cx| GitPanel::new(desk, cx)))
+    });
+    register_panel(cx, BrowserPanel::NAME, |_, window, cx| {
+        let desk = cx.global::<DeskGlobal>().0.clone();
+        panel_handle(cx.new(|cx| BrowserPanel::new(desk, window, cx)))
     });
 }
 
@@ -664,6 +669,7 @@ enum SurfaceRow {
     Terminal,
     Git,
     Diff,
+    Browser,
 }
 
 struct SurfaceList {
@@ -686,6 +692,10 @@ impl Render for SurfaceList {
         let diff_on = {
             let area = dock.read(cx);
             find_panel_by_name(&area, DiffPanel::NAME, cx).is_some()
+        };
+        let browser_on = {
+            let area = dock.read(cx);
+            find_panel_by_name(&area, BrowserPanel::NAME, cx).is_some()
         };
 
         let hovered = self.hovered;
@@ -749,6 +759,21 @@ impl Render for SurfaceList {
         .on_hover(cx.listener(|this, on, _, cx| {
             this.hover_row(SurfaceRow::Diff, *on, cx);
         }));
+        let browser = bind_surface_row(
+            surface_row(
+                "surface-browser",
+                AssetIcon::Globe,
+                "Browser",
+                None,
+                browser_on,
+                hovered == Some(SurfaceRow::Browser),
+                cx,
+            ),
+            open_listed_surface(workspace.clone(), MancerWorkspace::open_browser_surface),
+        )
+        .on_hover(cx.listener(|this, on, _, cx| {
+            this.hover_row(SurfaceRow::Browser, *on, cx);
+        }));
 
         let head_offset = if self.dock_area.read(cx).is_zoomed() {
             px(0.)
@@ -792,7 +817,8 @@ impl Render for SurfaceList {
                     .child(code)
                     .child(terminal)
                     .child(git)
-                    .child(diff),
+                    .child(diff)
+                    .child(browser),
             )
     }
 }
@@ -910,6 +936,14 @@ impl MancerWorkspace {
         });
         self.sync_docks_from_desk(window, cx);
         self.show_surface(GitPanel::NAME, window, cx);
+    }
+
+    fn open_browser_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let desk = self.desk.clone();
+        self.dock_area.update(cx, |area, cx| {
+            open_or_focus_browser(area, &desk, window, cx);
+        });
+        self.close_surface_menu(cx);
     }
 
     fn open_diff_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1259,6 +1293,20 @@ fn open_or_focus_plan(
         return;
     }
     let panel = cx.new(|cx| PlanPanel::new(desk.clone(), cx));
+    area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
+}
+
+fn open_or_focus_browser(
+    area: &mut DockArea,
+    desk: &Entity<Desk>,
+    window: &mut Window,
+    cx: &mut Context<DockArea>,
+) {
+    if let Some(id) = find_panel_by_name(area, BrowserPanel::NAME, cx) {
+        area.select_panel(id, window, cx);
+        return;
+    }
+    let panel = cx.new(|cx| BrowserPanel::new(desk.clone(), window, cx));
     area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
 }
 
@@ -3541,6 +3589,20 @@ index 1111111..2222222 100644
         tree.panels()
             .filter_map(|id| area.panel(id).map(|panel| panel.panel_name(cx)))
             .collect()
+    }
+
+    #[gpui_kit::test]
+    fn opening_browser_adds_a_center_tab(cx: &mut TestAppContext) {
+        let (_desk, workspace, cx) = init_test_workspace(cx);
+        let area = workspace.read_with(cx, |ws, _| ws.dock_area.clone());
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.open_browser_surface(window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let center = panel_names(&area, DockPlacement::Center, cx);
+            assert!(center.contains(&"mancer-browser"), "{center:?}");
+        });
     }
 
     #[gpui_kit::test]

@@ -3,10 +3,12 @@
 mod actions;
 mod bot_builder;
 mod bots;
+mod browser;
 mod code;
 mod dock;
 mod git;
 mod notes;
+mod page_host;
 mod pane;
 mod rail;
 mod schedule;
@@ -446,6 +448,9 @@ impl gpui::AssetSource for MancerAssets {
 }
 
 pub(crate) fn launch() {
+    // WebKit looks for its helper under /usr. Expose the local build there
+    // before GPUI starts threads.
+    page_host::expose_page_helpers();
     gpui_kit::application()
         .with_assets(MancerAssets)
         .run(|cx: &mut App| {

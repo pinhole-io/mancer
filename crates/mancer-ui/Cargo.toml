@@ -11,6 +11,7 @@ description = "Mancer desktop window"
 alacritty_terminal = "0.25"
 base64 = "0.22"
 gpui-kit = { version = "0.11.0", features = [
+    "gpui-fast",
     "tree-sitter-bash",
     "tree-sitter-javascript",
     "tree-sitter-lua",
@@ -22,12 +23,13 @@ gpui-kit = { version = "0.11.0", features = [
 ] }
 jiff = "1.0"
 mancer-protocol.workspace = true
+raw-window-handle = "0.6"
 serde.workspace = true
 serde_json.workspace = true
 toml = "0.8"
 
 [dev-dependencies]
-gpui-kit = { version = "0.11.0", features = ["test-support"] }
+gpui-kit = { version = "0.11.0", features = ["gpui-fast", "test-support"] }
 
 [lints]
 workspace = true
