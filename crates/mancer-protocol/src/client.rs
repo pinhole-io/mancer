@@ -30,10 +30,11 @@ use crate::message::{
     METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
     METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE,
     METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG, METHOD_THREAD_MOUNT,
-    METHOD_THREAD_REWIND, METHOD_THREADS, ModelList, OpenTarget, OpenedThread, PathList,
-    PermissionRequest, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList,
-    ServiceLogs, ServiceStatus, SessionId, SessionStarted, TerminalOpened, ThreadList,
-    ThreadLogPage, ThreadMount, ThreadRewind, ThreadRow, TurnSource,
+    METHOD_THREAD_REWIND, METHOD_THREADS, METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, ModelList,
+    OpenTarget, OpenedThread, PathList, PermissionRequest, RequestId, ReviewDiff, ReviewList,
+    ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId, SessionStarted,
+    TerminalOpened, ThreadList, ThreadLogPage, ThreadMount, ThreadRewind, ThreadRow, TurnSource,
+    WorkspacePlan, WorktreeConfig,
 };
 
 enum Pending {
@@ -160,12 +161,26 @@ impl Client {
         target: &OpenTarget,
         folder: Option<&str>,
     ) -> Result<OpenedThread, ProtocolError> {
+        self.open_workspace(session, target, folder, None)
+    }
+
+    pub fn open_workspace(
+        &self,
+        session: &SessionId,
+        target: &OpenTarget,
+        folder: Option<&str>,
+        workspace: Option<&WorkspacePlan>,
+    ) -> Result<OpenedThread, ProtocolError> {
         let mut params = json!({
             "session_id": session.as_str(),
             "target": target,
         });
         if let Some(folder) = folder.filter(|folder| !folder.is_empty()) {
             params["folder"] = json!(folder);
+        }
+        if let Some(workspace) = workspace {
+            params["workspace"] = serde_json::to_value(workspace)
+                .map_err(|source| ProtocolError::Json(source.to_string()))?;
         }
         let value = self.call(METHOD_OPEN, params)?;
         serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
@@ -431,12 +446,32 @@ impl Client {
         session: &SessionId,
         folder: &str,
         id: &str,
-    ) -> Result<(), ProtocolError> {
-        self.call(
+    ) -> Result<String, ProtocolError> {
+        let value = self.call(
             METHOD_REVIEW_ACCEPT,
             json!({ "session_id": session.as_str(), "folder": folder, "id": id }),
         )?;
-        Ok(())
+        Ok(value
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string())
+    }
+
+    pub fn worktree_config(&self, session: &SessionId) -> Result<WorktreeConfig, ProtocolError> {
+        let value = self.call(
+            METHOD_WORKTREE_GET,
+            json!({ "session_id": session.as_str() }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn worktree_cleanup(&self, session: &SessionId) -> Result<u32, ProtocolError> {
+        let value = self.call(
+            METHOD_WORKTREE_CLEANUP,
+            json!({ "session_id": session.as_str() }),
+        )?;
+        Ok(value.get("removed").and_then(Value::as_u64).unwrap_or(0) as u32)
     }
 
     pub fn review_toss(
@@ -1387,7 +1422,9 @@ mod tests {
             | ClientFrame::ThreadLog { id, .. }
             | ClientFrame::ThreadRewind { id, .. }
             | ClientFrame::ThreadComment { id, .. }
-            | ClientFrame::ThreadMount { id, .. } => Some(*id),
+            | ClientFrame::ThreadMount { id, .. }
+            | ClientFrame::WorktreeGet { id, .. }
+            | ClientFrame::WorktreeCleanup { id, .. } => Some(*id),
             ClientFrame::Reject { id, .. } => *id,
         }
     }

@@ -1,8 +1,8 @@
 //! Task worktrees owned by the daemon.
 //!
-//! A tree is `<repo>/.mancer/worktrees/<id>` on branch `mancer/<id>`.
-//! The base commit is `<repo>/.mancer/worktrees/<id>.base`.
-//! A caller cannot pass a path or a branch.
+//! A new tree lives outside the repo. See `worktree`.
+//! An old tree is `<repo>/.mancer/worktrees/<id>` on branch `mancer/<id>`.
+//! The caller cannot pass a path.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,6 @@ use mancer_protocol::ReviewRow;
 use serde_json::{Value, json};
 
 const DIFF_CAP: usize = 4_096;
-pub(crate) const MAX_REVIEWS: usize = 16;
 
 pub enum ReviewOp {
     List,
@@ -27,8 +26,8 @@ pub fn run(project: &Path, op: ReviewOp) -> Result<Value, String> {
         ReviewOp::List => Ok(json!({ "reviews": list(project)? })),
         ReviewOp::Diff(id) => Ok(json!({ "diff": diff(project, &id)? })),
         ReviewOp::Accept(id) => {
-            accept(project, &id)?;
-            Ok(json!({}))
+            let url = crate::worktree::open_pr(project, &id)?;
+            Ok(json!({ "url": url }))
         }
         ReviewOp::Toss(id) => {
             toss(project, &id)?;
@@ -38,44 +37,31 @@ pub fn run(project: &Path, op: ReviewOp) -> Result<Value, String> {
     }
 }
 
-/// Create a task worktree in the project git root.
+/// Create a task worktree outside the repo.
 ///
 /// The caller does not choose the path or the branch.
-/// At most [`MAX_REVIEWS`] trees stay open.
+/// At most 128 trees stay open.
 pub(crate) fn open(repo: &Path) -> Result<ReviewRow, String> {
-    let repo = require_git_root(repo)?;
-    if list(&repo)?.len() >= MAX_REVIEWS {
-        return Err("too many open reviews".to_string());
-    }
-    let id = unique_id();
-    let branch = branch_of(&id)?;
-    let dir = repo.join(".mancer").join("worktrees");
-    fs::create_dir_all(&dir).map_err(|_| "worktree directory cannot be created".to_string())?;
-    let path = dir.join(&id);
-    let status = host_git(&repo)
-        .args(["worktree", "add", "-b", &branch])
-        .arg(&path)
-        .arg("HEAD")
-        .status()
-        .map_err(|_| "git worktree add failed".to_string())?;
-    if !status.success() {
-        return Err("git worktree add failed".to_string());
-    }
-    let head = head_sha(&repo)?;
-    if let Err(error) = write_base(&repo, &id, &head) {
-        let _ = remove_tree(&repo, &id);
-        return Err(error);
-    }
-    Ok(ReviewRow {
-        id,
-        branch,
-        path: path.display().to_string(),
-        base_ref: head,
-    })
+    crate::worktree::create_prompt(repo, "task", "", false, &[])
 }
 
 pub fn list(repo: &Path) -> Result<Vec<ReviewRow>, String> {
     let repo = require_git_root(repo)?;
+    let mut rows = legacy_rows(&repo)?;
+    for row in crate::worktree::rows_for(&repo) {
+        if !rows.iter().any(|item| item.id == row.id) {
+            rows.push(row);
+        }
+    }
+    rows.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(rows)
+}
+
+pub(crate) fn legacy_count(repo: &Path) -> usize {
+    legacy_rows(repo).map(|rows| rows.len()).unwrap_or(0)
+}
+
+fn legacy_rows(repo: &Path) -> Result<Vec<ReviewRow>, String> {
     let dir = repo.join(".mancer").join("worktrees");
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -103,21 +89,23 @@ pub fn list(repo: &Path) -> Result<Vec<ReviewRow>, String> {
             branch: format!("mancer/{id}"),
             path: entry.path().display().to_string(),
             base_ref: read_base(&repo, &id),
+            repos: Vec::new(),
+            pr_url: String::new(),
             id,
         });
     }
-    rows.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(rows)
 }
 
 pub fn diff(repo: &Path, id: &str) -> Result<String, String> {
     let repo = require_git_root(repo)?;
-    let branch = branch_of(id)?;
+    let branch = branch_name(&repo, id)?;
     let path = tree_path(&repo, id)?;
     if !path.join(".git").exists() {
         return Err("worktree is missing".to_string());
     }
-    let recorded = read_base(&repo, id);
+    let recorded =
+        crate::worktree::registered_base(&repo, id).unwrap_or_else(|| read_base(&repo, id));
     let base = if recorded.is_empty() {
         "HEAD".to_string()
     } else {
@@ -142,33 +130,17 @@ pub fn diff(repo: &Path, id: &str) -> Result<String, String> {
 }
 
 pub fn accept(repo: &Path, id: &str) -> Result<(), String> {
-    let repo = require_git_root(repo)?;
-    let branch = branch_of(id)?;
-    commit_worktree_tree(&repo, id)?;
-    let _ = tree_path(&repo, id)?;
-    let status = host_git(&repo)
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "merge",
-            "--no-ff",
-            "--no-edit",
-            &branch,
-        ])
-        .status()
-        .map_err(|_| "git merge failed".to_string())?;
-    if !status.success() {
-        return Err("git merge failed".to_string());
-    }
-    remove_tree(&repo, id)
+    crate::worktree::open_pr(repo, id).map(|_| ())
 }
 
 pub fn toss(repo: &Path, id: &str) -> Result<(), String> {
     let repo = require_git_root(repo)?;
-    let _ = branch_of(id)?;
+    let _ = branch_name(&repo, id)?;
     let _ = tree_path(&repo, id)?;
     archive_refs(&repo, id)?;
-    remove_tree(&repo, id)
+    remove_tree(&repo, id)?;
+    crate::worktree::forget(&repo, id);
+    Ok(())
 }
 
 /// Put a tossed worktree back on disk at its archive ref.
@@ -213,52 +185,38 @@ pub(crate) fn mount(repo: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub(crate) struct FreshCheckout {
-    pub folder: PathBuf,
-    pub review_id: String,
-    pub repo: Option<PathBuf>,
-    pub created: bool,
-}
+pub(crate) use crate::worktree::FreshCheckout;
 
-/// A new thread on a git root gets a worktree. A resume keeps the folder it was given.
+/// A new thread stays in the project folder unless the workspace asks for a tree.
 pub(crate) fn folder_for_thread(
     thread_id: Option<&str>,
     folder: &Path,
 ) -> Result<FreshCheckout, String> {
-    if thread_id.is_some_and(|id| !id.is_empty()) {
-        return Ok(FreshCheckout {
-            folder: folder.to_path_buf(),
-            review_id: String::new(),
-            repo: None,
-            created: false,
-        });
-    }
-    if let Some(id) = worktree_id(folder) {
-        return Ok(FreshCheckout {
-            folder: folder.to_path_buf(),
-            review_id: id,
-            repo: repo_of_worktree(folder),
-            created: false,
-        });
-    }
-    match open(folder) {
-        Ok(row) => Ok(FreshCheckout {
-            folder: PathBuf::from(row.path),
-            review_id: row.id,
-            repo: Some(folder.to_path_buf()),
-            created: true,
-        }),
-        Err(error) if error == "workspace is not a git root" => Ok(FreshCheckout {
-            folder: folder.to_path_buf(),
-            review_id: String::new(),
-            repo: None,
-            created: false,
-        }),
-        Err(error) => Err(error),
+    folder_for_thread_plan(thread_id, folder, None)
+}
+
+pub(crate) fn folder_for_thread_plan(
+    thread_id: Option<&str>,
+    folder: &Path,
+    workspace: Option<&mancer_protocol::WorkspacePlan>,
+) -> Result<FreshCheckout, String> {
+    match crate::worktree::prepare(thread_id, folder, workspace) {
+        Err(error)
+            if error == "workspace is not a git root" || error == "no repository is selected" =>
+        {
+            Ok(FreshCheckout {
+                folder: folder.to_path_buf(),
+                review_id: String::new(),
+                repo: None,
+                created: false,
+                pending: None,
+            })
+        }
+        other => other,
     }
 }
 
-pub(crate) fn worktree_id(path: &Path) -> Option<String> {
+pub(crate) fn legacy_id(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let parent = path.parent()?;
     if parent.file_name()? != "worktrees" {
@@ -271,6 +229,10 @@ pub(crate) fn worktree_id(path: &Path) -> Option<String> {
     safe_id(name).then(|| name.to_string())
 }
 
+pub(crate) fn worktree_id(path: &Path) -> Option<String> {
+    legacy_id(path).or_else(|| crate::worktree::id_for_path(path))
+}
+
 pub(crate) fn safe_review_id(id: &str) -> bool {
     safe_id(id)
 }
@@ -280,10 +242,9 @@ pub(crate) fn repo_of_worktree(path: &Path) -> Option<PathBuf> {
     let dot = worktrees.parent()?;
     let repo = dot.parent()?;
     if worktrees.file_name()? == "worktrees" && dot.file_name()? == ".mancer" {
-        Some(repo.to_path_buf())
-    } else {
-        None
+        return Some(repo.to_path_buf());
     }
+    crate::worktree::repo_of_path(path)
 }
 
 pub(crate) fn abandon(repo: &Path, id: &str) -> Result<(), String> {
@@ -291,48 +252,10 @@ pub(crate) fn abandon(repo: &Path, id: &str) -> Result<(), String> {
     remove_tree(&repo, id)
 }
 
-fn commit_worktree_tree(repo: &Path, id: &str) -> Result<(), String> {
-    let path = tree_path(repo, id)?;
-    let status = git_text(&path, &["status", "--porcelain"])?;
-    if status.is_empty() {
-        return Ok(());
-    }
-    let added = host_git(&path)
-        .args(["add", "-A"])
-        .status()
-        .map_err(|_| "git add failed".to_string())?;
-    if !added.success() {
-        return Err("git add failed".to_string());
-    }
-    let cached = git_text(&path, &["diff", "--cached", "--name-only"])?;
-    if cached.is_empty() {
-        return Ok(());
-    }
-    let committed = host_git(&path)
-        .args([
-            "-c",
-            "user.name=mancer",
-            "-c",
-            "user.email=mancer@localhost",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            "mancer: review",
-        ])
-        .status()
-        .map_err(|_| "git commit failed".to_string())?;
-    if committed.success() {
-        Ok(())
-    } else {
-        Err("git commit failed".to_string())
-    }
-}
-
 fn archive_refs(repo: &Path, id: &str) -> Result<(), String> {
     let log_ref = format!("refs/mancer/log/{id}");
     let archive = format!("refs/mancer/archive/{id}");
-    let branch = format!("mancer/{id}");
+    let branch = branch_name(repo, id).unwrap_or_else(|_| format!("mancer/{id}"));
     if let Some(sha) = ref_sha(repo, &log_ref) {
         update_ref(repo, &archive, &sha)?;
     } else if let Some(sha) = ref_sha(repo, &branch) {
@@ -366,7 +289,7 @@ fn update_ref(repo: &Path, reference: &str, sha: &str) -> Result<(), String> {
 }
 
 fn remove_tree(repo: &Path, id: &str) -> Result<(), String> {
-    let branch = branch_of(id)?;
+    let branch = branch_name(repo, id)?;
     let path = tree_path(repo, id)?;
     let status = host_git(repo)
         .args(["worktree", "remove", "--force"])
@@ -412,6 +335,11 @@ fn tree_path(repo: &Path, id: &str) -> Result<PathBuf, String> {
     if !safe_id(id) {
         return Err("unknown review".to_string());
     }
+    if let Some(path) = crate::worktree::registered_path(repo, id) {
+        if path.join(".git").exists() {
+            return Ok(path);
+        }
+    }
     let path = repo.join(".mancer").join("worktrees").join(id);
     let path = path
         .canonicalize()
@@ -425,6 +353,13 @@ fn tree_path(repo: &Path, id: &str) -> Result<PathBuf, String> {
         return Err("worktree is missing".to_string());
     }
     Ok(path)
+}
+
+fn branch_name(repo: &Path, id: &str) -> Result<String, String> {
+    if let Some(branch) = crate::worktree::registered_branch(repo, id) {
+        return Ok(branch);
+    }
+    branch_of(id)
 }
 
 fn branch_of(id: &str) -> Result<String, String> {
@@ -462,24 +397,6 @@ fn read_base(repo: &Path, id: &str) -> String {
     .to_string()
 }
 
-fn write_base(repo: &Path, id: &str, sha: &str) -> Result<(), String> {
-    fs::write(
-        repo.join(".mancer")
-            .join("worktrees")
-            .join(format!("{id}.base")),
-        sha,
-    )
-    .map_err(|_| "worktree base cannot be saved".to_string())
-}
-
-fn head_sha(repo: &Path) -> Result<String, String> {
-    let text = git_text(repo, &["rev-parse", "HEAD"])?;
-    if text.is_empty() {
-        return Err("git could not read HEAD".to_string());
-    }
-    Ok(text)
-}
-
 fn git_text(repo: &Path, args: &[&str]) -> Result<String, String> {
     let output = host_git(repo)
         .args(args)
@@ -502,22 +419,9 @@ fn host_git(repo: &Path) -> Command {
     command
 }
 
-fn unique_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let tick = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{tick:x}{n:x}")
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{MAX_REVIEWS, accept, diff, list, open, run, toss};
+    use super::{accept, diff, list, open, run, toss};
 
     fn git(dir: &std::path::Path, args: &[&str]) -> Result<(), String> {
         let status = std::process::Command::new("git")
@@ -534,6 +438,7 @@ mod tests {
     }
 
     fn repo(branch: &str) -> Result<std::path::PathBuf, String> {
+        crate::worktree::isolate();
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root =
@@ -571,10 +476,7 @@ mod tests {
         let root = repo("dev")?;
         let row = open(&root)?;
         let listed = list(&root)?;
-        if listed.len() != 1
-            || listed[0].id != row.id
-            || listed[0].branch != format!("mancer/{}", row.id)
-        {
+        if listed.len() != 1 || listed[0].id != row.id || !listed[0].branch.starts_with("mancer/") {
             return Err("list did not return the opened tree".to_string());
         }
         if listed[0].base_ref.is_empty() {
@@ -594,18 +496,20 @@ mod tests {
     }
 
     #[test]
-    fn accept_merges_into_main_and_removes_the_tree() -> Result<(), String> {
+    fn accept_does_not_merge_without_origin() -> Result<(), String> {
         let root = repo("main")?;
         let row = open(&root)?;
         commit_file(std::path::Path::new(&row.path), "note.txt", "hello")?;
-        accept(&root, &row.id)?;
-        let note =
-            std::fs::read_to_string(root.join("note.txt")).map_err(|error| error.to_string())?;
-        if note != "hello" {
-            return Err(note);
+        match accept(&root, &row.id) {
+            Err(error) if error == "origin is missing" => {}
+            Err(error) => return Err(error),
+            Ok(()) => return Err("accept merged without origin".to_string()),
         }
-        if !list(&root)?.is_empty() || std::path::Path::new(&row.path).exists() {
-            return Err("the tree is still present".to_string());
+        if root.join("note.txt").exists() {
+            return Err("accept wrote the note onto main".to_string());
+        }
+        if !std::path::Path::new(&row.path).exists() {
+            return Err("accept removed the tree".to_string());
         }
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
@@ -645,21 +549,10 @@ mod tests {
     }
 
     #[test]
-    fn open_stops_at_the_review_cap() -> Result<(), String> {
-        let root = repo("main")?;
-        for _ in 0..MAX_REVIEWS {
-            open(&root)?;
+    fn the_safety_ceiling_is_128() {
+        if crate::worktree::SAFETY_CEILING != 128 {
+            panic!("{}", crate::worktree::SAFETY_CEILING);
         }
-        match open(&root) {
-            Err(error) if error == "too many open reviews" => {}
-            Err(error) => return Err(error),
-            Ok(_) => return Err("the cap allowed another tree".to_string()),
-        }
-        if list(&root)?.len() != MAX_REVIEWS {
-            return Err("the cap removed a tree".to_string());
-        }
-        let _ = std::fs::remove_dir_all(&root);
-        Ok(())
     }
 
     #[test]
@@ -677,14 +570,10 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_git_thread_gets_a_worktree() -> Result<(), String> {
+    fn a_fresh_git_thread_stays_in_the_project_folder() -> Result<(), String> {
         let root = repo("main")?;
         let fresh = super::folder_for_thread(None, &root)?;
-        let expected = root
-            .join(".mancer")
-            .join("worktrees")
-            .join(&fresh.review_id);
-        if fresh.review_id.is_empty() || fresh.folder != expected {
+        if fresh.folder != root || !fresh.review_id.is_empty() || fresh.created {
             return Err(fresh.folder.display().to_string());
         }
         let _ = std::fs::remove_dir_all(&root);

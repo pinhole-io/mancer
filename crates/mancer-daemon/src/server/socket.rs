@@ -118,6 +118,9 @@ async fn listen(
             return Err(error.into());
         }
     };
+    if let Ok(config) = lua.worktrees() {
+        crate::worktree::set_settings(config);
+    }
     let loaded = match lua.agents() {
         Ok(agents) => agents,
         Err(error) => {
@@ -307,6 +310,39 @@ async fn listen(
         features,
     };
 
+    let cleanup_hub = Arc::clone(&hub);
+    let cleanup_lua = Arc::clone(&lua);
+    let cleanup_cancel = cancel.clone();
+    let cleanup = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                () = cleanup_cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    if let Ok(config) = cleanup_lua.worktrees() {
+                        crate::worktree::set_settings(config);
+                    }
+                    let hub = Arc::clone(&cleanup_hub);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::worktree::cleanup_quiet(|key| {
+                            let Some((agent, thread_id)) = key.split_once('/') else {
+                                return false;
+                            };
+                            hub.is_source_busy(&mancer_protocol::TurnSource::Agent {
+                                agent: agent.to_string(),
+                                thread_id: thread_id.to_string(),
+                            })
+                        })
+                    })
+                    .await;
+                }
+            }
+        }
+    });
+
     let ticker_parts = shared.clone();
     let ticker_cancel = cancel.clone();
     let ticker = tokio::spawn(async move {
@@ -330,6 +366,7 @@ async fn listen(
     stop.store(true, Ordering::Relaxed);
     cancel.cancel();
     let _ = ticker.await;
+    let _ = cleanup.await;
     let _ = mcp_task.await;
     terminals.shutdown_all();
     let _ = std::fs::remove_file(&mcp_path);

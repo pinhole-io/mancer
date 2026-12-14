@@ -199,6 +199,7 @@ mod tests {
     }
 
     fn repo() -> Result<PathBuf, String> {
+        crate::worktree::isolate();
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root =
@@ -268,13 +269,7 @@ mod tests {
             return Err(listed);
         }
         let branch = git_text(&tree, &["rev-parse", "HEAD"])?;
-        let base = std::fs::read_to_string(
-            root.join(".mancer")
-                .join("worktrees")
-                .join(format!("{}.base", row.id)),
-        )
-        .map_err(|error| error.to_string())?;
-        if branch.trim() != base.trim() {
+        if branch.trim() != row.base_ref.trim() {
             return Err("the branch moved".to_string());
         }
         let _ = std::fs::remove_dir_all(&root);
@@ -354,24 +349,22 @@ mod tests {
     }
 
     #[test]
-    fn accept_adds_one_commit_and_skips_the_checkpoint_chain() -> Result<(), String> {
+    fn accept_leaves_the_checkpoint_off_the_branch() -> Result<(), String> {
         let root = repo()?;
         let row = review::open(&root)?;
         let tree = PathBuf::from(&row.path);
         std::fs::write(tree.join("note.txt"), "hello").map_err(|error| error.to_string())?;
         let captured = capture(&tree, &row.id, "cursor")?.ok_or("checkpoint")?;
-        accept(&root, &row.id)?;
-        let note =
-            std::fs::read_to_string(root.join("note.txt")).map_err(|error| error.to_string())?;
-        if note != "hello" {
-            return Err(note);
+        match accept(&root, &row.id) {
+            Err(error) if error == "origin is missing" => {}
+            Err(error) => return Err(error),
+            Ok(()) => return Err("accept merged without origin".to_string()),
+        }
+        if root.join("note.txt").exists() {
+            return Err("accept wrote the note onto main".to_string());
         }
         let subjects = git_text(&root, &["log", "--format=%s"])?;
-        let reviews = subjects
-            .lines()
-            .filter(|line| *line == "mancer: review")
-            .count();
-        if subjects.contains("mancer checkpoint") || reviews != 1 {
+        if subjects.contains("mancer checkpoint") || subjects.contains("mancer: review") {
             return Err(subjects);
         }
         let _ = captured;
@@ -402,6 +395,55 @@ mod tests {
         let live = state.path().join("logs").join("harn").join("t1.jsonl");
         if !moved.is_file() || live.exists() {
             return Err("the thread log was not archived".to_string());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_worktree_path_still_rewinds() -> Result<(), String> {
+        let root = repo()?;
+        let tree = root.join(".mancer").join("worktrees").join("legacy01");
+        std::fs::create_dir_all(tree.parent().unwrap()).map_err(|error| error.to_string())?;
+        git_ok(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "mancer/legacy01",
+                tree.to_str().unwrap_or("."),
+                "HEAD",
+            ],
+        )?;
+        let state = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let threads = roster(state.path());
+        save_thread(&threads, &tree, "legacy01");
+        let log = crate::agents::logs(&threads);
+        std::fs::write(tree.join("a.txt"), "a").map_err(|error| error.to_string())?;
+        let first = capture(&tree, "legacy01", "harn")?.ok_or("first")?;
+        thread_ops::record_capture(&log, "harn", "t1", &first)?;
+        let first_seq = log
+            .tail("harn", "t1", 20)?
+            .records
+            .iter()
+            .map(|record| record.seq)
+            .max()
+            .ok_or_else(|| "missing seq".to_string())?;
+        std::fs::write(tree.join("b.txt"), "b").map_err(|error| error.to_string())?;
+        let second = capture(&tree, "legacy01", "harn")?.ok_or("second")?;
+        thread_ops::record_capture(&log, "harn", "t1", &second)?;
+        thread_ops::run(
+            &threads,
+            false,
+            ThreadOp::Rewind {
+                agent: "harn".to_string(),
+                id: "t1".to_string(),
+                seq: first_seq,
+            },
+        )?;
+        if tree.join("b.txt").exists() || !tree.join("a.txt").is_file() {
+            return Err("rewind left the later file".to_string());
         }
         let _ = std::fs::remove_dir_all(&root);
         Ok(())

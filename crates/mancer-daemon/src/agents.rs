@@ -665,6 +665,36 @@ pub(crate) fn store_thread(
     Ok(())
 }
 
+pub(crate) fn retarget_folder(
+    roster: &Mutex<Roster>,
+    name: &str,
+    id: &str,
+    folder: &Path,
+    review_id: &str,
+) {
+    let mut roster = lock(roster);
+    let snap = {
+        let Some(entry) = roster
+            .entries
+            .iter_mut()
+            .find(|entry| entry.spec.name == name)
+        else {
+            return;
+        };
+        let Some(live) = entry.threads.iter_mut().find(|live| live.id == id) else {
+            return;
+        };
+        live.folder = folder.display().to_string();
+        if !review_id.is_empty() {
+            live.review_id = review_id.to_string();
+        }
+        Some(stored_from(name, live))
+    };
+    if let Some(snap) = snap {
+        roster.index.upsert(snap);
+    }
+}
+
 /// Stores one finished ACP turn on the live thread.
 ///
 /// The next resume reads these lines. Harn threads load their own transcript.

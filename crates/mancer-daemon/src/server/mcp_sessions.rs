@@ -70,9 +70,15 @@ impl SessionDesk for McpSessions {
     ) -> BoxDeskFuture<'_, Result<serde_json::Value, String>> {
         Box::pin(async move {
             wait_boot_async(&self.roster).await;
-            let (name, thread_id, folder_path, mut value) =
-                open_agent_thread_async(&self.roster, &self.hub.project, None, id.as_deref(), None)
-                    .await?;
+            let (name, thread_id, folder_path, mut value) = open_agent_thread_async(
+                &self.roster,
+                &self.hub.project,
+                None,
+                id.as_deref(),
+                None,
+                None,
+            )
+            .await?;
             let seq = self.hub.begin_open();
             crate::titles::apply_async(&self.hub.titles, &name, &thread_id, &mut value).await;
             self.hub.finish_open(seq, name, thread_id, folder_path);
@@ -146,9 +152,12 @@ async fn run_mcp_prompt(
     let mut review = None;
     let base_folder = if fresh && worktree && targeted.is_none() {
         let project = desk.hub.project.clone();
-        let row = tokio::task::spawn_blocking(move || crate::review::open(&project))
-            .await
-            .map_err(|_| "the review call stopped".to_string())??;
+        let prompt = text.to_string();
+        let row = tokio::task::spawn_blocking(move || {
+            crate::worktree::create_prompt(&project, &prompt, "", false, &[])
+        })
+        .await
+        .map_err(|_| "the review call stopped".to_string())??;
         desk.hub
             .send_event(ServerNotice::Review { id: row.id.clone() });
         let path = PathBuf::from(&row.path);
@@ -175,6 +184,11 @@ async fn run_mcp_prompt(
             &base_folder,
             &[],
         )?;
+        if let Some(row) = review.as_ref().and_then(|value| value.get("id"))
+            && let Some(id) = row.as_str()
+        {
+            crate::worktree::remember_thread(id, &agent, &thread);
+        }
         (agent, thread, brain, base_folder)
     } else {
         let open_thread = desk.hub.open_thread();

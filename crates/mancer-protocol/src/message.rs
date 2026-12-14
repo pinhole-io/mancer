@@ -30,6 +30,8 @@ pub const METHOD_REVIEW_LIST: &str = "review/list";
 pub const METHOD_REVIEW_DIFF: &str = "review/diff";
 pub const METHOD_REVIEW_ACCEPT: &str = "review/accept";
 pub const METHOD_REVIEW_TOSS: &str = "review/toss";
+pub const METHOD_WORKTREE_GET: &str = "worktree/get";
+pub const METHOD_WORKTREE_CLEANUP: &str = "worktree/cleanup";
 pub const METHOD_JOB_LIST: &str = "job/list";
 pub const METHOD_JOB_RUN: &str = "job/run";
 pub const METHOD_JOB_PAUSE: &str = "job/pause";
@@ -768,6 +770,103 @@ pub struct ReviewRow {
     pub branch: String,
     pub path: String,
     pub base_ref: String,
+    #[serde(default)]
+    pub repos: Vec<String>,
+    #[serde(default)]
+    pub pr_url: String,
+}
+
+/// How a new thread uses the project folder.
+///
+/// `prompt` is the first message when the client already has it.
+/// The daemon names a `branch` mode tree from that text before the agent starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePlan {
+    pub mode: String,
+    #[serde(default)]
+    pub base: String,
+    #[serde(default)]
+    pub start_from_origin: bool,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub repos: Vec<String>,
+    #[serde(default)]
+    pub prompt: String,
+}
+
+fn default_worktree_prefix() -> String {
+    "mancer".to_string()
+}
+
+fn default_worktree_submodules() -> String {
+    "init".to_string()
+}
+
+fn default_keep_dirty() -> bool {
+    true
+}
+
+/// Worktree policy from `mancer.worktrees`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeConfig {
+    #[serde(default = "default_worktree_mode")]
+    pub default_mode: String,
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default = "default_worktree_prefix")]
+    pub prefix: String,
+    #[serde(default)]
+    pub on_create: Vec<String>,
+    #[serde(default)]
+    pub allow_project_scripts: bool,
+    #[serde(default = "default_worktree_submodules")]
+    pub submodules: String,
+    #[serde(default)]
+    pub delete_with_thread: bool,
+    #[serde(default)]
+    pub delete_merged: bool,
+    #[serde(default)]
+    pub idle_days: u32,
+    #[serde(default)]
+    pub settle_days: u32,
+    #[serde(default)]
+    pub delete_unchanged: bool,
+    #[serde(default = "default_keep_dirty")]
+    pub keep_dirty: bool,
+}
+
+fn default_worktree_mode() -> String {
+    "folder".to_string()
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            default_mode: default_worktree_mode(),
+            dir: String::new(),
+            prefix: default_worktree_prefix(),
+            on_create: Vec::new(),
+            allow_project_scripts: false,
+            submodules: default_worktree_submodules(),
+            delete_with_thread: false,
+            delete_merged: false,
+            idle_days: 0,
+            settle_days: 0,
+            delete_unchanged: false,
+            keep_dirty: true,
+        }
+    }
+}
+
+impl WorktreeConfig {
+    pub fn cleanup_enabled(&self) -> bool {
+        self.delete_with_thread
+            || self.delete_merged
+            || self.idle_days > 0
+            || self.settle_days > 0
+            || self.delete_unchanged
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

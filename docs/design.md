@@ -242,12 +242,17 @@ mancer.permissions.for_source("schedule", { unanswered = "deny", timeout = "30m"
 
 ## Git, worktrees and review
 
-Every agent session automatically gets its own git worktree and branch, so parallel agents never step on each other.
+A new agent thread stays in the project folder. A worktree is created when the workspace mode asks for one, or when `mancer.worktrees` sets the default to `branch`.
 
-- **Review queue:** finished work lands as a diff you accept, edit, or toss, with a live preview from the worktree's own service instance.
-- **Promote:** merging after review cleans up the worktree, its branch, and its ephemeral services.
-- **Stale cleanup:** abandoned worktrees are pruned automatically.
-- **Investigations and maintenance** (crash fixes, dependency bumps) also run in worktrees, so nothing reaches running code without review.
+**Warning:** **Open pull request** pushes the branch to `origin` and runs `gh pr create`. It does not merge into the checked-out branch. It does not delete the tree. **Toss** still deletes the tree and the branch.
+
+- **Workspace:** a new agent thread opens a dialog. The user chooses the folder, then where the thread works: in that folder, on a new branch, or on an existing branch. A new branch starts from the current checkout, or from the remote tip. An existing branch must not be checked out in the project folder. A new thread can attach to an open review tree.
+- **Location:** new trees live under `~/.mancer/worktrees`. The registry `~/.mancer/worktrees.json` is the identity of a tree. An old tree at `<repo>/.mancer/worktrees/<id>` still works.
+- **Share:** more than one thread can use the same tree.
+- **Setup:** `on_create` is an argv. It runs in the new tree. A project file `<repo>/.mancer/worktree.lua` can set `prefix` and `on_create`. The project command runs only when `allow_project_scripts` is true.
+- **Hooks:** `git worktree add` runs checkout hooks. Daemon commits keep hooks off.
+- **Cleanup:** the daemon can delete a tree when the last thread is gone, when the pull request merges, after idle days, after settle days, or when the branch has no commits past the base. A dirty tree stays when `keep_dirty` is true. A running turn is never removed. The safety ceiling is 128 open trees.
+- **Multi-repo:** a layout directory holds one linked worktree per selected repo. Files outside those repos are symlinks into the layout.
 
 ## Connections and MCP
 

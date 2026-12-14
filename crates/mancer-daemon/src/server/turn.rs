@@ -224,6 +224,9 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
             hub.send_event(crate::server::lua_config_event(vec![message]));
         }
         Ok(Reload::Applied) => {
+            if let Ok(config) = lua.worktrees() {
+                crate::worktree::set_settings(config);
+            }
             if let Ok(issues) = lua.config_issues() {
                 hub.send_event(crate::server::lua_config_event(issues));
             }

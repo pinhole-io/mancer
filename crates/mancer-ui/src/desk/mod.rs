@@ -151,6 +151,14 @@ struct TakeoverState {
     ws_url: Option<String>,
 }
 
+enum ThreadStart {
+    Choice {
+        choice: NewChatChoice,
+        retire: Option<TurnSource>,
+    },
+    Draft(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NewChatChoice {
     Chief,
@@ -412,6 +420,16 @@ pub(super) struct Desk {
     phase: u8,
     section: Section,
     features: FeatureFlags,
+    thread_start: Option<ThreadStart>,
+    workspace_error: String,
+    /// `folder`, `branch`, or `checkout`.
+    workspace_mode: String,
+    workspace_remote: bool,
+    workspace_branch: String,
+    workspace_repos: Vec<String>,
+    workspace_touched: bool,
+    worktree_config: Option<mancer_protocol::WorktreeConfig>,
+    worktree_notice: String,
     pane: Pane,
     code_open: bool,
     terminal_open: bool,

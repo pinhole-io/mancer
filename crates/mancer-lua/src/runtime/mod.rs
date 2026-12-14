@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use mlua::{Function, Lua, LuaOptions, StdLib, Table, Value, VmState};
 use tokio::sync::oneshot;
 
-use mancer_protocol::{Decision, ToolKind};
+use mancer_protocol::{Decision, ToolKind, WorktreeConfig};
 use mancer_schedule::Spec as JobSpec;
 use mancer_services::Spec;
 
@@ -442,6 +442,20 @@ impl Runtime {
         }
     }
 
+    pub fn worktrees(&self) -> Result<WorktreeConfig, LuaError> {
+        match self.call(JobKind::Worktrees)? {
+            JobReply::Worktrees(config) => Ok(config),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
+    pub async fn worktrees_async(&self) -> Result<WorktreeConfig, LuaError> {
+        match self.call_async(JobKind::Worktrees).await? {
+            JobReply::Worktrees(config) => Ok(config),
+            _ => Err(LuaError::Message("unexpected lua reply".to_string())),
+        }
+    }
+
     pub fn prepare_prompt(
         &self,
         session: &str,
@@ -775,6 +789,7 @@ enum JobKind {
     Turn(TurnEnd),
     Decide(DecideQuery),
     Agents,
+    Worktrees,
     Wait(WaitScope),
     Jobs,
     Fire {
@@ -793,6 +808,7 @@ enum JobReply {
     Reload(Reload),
     Services(Vec<Spec>),
     Agents(Vec<AgentSpec>),
+    Worktrees(WorktreeConfig),
     Prompt(PromptEffect),
     Update(UpdateEffect),
     Decide(Outcome),
@@ -851,6 +867,7 @@ struct Loaded {
     chief: ChiefSpec,
     bots: Vec<BotSpec>,
     budgets: HookBudget,
+    worktrees: WorktreeConfig,
     files: Vec<(PathBuf, String)>,
     issues: Vec<String>,
     valid_paths: BTreeSet<PathBuf>,
@@ -910,6 +927,7 @@ impl Engine {
                 Ok(JobReply::Fire(report))
             }
             JobKind::Agents => Ok(JobReply::Agents(self.loaded.agents.clone())),
+            JobKind::Worktrees => Ok(JobReply::Worktrees(self.loaded.worktrees.clone())),
             JobKind::Prompt { scope, text } => {
                 Ok(JobReply::Prompt(self.loaded.prepare(&scope, &text)?))
             }
@@ -1027,6 +1045,7 @@ struct LoadSlots {
     chief: Arc<Mutex<ChiefSpec>>,
     bots: Arc<Mutex<Vec<BotSpec>>>,
     budgets: Arc<Mutex<HookBudget>>,
+    worktrees: Arc<Mutex<WorktreeConfig>>,
 }
 
 struct SlotSnap {
@@ -1037,6 +1056,7 @@ struct SlotSnap {
     chief: ChiefSpec,
     bots: Vec<BotSpec>,
     budgets: HookBudget,
+    worktrees: WorktreeConfig,
     job_names: Vec<String>,
 }
 
@@ -1077,6 +1097,11 @@ impl LoadSlots {
                 .budgets
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner()),
+            worktrees: self
+                .worktrees
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone(),
             job_names: job_names(lua)?,
         })
     }
@@ -1110,6 +1135,10 @@ impl LoadSlots {
             .budgets
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = snap.budgets;
+        *self
+            .worktrees
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = snap.worktrees.clone();
         let funcs: Table = lua
             .named_registry_value("mancer_job_fns")
             .map_err(lua_message)?;
@@ -1211,6 +1240,7 @@ impl Loaded {
             chief: Arc::new(Mutex::new(ChiefSpec::default())),
             bots: Arc::new(Mutex::new(Vec::new())),
             budgets: Arc::new(Mutex::new(HookBudget::default())),
+            worktrees: Arc::new(Mutex::new(WorktreeConfig::default())),
         };
         host::install_host(
             &lua,
@@ -1224,6 +1254,7 @@ impl Loaded {
                 chief: Arc::clone(&slots.chief),
                 bots: Arc::clone(&slots.bots),
                 budgets: Arc::clone(&slots.budgets),
+                worktrees: Arc::clone(&slots.worktrees),
                 kv_path: config_dir.map(|dir| dir.join("lua_kv.json")),
             },
             Arc::clone(&budget),
@@ -1372,6 +1403,11 @@ impl Loaded {
             .budgets
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let worktrees = slots
+            .worktrees
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
         Ok(Self {
             lua,
             budget,
@@ -1383,6 +1419,7 @@ impl Loaded {
             chief,
             bots,
             budgets,
+            worktrees,
             files,
             issues: ledger.issues,
             valid_paths: ledger.valid_paths,

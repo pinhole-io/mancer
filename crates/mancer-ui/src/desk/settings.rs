@@ -38,6 +38,7 @@ pub(crate) enum Section {
     Models,
     Agents,
     Bots,
+    Worktrees,
     Style,
 }
 
@@ -74,6 +75,7 @@ const NAV: &[(&str, Section)] = &[
     ("Models", Section::Models),
     ("Agents", Section::Agents),
     ("Bots", Section::Bots),
+    ("Worktrees", Section::Worktrees),
 ];
 
 /// The settings page. A sidebar lists Appearance, Editor, Features, Models, Agents, and Bots.
@@ -152,6 +154,9 @@ fn nav_row(
             if page == Section::Models && desk.bot_builder.models.is_empty() {
                 desk.request_bot_catalog();
             }
+            if page == Section::Worktrees {
+                desk.link.worktree_get();
+            }
             cx.notify();
         }))
         .child(label)
@@ -174,8 +179,84 @@ fn page(desk: &mut Desk, cx: &mut Context<Desk>, section: Section, fonts: &[Stri
             agents(cx, &desk.drafts, &names, from_cli, &error).into_any_element()
         }
         Section::Bots => bot_builder::view(cx, &desk.bots, &desk.bot_builder).into_any_element(),
+        Section::Worktrees => worktrees_page(desk, cx).into_any_element(),
         Section::Style => style_page(cx, desk.guide.as_ref()).into_any_element(),
     }
+}
+
+fn worktrees_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
+    let config = desk.worktree_config.clone().unwrap_or_default();
+    let on = |flag: bool| {
+        if flag {
+            "on".to_string()
+        } else {
+            "off".to_string()
+        }
+    };
+    let rows = [
+        ("Default", config.default_mode),
+        (
+            "Directory",
+            if config.dir.is_empty() {
+                "~/.mancer/worktrees".to_string()
+            } else {
+                config.dir
+            },
+        ),
+        ("Prefix", config.prefix),
+        ("Submodules", config.submodules),
+        ("Project scripts", on(config.allow_project_scripts)),
+        ("Delete with the last thread", on(config.delete_with_thread)),
+        ("Delete after merge", on(config.delete_merged)),
+        ("Idle days", config.idle_days.to_string()),
+        ("Settle days", config.settle_days.to_string()),
+        ("Delete unchanged", on(config.delete_unchanged)),
+        ("Keep dirty trees", on(config.keep_dirty)),
+    ];
+    let mut column = div()
+        .id("settings-worktrees")
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_y_scroll()
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_2();
+    column = column.child(
+        div()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child("These values come from config.lua."),
+    );
+    for (label, value) in rows {
+        column = column.child(
+            div()
+                .flex()
+                .gap_2()
+                .text_sm()
+                .child(div().w(px(220.)).child(label))
+                .child(value),
+        );
+    }
+    if !desk.worktree_notice.is_empty() {
+        column = column.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(desk.worktree_notice.clone()),
+        );
+    }
+    column.child(
+        button("worktree-delete-now")
+            .label("Delete now")
+            .small()
+            .outline()
+            .on_click(cx.listener(|desk, _, _, cx| {
+                desk.worktree_notice.clear();
+                desk.link.worktree_cleanup();
+                cx.notify();
+            })),
+    )
 }
 
 fn appearance(cx: &mut Context<Desk>, fonts: &[String]) -> impl gpui::IntoElement {

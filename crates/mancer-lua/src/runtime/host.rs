@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use mlua::{Function, HookTriggers, Lua, Table, UserData, UserDataFields, UserDataMethods, Value};
 
 use mancer_protocol::{
-    agent_name_from_program, valid_agent_name, valid_agent_word, valid_bot_id, valid_host_folder,
+    WorktreeConfig, agent_name_from_program, valid_agent_name, valid_agent_word, valid_bot_id,
+    valid_host_folder,
 };
 use mancer_schedule::Spec as JobSpec;
 use mancer_services::Spec;
@@ -30,6 +31,7 @@ pub(super) struct HostSlots {
     pub(super) chief: Arc<Mutex<ChiefSpec>>,
     pub(super) bots: Arc<Mutex<Vec<BotSpec>>>,
     pub(super) budgets: Arc<Mutex<HookBudget>>,
+    pub(super) worktrees: Arc<Mutex<WorktreeConfig>>,
     pub(super) kv_path: Option<PathBuf>,
 }
 
@@ -48,6 +50,7 @@ pub(super) fn install_host(
         chief: chief_slot,
         bots: bots_slot,
         budgets: budgets_slot,
+        worktrees: worktrees_slot,
         kv_path,
     } = slots;
     let hook_budget = Arc::clone(&budget);
@@ -94,6 +97,13 @@ pub(super) fn install_host(
         .set(
             "config",
             lua.create_function(move |_lua, spec: Table| store_config(&spec, &budgets_slot))
+                .map_err(lua_message)?,
+        )
+        .map_err(lua_message)?;
+    mancer
+        .set(
+            "worktrees",
+            lua.create_function(move |_lua, spec: Table| store_worktrees(&spec, &worktrees_slot))
                 .map_err(lua_message)?,
         )
         .map_err(lua_message)?;
@@ -406,6 +416,86 @@ fn store_permissions(
         .install(target.unwrap_or(ScopeTarget::Global), draft)
         .map_err(|error| mlua::Error::external(error.to_string()))?;
     Ok(())
+}
+
+fn store_worktrees(spec: &Table, slot: &Mutex<WorktreeConfig>) -> mlua::Result<()> {
+    let mut config = WorktreeConfig::default();
+    if let Some(mode) = spec.get::<Option<String>>("default")? {
+        if mode != "folder" && mode != "branch" {
+            return Err(mlua::Error::external(
+                "worktree default must be folder or branch",
+            ));
+        }
+        config.default_mode = mode;
+    }
+    if let Some(dir) = spec.get::<Option<String>>("dir")? {
+        if !dir.is_empty() {
+            let path = PathBuf::from(&dir);
+            if !path.is_absolute() || path.parent().is_none() || path == std::path::Path::new("/") {
+                return Err(mlua::Error::external(
+                    "the worktree location must be an absolute folder",
+                ));
+            }
+        }
+        config.dir = dir;
+    }
+    if let Some(prefix) = spec.get::<Option<String>>("prefix")? {
+        if !valid_worktree_prefix(&prefix) {
+            return Err(mlua::Error::external("invalid worktree prefix"));
+        }
+        config.prefix = prefix;
+    }
+    if let Some(list) = spec.get::<Option<Table>>("on_create")? {
+        let mut argv = Vec::new();
+        for value in list.sequence_values::<String>() {
+            let arg = value?;
+            if arg.is_empty() || arg.len() > 256 || arg.contains('\0') || argv.len() >= 16 {
+                return Err(mlua::Error::external("invalid on_create command"));
+            }
+            argv.push(arg);
+        }
+        config.on_create = argv;
+    }
+    if let Some(flag) = spec.get::<Option<bool>>("allow_project_scripts")? {
+        config.allow_project_scripts = flag;
+    }
+    if let Some(mode) = spec.get::<Option<String>>("submodules")? {
+        if mode != "init" && mode != "skip" {
+            return Err(mlua::Error::external(
+                "worktree submodules must be init or skip",
+            ));
+        }
+        config.submodules = mode;
+    }
+    if let Some(flag) = spec.get::<Option<bool>>("delete_with_thread")? {
+        config.delete_with_thread = flag;
+    }
+    if let Some(flag) = spec.get::<Option<bool>>("delete_merged")? {
+        config.delete_merged = flag;
+    }
+    if let Some(days) = spec.get::<Option<u32>>("idle_days")? {
+        config.idle_days = days.min(3650);
+    }
+    if let Some(days) = spec.get::<Option<u32>>("settle_days")? {
+        config.settle_days = days.min(3650);
+    }
+    if let Some(flag) = spec.get::<Option<bool>>("delete_unchanged")? {
+        config.delete_unchanged = flag;
+    }
+    if let Some(flag) = spec.get::<Option<bool>>("keep_dirty")? {
+        config.keep_dirty = flag;
+    }
+    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = config;
+    Ok(())
+}
+
+fn valid_worktree_prefix(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 40
+        && !text.starts_with('-')
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
 }
 
 fn store_config(spec: &Table, slot: &Mutex<HookBudget>) -> mlua::Result<()> {

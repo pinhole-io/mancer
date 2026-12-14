@@ -4,12 +4,16 @@ use std::collections::BTreeMap;
 
 use crate::control::{button, icon_button};
 use gpui::{
-    Anchor, Context, Div, Entity, Focusable as _, ScrollHandle, SharedString, div, prelude::*, px,
+    Anchor, App, Context, Div, Entity, Focusable as _, ScrollHandle, SharedString, Window, div,
+    prelude::*, px,
 };
 use gpui_kit::assets::IconName as AssetIcon;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::combobox::{Combobox, ComboboxState};
+use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{InputToken, Textarea, TextareaState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -56,7 +60,7 @@ pub(super) fn thread_actions(
                         menu =
                             menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                                 desk.update(cx, |desk, cx| {
-                                    desk.choose_new_chat(choice.clone());
+                                    desk.choose_new_chat(choice.clone(), window, cx);
                                     desk.composer.focus_handle(cx).focus(window, cx);
                                     cx.notify();
                                 });
@@ -199,8 +203,8 @@ pub(super) fn agent_start(
                 .w_full()
                 .when(marked, |btn| btn.primary())
                 .when(!marked, |btn| btn.outline())
-                .on_click(cx.listener(move |desk, _, _, cx| {
-                    desk.choose_new_chat(picked.clone());
+                .on_click(cx.listener(move |desk, _, window, cx| {
+                    desk.choose_new_chat(picked.clone(), window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 })),
@@ -792,6 +796,293 @@ pub(super) fn folder_label(path: &str) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or(path)
         .to_string()
+}
+
+pub(super) fn open_thread_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        let desk_body = desk.clone();
+        let desk_open = desk.clone();
+        let desk_close = desk.clone();
+        dialog
+            .w(px(480.))
+            .title("New thread")
+            .on_close(move |_, _, cx| {
+                desk_close.update(cx, |desk, cx| {
+                    desk.cancel_thread_start();
+                    cx.notify();
+                });
+            })
+            .content(move |content, _, cx| {
+                let body = desk_body.update(cx, |desk, cx| {
+                    thread_dialog_body(desk, cx).into_any_element()
+                });
+                content.child(body)
+            })
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().trigger(|button| button.label("Cancel").ghost()))
+                    .child(button("thread-open").label("Open").primary().on_click(
+                        move |_, window, cx| {
+                            desk_open.update(cx, |desk, cx| {
+                                desk.confirm_thread_open(window, cx);
+                                cx.notify();
+                            });
+                        },
+                    )),
+            )
+    });
+}
+
+fn thread_dialog_body(desk: &mut Desk, cx: &mut Context<Desk>) -> impl IntoElement {
+    let mode = desk.workspace_mode.clone();
+    let remote = desk.workspace_remote;
+    let selected_branch = desk.workspace_branch.clone();
+    let error = desk.workspace_error.clone();
+    let folder = desk.active_folder().map(str::to_owned);
+    let base = desk
+        .git
+        .status
+        .get("")
+        .map(|status| status.branch.clone())
+        .filter(|branch| !branch.is_empty())
+        .unwrap_or_else(|| "the current checkout".to_string());
+    let branches = desk
+        .git
+        .branches
+        .get("")
+        .map(|rows| {
+            rows.iter()
+                .filter(|branch| !branch.remote && !branch.current)
+                .map(|branch| branch.name.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let git_folder = !desk.git.repos.is_empty() || desk.git.status.contains_key("");
+    let repos: Vec<(String, String, bool)> = if desk.git.repos.len() < 2 {
+        Vec::new()
+    } else {
+        let explicit = !desk.workspace_repos.is_empty() || desk.git.repos.len() > 8;
+        desk.git
+            .repos
+            .iter()
+            .map(|repo| {
+                let on = if explicit {
+                    desk.workspace_repos.iter().any(|key| key == &repo.repo)
+                } else {
+                    true
+                };
+                let name = if repo.name.is_empty() {
+                    "root".to_string()
+                } else {
+                    repo.name.clone()
+                };
+                (repo.repo.clone(), name, on)
+            })
+            .collect()
+    };
+
+    let mut column = div()
+        .id("thread-workspace")
+        .w_full()
+        .max_h(px(480.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_2();
+    column = column.child(section_label("Folder", cx));
+    column = column.child(folder_row(cx, folder.as_deref()));
+    column = column.child(section_label("Where should the thread work?", cx));
+    column = column.child(choice_row(
+        cx,
+        "folder",
+        "In this folder",
+        "Edit the files that are already checked out.",
+        &mode,
+        true,
+    ));
+    column = column.child(choice_row(
+        cx,
+        "branch",
+        "On a new branch",
+        "Leave this folder unchanged. The thread gets its own copy and a new branch.",
+        &mode,
+        git_folder || folder.is_none(),
+    ));
+    column = column.child(choice_row(
+        cx,
+        "checkout",
+        "On an existing branch",
+        "The thread gets its own copy of a branch you already have.",
+        &mode,
+        git_folder || folder.is_none(),
+    ));
+    if folder.is_some() && !git_folder && !desk.git.error.is_empty() {
+        column = column.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("This folder is not a git repository. The thread stays in the folder."),
+        );
+    }
+    if mode == "branch" && git_folder {
+        column = column.child(
+            div()
+                .pl_2()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("The new branch starts from {base}.")),
+        );
+        column = column.child(
+            Checkbox::new("thread-remote")
+                .checked(remote)
+                .label("Use the latest version on the remote")
+                .cursor_pointer()
+                .on_click(cx.listener(|desk, _, _, cx| {
+                    desk.toggle_workspace_remote();
+                    cx.notify();
+                })),
+        );
+    }
+    if mode == "checkout" && git_folder {
+        if branches.is_empty() {
+            column = column.child(
+                div()
+                    .pl_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("This folder has no other branches."),
+            );
+        }
+        for name in branches {
+            let picked = name == selected_branch;
+            let choice = name.clone();
+            column = column.child(
+                button(SharedString::from(format!("thread-branch-{name}")))
+                    .label(name)
+                    .w_full()
+                    .xsmall()
+                    .when(picked, |btn| btn.primary())
+                    .when(!picked, |btn| btn.outline())
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.select_workspace_branch(choice.clone());
+                        cx.notify();
+                    })),
+            );
+        }
+    }
+    if !repos.is_empty() {
+        column = column.child(section_label("Repositories", cx));
+        column = column.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("The thread includes each selected repository."),
+        );
+        for (key, name, on) in repos {
+            let repo_key = key.clone();
+            column = column.child(
+                Checkbox::new(SharedString::from(format!("thread-repo-{key}")))
+                    .checked(on)
+                    .label(name)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.toggle_workspace_repo(repo_key.clone());
+                        cx.notify();
+                    })),
+            );
+        }
+    }
+    if !error.is_empty() {
+        column = column.child(Alert::error("thread-workspace-error", error));
+    }
+    column
+}
+
+fn section_label(text: &'static str, cx: &mut Context<Desk>) -> Div {
+    div()
+        .pt_1()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+}
+
+fn folder_row(cx: &mut Context<Desk>, folder: Option<&str>) -> Div {
+    let name = folder
+        .map(folder_label)
+        .unwrap_or_else(|| "No folder".to_string());
+    let path = folder.unwrap_or("Choose the folder this thread should use.");
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .child(div().text_sm().truncate().child(name))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate()
+                        .child(path.to_string()),
+                ),
+        )
+        .child(
+            button("thread-folder")
+                .label(if folder.is_some() { "Change" } else { "Choose" })
+                .xsmall()
+                .outline()
+                .flex_shrink_0()
+                .on_click(cx.listener(|desk, _, _, cx| {
+                    desk.pick_dialog_folder(cx);
+                })),
+        )
+}
+
+fn choice_row(
+    cx: &mut Context<Desk>,
+    mode: &'static str,
+    title: &'static str,
+    detail: &'static str,
+    current: &str,
+    enabled: bool,
+) -> impl IntoElement {
+    let picked = enabled && current == mode;
+    div()
+        .id(SharedString::from(format!("thread-mode-{mode}")))
+        .w_full()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .when(picked, |row| {
+            row.border_color(cx.theme().primary)
+                .bg(cx.theme().list_active)
+        })
+        .when(!picked, |row| row.border_color(cx.theme().border))
+        .when(enabled, |row| {
+            row.cursor_pointer()
+                .hover(|row| row.bg(cx.theme().list_hover))
+        })
+        .when(enabled, |row| {
+            row.on_click(cx.listener(move |desk, _, _, cx| {
+                desk.set_workspace_mode(mode);
+                cx.notify();
+            }))
+        })
+        .child(div().text_sm().child(title))
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(detail),
+        )
 }
 
 #[cfg(test)]

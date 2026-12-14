@@ -47,7 +47,11 @@ async fn launch_queued_job_async(parts: SharedParts, ask: crate::jobs::JobAsk) {
 
     let folder = if ask.worktree {
         let root = base_project.clone();
-        let opened = tokio::task::spawn_blocking(move || crate::review::open(&root)).await;
+        let prompt = ask.prompt.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            crate::worktree::create_prompt(&root, &prompt, "", false, &[])
+        })
+        .await;
         match opened {
             Ok(Ok(row)) => {
                 parts
@@ -85,6 +89,7 @@ async fn launch_queued_job_async(parts: SharedParts, ask: crate::jobs::JobAsk) {
     if target_raw == "chief" {
         let thread_id = format!("job-{}", ask.run);
         let _ = parts.chief.open_thread(Some(&thread_id), folder.to_str());
+        link_job_tree(&folder, "chief", &thread_id);
         let source = TurnSource::Chief {
             thread_id: thread_id.clone(),
         };
@@ -148,6 +153,7 @@ async fn launch_queued_job_async(parts: SharedParts, ask: crate::jobs::JobAsk) {
             return;
         };
         let _ = parts.jobs.bind_thread(ask.run, &thread_id);
+        link_job_tree(&folder, bot_id.as_str(), &thread_id);
         let _ = parts.jobs.set_target(
             ask.run,
             &format!("bot:{bot_id}"),
@@ -217,6 +223,7 @@ async fn launch_queued_job_async(parts: SharedParts, ask: crate::jobs::JobAsk) {
         report_job_start_failure(&parts.hub, &parts.jobs, ask.run, &ask.name, &message);
         return;
     }
+    link_job_tree(&folder, &agent_name, &thread_id);
 
     let source = TurnSource::Agent {
         agent: agent_name.clone(),
@@ -260,6 +267,22 @@ async fn launch_queued_job_async(parts: SharedParts, ask: crate::jobs::JobAsk) {
             },
         },
     );
+}
+
+fn link_job_tree(folder: &std::path::Path, agent: &str, thread_id: &str) {
+    if let Some(id) = crate::worktree::id_for_path(folder) {
+        crate::worktree::remember_thread(&id, agent, thread_id);
+    }
+}
+
+fn worker_busy(hub: &Hub, key: &str) -> bool {
+    let Some((agent, thread_id)) = key.split_once('/') else {
+        return false;
+    };
+    hub.is_source_busy(&TurnSource::Agent {
+        agent: agent.to_string(),
+        thread_id: thread_id.to_string(),
+    })
 }
 
 fn report_job_start_failure(hub: &Hub, jobs: &JobHost, run: u64, name: &str, message: &str) {
@@ -330,6 +353,7 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
             session_id,
             target,
             folder,
+            workspace,
         } => desk(
             hub,
             conn_id,
@@ -338,7 +362,11 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
             &parts.roster,
             &parts.bots,
             &parts.chief,
-            DeskCall::Open { target, folder },
+            DeskCall::Open {
+                target,
+                folder,
+                workspace,
+            },
         ),
         ClientFrame::Models {
             id,
@@ -1125,6 +1153,38 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
             &parts.terminals,
             TerminalCall::Close { terminal_id },
         ),
+        ClientFrame::WorktreeGet { id, session_id } => {
+            if let Err((code, message)) = hub.check_session(conn_id, &session_id) {
+                hub.send_error(conn_id, Some(id), code, message);
+            } else {
+                match serde_json::to_value(crate::worktree::settings()) {
+                    Ok(value) => hub.send_result(conn_id, id, &value),
+                    Err(error) => {
+                        hub.send_error(conn_id, Some(id), CODE_INTERNAL, &error.to_string())
+                    }
+                }
+            }
+        }
+        ClientFrame::WorktreeCleanup { id, session_id } => {
+            if let Err((code, message)) = hub.check_session(conn_id, &session_id) {
+                hub.send_error(conn_id, Some(id), code, message);
+            } else {
+                let worker = Arc::clone(hub);
+                tokio::task::spawn_blocking(move || {
+                    let busy = |key: &str| worker_busy(&worker, key);
+                    match crate::worktree::cleanup(busy) {
+                        Ok(removed) => worker.send_result(
+                            conn_id,
+                            id,
+                            &serde_json::json!({ "removed": removed }),
+                        ),
+                        Err(message) => {
+                            worker.send_error(conn_id, Some(id), CODE_INTERNAL, &message)
+                        }
+                    }
+                });
+            }
+        }
         ClientFrame::Reject { id, code, message } => hub.send_error(conn_id, id, code, &message),
     }
 }
@@ -1146,6 +1206,22 @@ fn dispatch_prompt(
         let exec = match &target {
             TurnSource::Agent { agent, thread_id } => {
                 wait_boot_async(&shared.roster).await;
+                let agent_key = agent.clone();
+                let thread_key = thread_id.clone();
+                let prompt = text.clone();
+                let made = tokio::task::spawn_blocking(move || {
+                    crate::worktree::materialize(&agent_key, &thread_key, &prompt)
+                })
+                .await;
+                if let Ok(Ok(Some(row))) = made {
+                    agents::retarget_folder(
+                        &shared.roster,
+                        agent,
+                        thread_id,
+                        std::path::Path::new(&row.path),
+                        &row.id,
+                    );
+                }
                 let (name, brain, folder) = {
                     let mut guard = lock(&shared.roster);
                     let res = guard.thread_brain(Some(agent), thread_id);

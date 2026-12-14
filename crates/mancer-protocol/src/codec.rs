@@ -24,9 +24,10 @@ use crate::message::{
     METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
     METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE,
     METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG, METHOD_THREAD_MOUNT,
-    METHOD_THREAD_REWIND, METHOD_THREADS, OpenTarget, RequestId, ServerNotice, SessionId,
-    TurnSource, valid_agent_name, valid_agent_word, valid_host_folder, valid_job_target,
-    valid_terminal_grid, valid_terminal_id, valid_thread_id, valid_workspace_path,
+    METHOD_THREAD_REWIND, METHOD_THREADS, METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, OpenTarget,
+    RequestId, ServerNotice, SessionId, TurnSource, WorkspacePlan, valid_agent_name,
+    valid_agent_word, valid_host_folder, valid_job_target, valid_terminal_grid, valid_terminal_id,
+    valid_thread_id, valid_workspace_path,
 };
 use crate::socket::{MAX_FRAME_BYTES, set_mode};
 
@@ -65,6 +66,7 @@ pub enum ClientFrame {
         session_id: SessionId,
         target: OpenTarget,
         folder: Option<String>,
+        workspace: Option<WorkspacePlan>,
     },
     Models {
         id: u64,
@@ -409,6 +411,14 @@ pub enum ClientFrame {
         session_id: SessionId,
         target: TurnSource,
     },
+    WorktreeGet {
+        id: u64,
+        session_id: SessionId,
+    },
+    WorktreeCleanup {
+        id: u64,
+        session_id: SessionId,
+    },
     Reject {
         id: Option<u64>,
         code: i64,
@@ -597,11 +607,12 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
             Err(message) => reject_params(id, message),
         },
         METHOD_OPEN => match open_params(&params) {
-            Ok((session_id, target, folder)) => ClientFrame::Open {
+            Ok((session_id, target, folder, workspace)) => ClientFrame::Open {
                 id,
                 session_id,
                 target,
                 folder,
+                workspace,
             },
             Err(message) => reject_params(id, message),
         },
@@ -1104,6 +1115,14 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
             },
             Err(message) => reject_params(id, message),
         },
+        METHOD_WORKTREE_GET => match session_params(&params) {
+            Ok(session_id) => ClientFrame::WorktreeGet { id, session_id },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_WORKTREE_CLEANUP => match session_params(&params) {
+            Ok(session_id) => ClientFrame::WorktreeCleanup { id, session_id },
+            Err(message) => reject_params(id, message),
+        },
         METHOD_GIT_GENERATE_COMMIT_MESSAGE => match git_repo_params(&params) {
             Ok((session_id, folder, repo)) => ClientFrame::GitGenerateCommitMessage {
                 id,
@@ -1197,7 +1216,9 @@ fn prompt_params(params: &Value) -> Result<(SessionId, TurnSource, String), Stri
     Ok((session_id, target, text))
 }
 
-fn open_params(params: &Value) -> Result<(SessionId, OpenTarget, Option<String>), String> {
+fn open_params(
+    params: &Value,
+) -> Result<(SessionId, OpenTarget, Option<String>, Option<WorkspacePlan>), String> {
     let session_id = session_params(params)?;
     let raw = params
         .get("target")
@@ -1207,7 +1228,41 @@ fn open_params(params: &Value) -> Result<(SessionId, OpenTarget, Option<String>)
         serde_json::from_value(raw).map_err(|_| "invalid target".to_string())?;
     let target = normalize_open_target(target)?;
     let folder = optional_folder(params)?;
-    Ok((session_id, target, folder))
+    let workspace = optional_workspace(params)?;
+    Ok((session_id, target, folder, workspace))
+}
+
+fn optional_workspace(params: &Value) -> Result<Option<WorkspacePlan>, String> {
+    let Some(value) = params.get("workspace") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let plan: WorkspacePlan =
+        serde_json::from_value(value.clone()).map_err(|_| "invalid workspace".to_string())?;
+    match plan.mode.as_str() {
+        "folder" | "branch" | "checkout" | "attach" => {}
+        _ => return Err("invalid workspace".to_string()),
+    }
+    if !plan.base.is_empty() && !valid_git_ref(&plan.base) {
+        return Err("invalid branch".to_string());
+    }
+    if !plan.branch.is_empty() && !valid_git_ref(&plan.branch) {
+        return Err("invalid branch".to_string());
+    }
+    if plan.repos.len() > 32 {
+        return Err("invalid workspace".to_string());
+    }
+    for repo in &plan.repos {
+        if !repo.is_empty() && !valid_workspace_path(repo) {
+            return Err("invalid workspace".to_string());
+        }
+    }
+    if plan.prompt.len() > MAX_LOG_TEXT {
+        return Err("the prompt is too large".to_string());
+    }
+    Ok(Some(plan))
 }
 
 fn normalize_open_target(target: OpenTarget) -> Result<OpenTarget, String> {

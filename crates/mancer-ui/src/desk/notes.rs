@@ -209,6 +209,10 @@ impl Desk {
                     cx.emit(DeskEvent::CloseDialog);
                     cx.emit(DeskEvent::NotifySuccess("Job saved.".into()));
                 }
+                Note::Worktrees(config) => self.show_worktrees(config),
+                Note::WorktreeCleaned(removed) => {
+                    self.worktree_notice = format!("{removed} worktrees removed");
+                }
                 Note::Reviews(rows) => {
                     if self
                         .review
@@ -571,6 +575,9 @@ impl Desk {
     }
 
     pub(super) fn load(&mut self, loaded: Loaded) {
+        if self.worktree_config.is_none() {
+            self.link.worktree_get();
+        }
         if valid_host_folder(&loaded.default_project) {
             self.thread.default_project = Some(loaded.default_project);
         }

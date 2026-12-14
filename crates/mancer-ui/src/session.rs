@@ -11,7 +11,7 @@ use mancer_protocol::{
     FsEntry, FsFile, FsWritten, GitBranchList, GitCommitMessage, GitDiff, GitGraph, GitRepoInfo,
     GitStatus, JobList, JobSave, LiveViewOpened, ModelList, OpenTarget, OpenedThread,
     PermissionRequest, RequestId, ReviewRow, ServerNotice, ServiceStatus, SessionId, ThreadRow,
-    TurnSource, valid_host_folder,
+    TurnSource, WorkspacePlan, WorktreeConfig, valid_host_folder,
 };
 
 pub(crate) struct Loaded {
@@ -91,6 +91,8 @@ pub(crate) enum Note {
         text: String,
     },
     Reviews(Vec<ReviewRow>),
+    Worktrees(WorktreeConfig),
+    WorktreeCleaned(u32),
     Jobs(JobList),
     JobSaved(JobList),
     ReviewDiff {
@@ -161,8 +163,11 @@ pub(crate) enum Command {
     Open {
         target: OpenTarget,
         folder: Option<String>,
+        workspace: Option<WorkspacePlan>,
         ticket: u64,
     },
+    WorktreeGet,
+    WorktreeCleanup,
     Refresh,
     Model {
         target: TurnSource,
@@ -374,11 +379,30 @@ impl Link {
     }
 
     pub(crate) fn open(&self, target: OpenTarget, folder: Option<String>, ticket: u64) {
+        self.open_plan(target, folder, None, ticket);
+    }
+
+    pub(crate) fn open_plan(
+        &self,
+        target: OpenTarget,
+        folder: Option<String>,
+        workspace: Option<WorkspacePlan>,
+        ticket: u64,
+    ) {
         let _ = self.commands.send(Command::Open {
             target,
             folder,
+            workspace,
             ticket,
         });
+    }
+
+    pub(crate) fn worktree_get(&self) {
+        let _ = self.commands.send(Command::WorktreeGet);
+    }
+
+    pub(crate) fn worktree_cleanup(&self) {
+        let _ = self.commands.send(Command::WorktreeCleanup);
     }
 
     pub(crate) fn refresh(&self) {
@@ -912,14 +936,17 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
         Command::Open {
             target,
             folder,
+            workspace,
             ticket,
-        } => match client.open_thread(&session, &target, folder.as_deref()) {
-            Ok(opened) => Note::Opened { opened, ticket },
-            Err(error) => Note::OpenFailed {
-                ticket,
-                message: error.to_string(),
-            },
-        },
+        } => {
+            match client.open_workspace(&session, &target, folder.as_deref(), workspace.as_ref()) {
+                Ok(opened) => Note::Opened { opened, ticket },
+                Err(error) => Note::OpenFailed {
+                    ticket,
+                    message: error.to_string(),
+                },
+            }
+        }
         Command::Refresh => match client.threads(&session) {
             Ok(rows) => Note::Threads(rows),
             Err(error) => Note::CallFailed(error.to_string()),
@@ -1069,9 +1096,17 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
                 message: error.to_string(),
             },
         },
+        Command::WorktreeGet => match client.worktree_config(&session) {
+            Ok(config) => Note::Worktrees(config),
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::WorktreeCleanup => match client.worktree_cleanup(&session) {
+            Ok(removed) => Note::WorktreeCleaned(removed),
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
         Command::ReviewAccept { folder, id } => {
             match client.review_accept(&session, &folder, &id) {
-                Ok(()) => match client.reviews(&session, &folder) {
+                Ok(_url) => match client.reviews(&session, &folder) {
                     Ok(rows) => Note::Reviews(rows),
                     Err(error) => Note::ReviewFailed {
                         id,

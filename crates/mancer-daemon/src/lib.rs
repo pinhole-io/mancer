@@ -20,6 +20,7 @@ mod thread_index;
 mod thread_log;
 mod thread_ops;
 mod titles;
+mod worktree;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

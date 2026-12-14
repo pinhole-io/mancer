@@ -3371,6 +3371,8 @@ index 1111111..2222222 100644
                     branch: "feat/gpui-kit".to_string(),
                     path: ".".to_string(),
                     base_ref: "main".to_string(),
+                    repos: Vec::new(),
+                    pr_url: String::new(),
                 }];
                 desk.review.review_id = Some("rev-1".to_string());
                 desk.review.review_diff = sample_diff.to_string();

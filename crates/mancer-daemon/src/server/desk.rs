@@ -22,6 +22,7 @@ pub(super) enum DeskCall {
     Open {
         target: OpenTarget,
         folder: Option<String>,
+        workspace: Option<mancer_protocol::WorkspacePlan>,
     },
     Models {
         target: TurnSource,
@@ -113,7 +114,11 @@ pub(super) async fn run_desk_call(
 
     match call {
         DeskCall::Threads => merged_threads_async(roster, &hub.titles, Some(chief), Some(bots)),
-        DeskCall::Open { target, folder } => match target {
+        DeskCall::Open {
+            target,
+            folder,
+            workspace,
+        } => match target {
             OpenTarget::Agent { agent, thread_id } => {
                 let (name, id, folder_path, mut value) = open_agent_thread_async(
                     roster,
@@ -121,6 +126,7 @@ pub(super) async fn run_desk_call(
                     agent.as_deref(),
                     thread_id.as_deref(),
                     folder.as_deref(),
+                    workspace.as_ref(),
                 )
                 .await?;
                 follow_slash_commands(hub, roster, &name, &id);
@@ -276,6 +282,7 @@ pub(super) async fn open_agent_thread_async(
     agent: Option<&str>,
     thread_id: Option<&str>,
     folder: Option<&str>,
+    workspace: Option<&mancer_protocol::WorkspacePlan>,
 ) -> Result<(String, String, PathBuf, serde_json::Value), String> {
     let name = lock(roster).pick(agent)?;
     let spec = lock(roster).spec_of(&name);
@@ -289,8 +296,9 @@ pub(super) async fn open_agent_thread_async(
     let planned = {
         let path = path.clone();
         let thread_id = thread_id.map(str::to_string);
+        let workspace = workspace.cloned();
         tokio::task::spawn_blocking(move || {
-            crate::review::folder_for_thread(thread_id.as_deref(), &path)
+            crate::review::folder_for_thread_plan(thread_id.as_deref(), &path, workspace.as_ref())
         })
         .await
         .map_err(|_| "the worktree call stopped".to_string())??
@@ -355,6 +363,7 @@ pub(super) async fn open_agent_thread_async(
                 return Err(message);
             }
             apply_log(roster, &name, &id, &mut value);
+            bind_workspace(roster, &name, &id, &planned);
             Ok((name, id, folder_path, value))
         }
         agents::Attach::Restore { brain, stored } => {
@@ -392,6 +401,24 @@ pub(super) async fn open_agent_thread_async(
             apply_log(roster, &name, &id, &mut value);
             Ok((name, id, folder_path, value))
         }
+    }
+}
+
+fn bind_workspace(
+    _roster: &Mutex<Roster>,
+    name: &str,
+    id: &str,
+    planned: &crate::review::FreshCheckout,
+) {
+    let Some(repo) = planned.repo.as_deref() else {
+        return;
+    };
+    if let Some(plan) = planned.pending.as_ref() {
+        crate::worktree::note_pending(name, id, repo, plan);
+        return;
+    }
+    if !planned.review_id.is_empty() {
+        crate::worktree::remember_thread(&planned.review_id, name, id);
     }
 }
 
@@ -453,6 +480,10 @@ async fn delete_agent_thread_async(
         agents::release_brain(brain).await;
     }
     hub.clear_open_thread(&name, thread_id);
+    let agent = name.clone();
+    let thread = thread_id.to_string();
+    let _ = tokio::task::spawn_blocking(move || crate::worktree::note_thread_gone(&agent, &thread))
+        .await;
     Ok(serde_json::json!({ "opened": null }))
 }
 

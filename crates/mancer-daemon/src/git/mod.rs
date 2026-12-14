@@ -331,7 +331,11 @@ fn dir_name(path: &Path) -> String {
         .to_string()
 }
 
-pub(super) fn git_text(repo: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+pub(crate) fn listed_repos(folder: &Path) -> Result<GitRepoList, String> {
+    discover(folder)
+}
+
+pub(crate) fn git_text(repo: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
     let output = git_run(repo, &owned, timeout)?;
     if !output.status.success() {
@@ -340,7 +344,7 @@ pub(super) fn git_text(repo: &Path, args: &[&str], timeout: Duration) -> Result<
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-pub(super) fn git_ok(repo: &Path, args: &[String], timeout: Duration) -> Result<(), String> {
+pub(crate) fn git_ok(repo: &Path, args: &[String], timeout: Duration) -> Result<(), String> {
     let output = git_run(repo, args, timeout)?;
     if output.status.success() {
         Ok(())
@@ -349,7 +353,7 @@ pub(super) fn git_ok(repo: &Path, args: &[String], timeout: Duration) -> Result<
     }
 }
 
-pub(super) fn git_run(repo: &Path, args: &[String], timeout: Duration) -> Result<Output, String> {
+pub(crate) fn git_run(repo: &Path, args: &[String], timeout: Duration) -> Result<Output, String> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -382,7 +386,7 @@ pub(super) fn git_run(repo: &Path, args: &[String], timeout: Duration) -> Result
     }
 }
 
-pub(super) fn git_error(output: &Output) -> String {
+pub(crate) fn git_error(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let text = if stderr.trim().is_empty() {
@@ -401,7 +405,7 @@ pub(super) fn git_error(output: &Output) -> String {
     clipped
 }
 
-fn redact(text: &str) -> String {
+pub(crate) fn redact(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(pos) = rest.find("://") {
@@ -418,11 +422,11 @@ fn redact(text: &str) -> String {
     out
 }
 
-pub(super) fn local_wait() -> Duration {
+pub(crate) fn local_wait() -> Duration {
     LOCAL_WAIT
 }
 
-pub(super) fn network_wait() -> Duration {
+pub(crate) fn network_wait() -> Duration {
     NETWORK_WAIT
 }
 

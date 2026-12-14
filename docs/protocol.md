@@ -78,6 +78,26 @@ Params:
 
 `folder` is optional. When present, `folder` must be an absolute host path.
 
+`workspace` is optional. A missing object uses the `mancer.worktrees` default. The default mode is `folder`.
+
+```json
+{
+  "mode": "branch",
+  "base": "main",
+  "start_from_origin": false,
+  "branch": "",
+  "repos": ["api", "web"],
+  "prompt": "Add the export"
+}
+```
+
+- `mode` is `folder`, `branch`, `checkout`, or `attach`.
+- `base` is the branch a `branch` mode tree starts from. Empty uses `HEAD`.
+- `start_from_origin` fetches that one remote branch, then the new branch starts there.
+- `branch` is required for `checkout` and `attach`.
+- `repos` lists relative repo keys from `git/repos`. Empty means the root only when the project has one repo. Eight or fewer repos are selected by default. More than eight start with none selected.
+- `prompt` is the first message. Mode `branch` uses it to name `mancer/<slug>` before the agent starts. An empty prompt waits for the first `session/prompt`.
+
 Result:
 
 ```json
@@ -602,7 +622,7 @@ Params:
 Result:
 
 ```json
-{ "reviews": [ { "id": "abc", "branch": "mancer/abc", "path": "/work/acme/.mancer/worktrees/abc", "base_ref": "abc123" } ] }
+{ "reviews": [ { "id": "abc", "branch": "mancer/add-the-export", "path": "/home/user/.mancer/worktrees/acme/mancer-add-the-export-0123abcd", "base_ref": "abc123", "repos": [""], "pr_url": "" } ] }
 ```
 
 ### `review/diff`
@@ -627,9 +647,15 @@ Params:
 { "session_id": "...", "folder": "/work/acme", "id": "abc" }
 ```
 
-Result: `{}`
+Result:
 
-This call merges `mancer/<id>` into the current branch, removes the worktree, and deletes the branch.
+```json
+{ "url": "https://github.com/acme/app/pull/1" }
+```
+
+**Warning:** This call does not merge into the checked-out branch. It does not delete the tree.
+
+`mancerd` runs `git push -u origin HEAD` in the review tree, then `gh pr create --fill`. The remote is `origin` only. `gh` must already be logged in. A missing `gh` or a missing `origin` returns an error. The tree stays.
 
 ### `review/toss`
 
@@ -643,7 +669,54 @@ Result: `{}`
 
 **Warning:** This call discards uncommitted and unmerged work in `mancer/<id>`.
 
-`mancerd` removes the worktree and force-deletes `mancer/<id>`, even when the branch has unmerged commits. It keeps `refs/mancer/archive/<id>` and moves the thread log to `archive/<agent>/<thread_id>.jsonl`. `thread/mount` puts them back.
+`mancerd` removes the worktree and force-deletes the review branch, even when the branch has unmerged commits. It keeps `refs/mancer/archive/<id>` and moves the thread log to `archive/<agent>/<thread_id>.jsonl`. `thread/mount` puts an old `.mancer/worktrees/<id>` tree back.
+
+## Worktree methods
+
+### `worktree/get`
+
+Params:
+
+```json
+{ "session_id": "..." }
+```
+
+Result: the loaded `mancer.worktrees` object. `config.lua` stays the source of truth.
+
+```json
+{
+  "default_mode": "folder",
+  "dir": "",
+  "prefix": "mancer",
+  "on_create": [],
+  "allow_project_scripts": false,
+  "submodules": "init",
+  "delete_with_thread": false,
+  "delete_merged": false,
+  "idle_days": 0,
+  "settle_days": 0,
+  "delete_unchanged": false,
+  "keep_dirty": true
+}
+```
+
+### `worktree/cleanup`
+
+Params:
+
+```json
+{ "session_id": "..." }
+```
+
+Result:
+
+```json
+{ "removed": 0 }
+```
+
+**Warning:** This call deletes trees that match a cleanup rule.
+
+The call fails when every cleanup rule is off. It does not remove a tree that has a running turn. It does not remove a dirty tree when `keep_dirty` is true.
 
 ## Git methods
 

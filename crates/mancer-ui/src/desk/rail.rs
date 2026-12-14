@@ -286,7 +286,7 @@ fn new_thread_menu(choices: &[NewChatChoice], cx: &mut Context<Desk>) -> impl In
                     let label: SharedString = choice.menu_label().into();
                     menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                         desk.update(cx, |desk, cx| {
-                            desk.choose_new_chat(choice.clone());
+                            desk.choose_new_chat(choice.clone(), window, cx);
                             desk.composer.focus_handle(cx).focus(window, cx);
                             cx.notify();
                         });
@@ -361,6 +361,8 @@ pub(super) fn review_pane_body(
         if is_open {
             let accept_id = review.id.clone();
             let toss_id = review.id.clone();
+            let attach_branch = review.branch.clone();
+            let pr_url = review.pr_url.clone();
             let _ = diff;
             if !error.is_empty() {
                 item = item.child(Alert::error(
@@ -374,7 +376,7 @@ pub(super) fn review_pane_body(
                     .gap_2()
                     .child(
                         button(SharedString::from(format!("accept-{}", review.id)))
-                            .label("Accept")
+                            .label("Open pull request")
                             .xsmall()
                             .success()
                             .on_click(cx.listener(move |desk, _, _, cx| {
@@ -391,8 +393,26 @@ pub(super) fn review_pane_body(
                                 desk.toss_review(toss_id.clone());
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        button(SharedString::from(format!("attach-{}", review.id)))
+                            .label("New thread")
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |desk, _, _, cx| {
+                                desk.attach_review_thread(attach_branch.clone());
+                                cx.notify();
+                            })),
                     ),
             );
+            if !pr_url.is_empty() {
+                item = item.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(pr_url),
+                );
+            }
         }
         pane = pane.child(item);
     }

@@ -203,6 +203,7 @@ mod tests {
                 thread_id: None,
             },
             folder: None,
+            workspace: None,
         };
         let delete = DeskCall::Delete {
             target: TurnSource::Agent {

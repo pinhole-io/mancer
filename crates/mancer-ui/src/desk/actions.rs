@@ -237,6 +237,15 @@ impl Desk {
                 Section::Appearance
             },
             features: mancer_protocol::FeatureFlags::default(),
+            thread_start: None,
+            workspace_error: String::new(),
+            workspace_mode: "folder".to_string(),
+            workspace_remote: false,
+            workspace_branch: String::new(),
+            workspace_repos: Vec::new(),
+            workspace_touched: false,
+            worktree_config: None,
+            worktree_notice: String::new(),
             pane: if std::env::var_os("MANCER_STYLEGUIDE").is_some() {
                 Pane::Settings
             } else {
@@ -459,6 +468,16 @@ impl Desk {
             return;
         }
         let text = text.to_string();
+        let opens_agent = (self.thread.target.is_none() || self.retargeting) && !self.opening;
+        if opens_agent && matches!(self.current_open_target(), OpenTarget::Agent { .. }) {
+            if self.thread_start.is_none() {
+                self.thread_start = Some(ThreadStart::Draft(text));
+                self.load_workspace_choices();
+                super::pane::open_thread_dialog(cx.entity(), window, cx);
+            }
+            cx.notify();
+            return;
+        }
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
         self.mention = None;
@@ -504,8 +523,9 @@ impl Desk {
             self.thread.folder = folder.clone();
             self.opening = true;
             self.open_ticket = self.open_ticket.wrapping_add(1).max(1);
+            let plan = self.workspace_plan(&text);
             self.link
-                .open(open_target.clone(), folder, self.open_ticket);
+                .open_plan(open_target.clone(), folder, Some(plan), self.open_ticket);
         }
         self.queued = Some(HeldPrompt {
             target: self.thread.target.clone(),
@@ -924,6 +944,35 @@ impl Desk {
         self.link.open(target, resolved_folder, self.open_ticket);
     }
 
+    fn open_prepared(
+        &mut self,
+        target: OpenTarget,
+        explicit_folder: Option<String>,
+        plan: Option<mancer_protocol::WorkspacePlan>,
+    ) {
+        let resolved_folder = resolve_folder_for_open(
+            &target,
+            explicit_folder.as_deref(),
+            self.thread.folder.as_deref(),
+            self.thread.default_project.as_deref(),
+            &self.thread.threads,
+            &self.thread.seen,
+            &self.bots,
+        );
+        self.park_active_run();
+        self.remember_view();
+        self.pane = Pane::Chat;
+        self.thread.folder = resolved_folder.clone();
+        self.thread.pending_target = Some(target.clone());
+        self.show_known_target(&target);
+        self.pickers_dirty = true;
+        self.sync_workspace_after_target_change();
+        self.opening = true;
+        self.open_ticket = self.open_ticket.wrapping_add(1).max(1);
+        self.link
+            .open_plan(target, resolved_folder, plan, self.open_ticket);
+    }
+
     pub(super) fn park_active_run(&mut self) {
         let Some(active) = self.thread.target.clone() else {
             return;
@@ -1110,18 +1159,30 @@ impl Desk {
         self.link.delete(target);
     }
 
-    pub(super) fn choose_new_chat(&mut self, choice: NewChatChoice) {
+    pub(super) fn choose_new_chat(
+        &mut self,
+        choice: NewChatChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pane = Pane::Chat;
-        if self.picking {
+        if self.picking || self.thread_start.is_some() {
             return;
         }
         let desired = choice.to_open_target();
-        match target_choice(
+        let picked = target_choice(
             self.thread.target.as_ref(),
             has_conversation(&self.lines),
             &desired,
-        ) {
+        );
+        let agent = matches!(choice, NewChatChoice::Agent(_));
+        match picked {
             TargetChoice::Stay => self.thread.chosen = true,
+            TargetChoice::Retarget { retire } if agent => {
+                self.thread_start = Some(ThreadStart::Choice { choice, retire });
+                self.load_workspace_choices();
+                super::pane::open_thread_dialog(cx.entity(), window, cx);
+            }
             TargetChoice::Retarget { retire } => {
                 self.thread.chosen = true;
                 self.start_error.clear();
@@ -1130,6 +1191,14 @@ impl Desk {
                 self.retire = retire;
                 self.open_target(desired, None);
             }
+            TargetChoice::Fresh if agent => {
+                self.thread_start = Some(ThreadStart::Choice {
+                    choice,
+                    retire: None,
+                });
+                self.load_workspace_choices();
+                super::pane::open_thread_dialog(cx.entity(), window, cx);
+            }
             TargetChoice::Fresh => {
                 self.picking = true;
                 self.retargeting = false;
@@ -1137,6 +1206,85 @@ impl Desk {
                 self.open_target(desired, None);
             }
         }
+    }
+
+    pub(super) fn cancel_thread_start(&mut self) {
+        self.thread_start = None;
+        self.workspace_error.clear();
+    }
+
+    pub(super) fn confirm_thread_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_folder().is_none() {
+            self.workspace_error = "Choose a folder.".to_string();
+            return;
+        }
+        if self.workspace_mode == "checkout" && self.workspace_branch.is_empty() {
+            self.workspace_error = "Choose a branch.".to_string();
+            return;
+        }
+        self.workspace_error.clear();
+        self.workspace_touched = true;
+        let Some(start) = self.thread_start.take() else {
+            cx.emit(DeskEvent::CloseDialog);
+            return;
+        };
+        match start {
+            ThreadStart::Choice { choice, retire } => {
+                let desired = choice.to_open_target();
+                self.thread.chosen = true;
+                self.start_error.clear();
+                self.picking = true;
+                self.retargeting = retire.is_some();
+                self.retire = retire;
+                self.thread.keep_choice = true;
+                let plan = self.workspace_plan("");
+                self.open_prepared(desired, None, Some(plan));
+            }
+            ThreadStart::Draft(text) => self.deliver_prompt(text, window, cx),
+        }
+        cx.emit(DeskEvent::CloseDialog);
+    }
+
+    fn deliver_prompt(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.set_value("", window, cx));
+        self.mention = None;
+        self.slash = None;
+        self.suggest_index = 0;
+        self.suggest_dismissed = None;
+        self.path_query = None;
+        self.paths.clear();
+        self.lines.push(Entry::User(text.clone()));
+        self.thread.chosen = true;
+        if self.preview == "New thread" {
+            self.preview = clip_preview(&text);
+        }
+        self.trim_lines();
+        let open_target = self.current_open_target();
+        if !self.opening {
+            let folder = resolve_folder_for_open(
+                &open_target,
+                None,
+                self.thread.folder.as_deref(),
+                self.thread.default_project.as_deref(),
+                &self.thread.threads,
+                &self.thread.seen,
+                &self.bots,
+            );
+            self.thread.pending_target = Some(open_target.clone());
+            self.thread.folder = folder.clone();
+            self.opening = true;
+            self.open_ticket = self.open_ticket.wrapping_add(1).max(1);
+            let plan = self.workspace_plan(&text);
+            self.link
+                .open_plan(open_target, folder, Some(plan), self.open_ticket);
+        }
+        self.queued = Some(HeldPrompt {
+            target: self.thread.target.clone(),
+            ticket: self.open_ticket,
+            text,
+        });
+        cx.notify();
     }
 
     pub(super) fn saved_agent_names(&self) -> Vec<String> {
@@ -1234,6 +1382,151 @@ impl Desk {
         self.diff_source = DiffSource::Review;
         self.link.review_diff(folder, id);
         cx.emit(DeskEvent::OpenDiff);
+    }
+
+    fn load_workspace_choices(&mut self) {
+        self.workspace_error.clear();
+        if self.active_folder().is_none()
+            && let Some(folder) = self
+                .thread
+                .default_project
+                .clone()
+                .filter(|folder| valid_host_folder(folder))
+        {
+            self.thread.folder = Some(folder);
+        }
+        self.refresh_git();
+        if let Some(folder) = self.active_folder().map(str::to_owned) {
+            self.link.git_branches(folder, String::new());
+        }
+    }
+
+    pub(super) fn pick_dialog_folder(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a folder".into()),
+        });
+        cx.spawn(async move |desk, cx| {
+            let chosen = match receiver.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            let Some(path) = chosen else {
+                return;
+            };
+            let text = path.to_string_lossy().into_owned();
+            if !valid_host_folder(&text) {
+                return;
+            }
+            let _ = desk.update(cx, |desk, cx| {
+                desk.thread.folder = Some(text);
+                desk.workspace_branch.clear();
+                desk.workspace_repos.clear();
+                desk.load_workspace_choices();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn set_workspace_mode(&mut self, mode: &str) {
+        self.workspace_mode = mode.to_string();
+        self.workspace_error.clear();
+        if mode != "folder" {
+            self.load_workspace_choices();
+        }
+    }
+
+    pub(super) fn toggle_workspace_remote(&mut self) {
+        self.workspace_remote = !self.workspace_remote;
+    }
+
+    pub(super) fn select_workspace_branch(&mut self, name: String) {
+        self.workspace_branch = name;
+        self.workspace_error.clear();
+    }
+
+    pub(super) fn toggle_workspace_repo(&mut self, key: String) {
+        self.workspace_touched = true;
+        let keys: Vec<String> = self
+            .git
+            .repos
+            .iter()
+            .map(|repo| repo.repo.clone())
+            .collect();
+        if self.workspace_repos.is_empty() && keys.len() <= 8 {
+            self.workspace_repos = keys;
+        }
+        if let Some(index) = self.workspace_repos.iter().position(|item| item == &key) {
+            self.workspace_repos.remove(index);
+        } else {
+            self.workspace_repos.push(key);
+        }
+    }
+
+    fn workspace_plan(&self, prompt: &str) -> mancer_protocol::WorkspacePlan {
+        let base = if self.workspace_mode == "branch" {
+            self.git
+                .status
+                .get("")
+                .map(|status| status.branch.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let branch = if self.workspace_mode == "checkout" || self.workspace_mode == "attach" {
+            self.workspace_branch.clone()
+        } else {
+            String::new()
+        };
+        mancer_protocol::WorkspacePlan {
+            mode: self.workspace_mode.clone(),
+            base,
+            start_from_origin: self.workspace_mode == "branch" && self.workspace_remote,
+            branch,
+            repos: self.workspace_repos.clone(),
+            prompt: prompt.to_string(),
+        }
+    }
+
+    pub(super) fn attach_review_thread(&mut self, branch: String) {
+        let Some(folder) = self.review_folder() else {
+            return;
+        };
+        let target = OpenTarget::Agent {
+            agent: self.saved_agent_names().into_iter().next(),
+            thread_id: None,
+        };
+        self.workspace_branch = branch.clone();
+        self.thread.pending_target = Some(target.clone());
+        self.thread.folder = Some(folder.clone());
+        self.opening = true;
+        self.open_ticket = self.open_ticket.wrapping_add(1).max(1);
+        self.link.open_plan(
+            target,
+            Some(folder),
+            Some(mancer_protocol::WorkspacePlan {
+                mode: "attach".to_string(),
+                base: String::new(),
+                start_from_origin: false,
+                branch,
+                repos: Vec::new(),
+                prompt: String::new(),
+            }),
+            self.open_ticket,
+        );
+    }
+
+    pub(super) fn show_worktrees(&mut self, config: mancer_protocol::WorktreeConfig) {
+        if !self.workspace_touched
+            && (config.default_mode == "folder" || config.default_mode == "branch")
+        {
+            self.workspace_mode = config.default_mode.clone();
+        }
+        self.worktree_config = Some(config);
+        self.worktree_notice.clear();
     }
 
     pub(super) fn accept_review(&mut self, id: String) {
