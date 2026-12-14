@@ -151,10 +151,59 @@ pub(crate) fn picker(options: &[SessionConfigOption]) -> Picker {
     picked
 }
 
+/// A mode that decides alone, and the value that makes the agent ask the client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ModePin {
+    /// Config option id. The usual id is `mode`.
+    pub id: String,
+    /// Value for `session/set_config_option`.
+    pub value: String,
+}
+
+/// The mode change that makes the agent ask the client.
+///
+/// `None` when the current mode already asks, or when the ask value is absent.
+pub(crate) fn mode_pin(options: &[SessionConfigOption]) -> Option<ModePin> {
+    let view = mode_select(options)?;
+    let value = ask_value(&view.current)?;
+    if !view.values.iter().any(|item| item == value) {
+        return None;
+    }
+    Some(ModePin {
+        id: view.id,
+        value: value.to_string(),
+    })
+}
+
+/// Claude and Codex ids that decide without `session/request_permission`.
+fn ask_value(current: &str) -> Option<&'static str> {
+    match current {
+        "auto" | "bypassPermissions" | "dontAsk" => Some("default"),
+        "agent" | "agent-full-access" => Some("workspace-write"),
+        _ => None,
+    }
+}
+
 struct SelectView {
     id: String,
     current: String,
     values: Vec<String>,
+}
+
+fn mode_select(options: &[SessionConfigOption]) -> Option<SelectView> {
+    let mut by_id = None;
+    for option in options {
+        let Some(view) = select_of(option) else {
+            continue;
+        };
+        if option.category == Some(SessionConfigOptionCategory::Mode) {
+            return Some(view);
+        }
+        if by_id.is_none() && option.id.0.as_ref() == "mode" {
+            by_id = Some(view);
+        }
+    }
+    by_id
 }
 
 fn model_select(options: &[SessionConfigOption]) -> Option<SelectView> {
@@ -450,6 +499,115 @@ mod tests {
         assert_eq!(picked.thinking, "high");
         assert_eq!(picked.thinking_id, "effort");
         assert_eq!(picked.levels.len(), 3);
+    }
+
+    fn mode_option(current: &str, values: &[&str]) -> SessionConfigOption {
+        let mut option = SessionConfigOption::select(
+            "mode",
+            "Mode",
+            current.to_string(),
+            values
+                .iter()
+                .map(|value| SessionConfigSelectOption::new(value.to_string(), value.to_string()))
+                .collect::<Vec<_>>(),
+        );
+        option.category = Some(SessionConfigOptionCategory::Mode);
+        option
+    }
+
+    #[test]
+    fn claude_auto_mode_asks_the_client() {
+        let pin = mode_pin(&[mode_option(
+            "auto",
+            &["default", "acceptEdits", "plan", "auto"],
+        )]);
+        assert_eq!(
+            pin,
+            Some(ModePin {
+                id: "mode".to_string(),
+                value: "default".to_string(),
+            })
+        );
+        assert_eq!(
+            mode_pin(&[mode_option(
+                "bypassPermissions",
+                &["default", "bypassPermissions"]
+            )])
+            .map(|pin| pin.value),
+            Some("default".to_string())
+        );
+        assert_eq!(
+            mode_pin(&[mode_option("dontAsk", &["default", "dontAsk"])]).map(|pin| pin.value),
+            Some("default".to_string())
+        );
+        let by_id = SessionConfigOption::select(
+            "mode",
+            "Mode",
+            "auto",
+            vec![
+                SessionConfigSelectOption::new("default", "Manual"),
+                SessionConfigSelectOption::new("auto", "Auto"),
+            ],
+        );
+        assert_eq!(
+            mode_pin(&[by_id]).map(|pin| pin.value),
+            Some("default".to_string())
+        );
+    }
+
+    #[test]
+    fn codex_agent_mode_asks_the_client() {
+        let pin = mode_pin(&[mode_option(
+            "agent",
+            &["read-only", "workspace-write", "agent", "agent-full-access"],
+        )]);
+        assert_eq!(
+            pin.map(|pin| pin.value),
+            Some("workspace-write".to_string())
+        );
+        let full = mode_pin(&[mode_option(
+            "agent-full-access",
+            &["workspace-write", "agent-full-access"],
+        )]);
+        assert_eq!(
+            full.map(|pin| pin.value),
+            Some("workspace-write".to_string())
+        );
+    }
+
+    #[test]
+    fn manual_and_plan_modes_stay() {
+        assert_eq!(
+            mode_pin(&[mode_option(
+                "acceptEdits",
+                &["default", "acceptEdits", "plan"]
+            )]),
+            None
+        );
+        assert_eq!(
+            mode_pin(&[mode_option("plan", &["default", "acceptEdits", "plan"])]),
+            None
+        );
+        assert_eq!(
+            mode_pin(&[mode_option("default", &["default", "auto"])]),
+            None
+        );
+        assert_eq!(
+            mode_pin(&[mode_option(
+                "workspace-write",
+                &["workspace-write", "agent"]
+            )]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_mode_without_the_ask_value_stays() {
+        assert_eq!(mode_pin(&[mode_option("auto", &["auto", "plan"])]), None);
+        assert_eq!(
+            mode_pin(&[mode_option("agent", &["agent", "plan", "ask"])]),
+            None
+        );
     }
 
     #[test]

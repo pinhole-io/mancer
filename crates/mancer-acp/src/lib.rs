@@ -1032,13 +1032,14 @@ async fn create_thread(
     let options = created.config_options.unwrap_or_default();
     let id = created.session_id.0.to_string();
     open.id = Some(created.session_id);
-    open.options = options.clone();
+    open.options = options;
+    pin_ask_mode(connection, open).await;
     let listed = commands.borrow().clone();
     Ok(desk::opened_from(
         &id,
         "",
         "",
-        &options,
+        &open.options,
         &cwd.to_string_lossy(),
         Vec::new(),
         listed,
@@ -1092,13 +1093,14 @@ async fn load_thread(
     let loaded = loaded?;
     let options = loaded.config_options.unwrap_or_default();
     open.id = Some(SessionId::new(id));
-    open.options = options.clone();
+    open.options = options;
+    pin_ask_mode(connection, open).await;
     let listed = commands.borrow().clone();
     Ok(desk::opened_from(
         id,
         &preview,
         &updated_at,
-        &options,
+        &open.options,
         &session_cwd.to_string_lossy(),
         desk::lines_from(&captured),
         listed,
@@ -1123,6 +1125,22 @@ async fn list_sessions(
             .map(|listed| listed.sessions)
             .map_err(acp_message),
     }
+}
+
+/// A mode that decides alone becomes the mode that asks the client.
+///
+/// A failed `session/set_config_option` leaves the session in the agent mode.
+async fn pin_ask_mode(
+    connection: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
+    open: &mut OpenSession,
+) {
+    let Some(pin) = desk::mode_pin(&open.options) else {
+        return;
+    };
+    // A failed set leaves the session in the mode the agent returned.
+    let _asked = set_option(connection, open, &pin.id, &pin.value)
+        .await
+        .is_ok();
 }
 
 async fn set_option(
@@ -1594,20 +1612,26 @@ fn is_plan_path(raw: &str) -> bool {
     if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
         return false;
     }
-    path.components().any(|component| {
-        matches!(component, std::path::Component::Normal(name) if name == "plans")
-    })
+    path.components()
+        .any(|component| matches!(component, std::path::Component::Normal(name) if name == "plans"))
 }
 
 fn read_plan_file(raw: &str) -> Option<String> {
     let path = plan_file_path(raw)?;
     let file = std::fs::File::open(path).ok()?;
     let mut text = String::new();
-    std::io::Read::take(file, (mancer_protocol::MAX_PLAN_BODY as u64).saturating_add(8))
-        .read_to_string(&mut text)
-        .ok()?;
+    std::io::Read::take(
+        file,
+        (mancer_protocol::MAX_PLAN_BODY as u64).saturating_add(8),
+    )
+    .read_to_string(&mut text)
+    .ok()?;
     let text = text.trim();
-    if text.is_empty() { None } else { Some(text.to_string()) }
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
 }
 
 /// An absolute plan file under `.claude/plans` or `.cursor/plans`.
@@ -1790,10 +1814,10 @@ mod tests {
         InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
         PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PlanMarkdown,
         PlanRemoved, PlanUpdate, PlanUpdateContent, PromptRequest, PromptResponse,
-        RequestPermissionOutcome,
-        RequestPermissionRequest, SessionCapabilities, SessionDeleteCapabilities, SessionId,
-        SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
-        ToolCallUpdate, ToolCallUpdateFields, UnstructuredCommandInput,
+        RequestPermissionOutcome, RequestPermissionRequest, SessionCapabilities,
+        SessionDeleteCapabilities, SessionId, SessionNotification, SessionUpdate, StopReason,
+        TextContent, ToolCall, ToolCallContent, ToolCallUpdate, ToolCallUpdateFields,
+        UnstructuredCommandInput,
     };
     use agent_client_protocol::{Agent, on_receive_notification, on_receive_request};
     use mancer_protocol::Decision;
@@ -1886,12 +1910,12 @@ mod tests {
     fn a_claude_plan_file_write_opens_the_document() {
         let note = SessionNotification::new(
             "s",
-            SessionUpdate::ToolCall(
-                ToolCall::new("call-plan", "Write").raw_input(serde_json::json!({
+            SessionUpdate::ToolCall(ToolCall::new("call-plan", "Write").raw_input(
+                serde_json::json!({
                     "file_path": "/home/nick/.claude/plans/humble-greeting-yeti.md",
                     "content": "# Test plan\n\nShip it.\n"
-                })),
-            ),
+                }),
+            )),
         );
         let update = note_to_update(&note).expect("update");
         assert_eq!(update.plan_title, "Test plan");
@@ -1905,12 +1929,12 @@ mod tests {
     fn a_cursor_plan_field_opens_the_document_and_the_todos() {
         let note = SessionNotification::new(
             "s",
-            SessionUpdate::ToolCall(
-                ToolCall::new("call-plan", "Create plan").raw_input(serde_json::json!({
+            SessionUpdate::ToolCall(ToolCall::new("call-plan", "Create plan").raw_input(
+                serde_json::json!({
                     "plan": "# Add the route\n\n## Overview\n\nShip the route.\n",
                     "todos": [{ "content": "Add the route", "status": "pending" }]
-                })),
-            ),
+                }),
+            )),
         );
         let update = note_to_update(&note).expect("update");
         assert_eq!(update.plan_title, "Add the route");
@@ -1923,12 +1947,12 @@ mod tests {
     fn a_workspace_plans_file_opens_the_document() {
         let note = SessionNotification::new(
             "s",
-            SessionUpdate::ToolCall(
-                ToolCall::new("call-plan", "Write").raw_input(serde_json::json!({
+            SessionUpdate::ToolCall(ToolCall::new("call-plan", "Write").raw_input(
+                serde_json::json!({
                     "file_path": "docs/plans/test-plan.md",
                     "content": "# Test Plan (scratch)\n\nDo not implement it.\n"
-                })),
-            ),
+                }),
+            )),
         );
         let update = note_to_update(&note).expect("update");
         assert_eq!(update.plan_title, "Test Plan (scratch)");
@@ -1939,12 +1963,12 @@ mod tests {
     fn an_ordinary_write_does_not_open_a_plan() {
         let note = SessionNotification::new(
             "s",
-            SessionUpdate::ToolCall(
-                ToolCall::new("call-1", "Write").raw_input(serde_json::json!({
+            SessionUpdate::ToolCall(ToolCall::new("call-1", "Write").raw_input(
+                serde_json::json!({
                     "file_path": "/work/src/main.rs",
                     "content": "# Not a plan\n"
-                })),
-            ),
+                }),
+            )),
         );
         let update = note_to_update(&note).expect("update");
         assert!(update.plan_body.is_empty());
