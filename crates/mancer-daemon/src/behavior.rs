@@ -14,6 +14,25 @@ pub fn review(proposal: &Path) -> Result<ProposerView, String> {
     behavior::read_proposer(proposal).map_err(|error| error.to_string())
 }
 
+/// Read the proposal named by `id` under the Harn home.
+pub fn show(id: &str) -> Result<ProposerView, String> {
+    let path = harn::behavior::proposal_dir(&harn::behavior::home(), id)
+        .map_err(|error| error.to_string())?;
+    review(&path)
+}
+
+/// Copy the proposal named by `id` into the user Lua directory.
+pub fn adopt_id(id: &str) -> Result<(), String> {
+    let path = harn::behavior::proposal_dir(&harn::behavior::home(), id)
+        .map_err(|error| error.to_string())?;
+    let config =
+        harn::Config::load(harn::CliOverrides::default()).map_err(|error| error.to_string())?;
+    let Some(lua_dir) = config.user_lua_dir() else {
+        return Err("lua directory is missing".to_string());
+    };
+    adopt(&path, lua_dir)
+}
+
 /// Copy accepted behavior Lua into the Harn config directory.
 ///
 /// The destination is the Harn Lua directory. A `.mancer` path is refused.
@@ -61,7 +80,7 @@ mod tests {
     const ROLE: &str = r#"harn.role({
   name = "explorer",
   tools = { "read", "ls", "grep" },
-  instructions = "Read the named paths.",
+  instructions = "Read the named paths.\ndone: yes",
 })
 "#;
 

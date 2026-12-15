@@ -671,6 +671,50 @@ Result: `{}`
 
 `mancerd` removes the worktree and force-deletes the review branch, even when the branch has unmerged commits. It keeps `refs/mancer/archive/<id>` and moves the thread log to `archive/<agent>/<thread_id>.jsonl`. `thread/mount` puts an old `.mancer/worktrees/<id>` tree back.
 
+## Behavior methods
+
+These calls read a Harn behavior proposal. They do not open a pull request.
+
+The id is 1 to 64 characters. Use lowercase letters, digits, and `-`.
+
+Who can reach them: the one local client on the Unix socket.
+Worst input: a proposal id. The daemon resolves it under the Harn home.
+A failure returns a static error. The show result includes the one behavior file.
+
+### `behavior/show`
+
+Params:
+
+```json
+{ "session_id": "...", "id": "role-fix" }
+```
+
+Result:
+
+```json
+{ "conversation_id": "abc123", "command_id": "c1", "verifier": "fail", "file": "roles.lua", "action": "the role text missed the path", "source": "harn.role({ ... })" }
+```
+
+The result does not include the session transcript.
+
+### `behavior/adopt`
+
+Params:
+
+```json
+{ "session_id": "...", "id": "role-fix" }
+```
+
+Result:
+
+```json
+{ "id": "role-fix" }
+```
+
+This call copies prompt, role, and middleware Lua into the Harn config after `turns/evals` passes.
+It leaves daemon files and permission files in place.
+A missing stamp returns `turns/evals has not passed`.
+
 ## Worktree methods
 
 ### `worktree/get`

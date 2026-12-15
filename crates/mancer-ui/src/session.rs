@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
+use serde_json::Value;
+
 use mancer_protocol::{
     AgentConfig, AgentSection, BotConfig, BotId, BotSummary, Client, Decision, FeatureFlags,
     FsEntry, FsFile, FsWritten, GitBranchList, GitCommitMessage, GitDiff, GitGraph, GitRepoInfo,
@@ -102,6 +104,10 @@ pub(crate) enum Note {
     ReviewFailed {
         id: String,
         message: String,
+    },
+    Behavior {
+        text: String,
+        error: String,
     },
     FsListed {
         root: String,
@@ -232,6 +238,8 @@ pub(crate) enum Command {
     Reviews {
         folder: String,
     },
+    BehaviorShow(String),
+    BehaviorAdopt(String),
     Jobs,
     JobRun(String),
     JobPause(String),
@@ -518,6 +526,14 @@ impl Link {
 
     pub(crate) fn reviews(&self, folder: String) {
         let _ = self.commands.send(Command::Reviews { folder });
+    }
+
+    pub(crate) fn behavior_show(&self, id: String) {
+        let _ = self.commands.send(Command::BehaviorShow(id));
+    }
+
+    pub(crate) fn behavior_adopt(&self, id: String) {
+        let _ = self.commands.send(Command::BehaviorAdopt(id));
     }
 
     pub(crate) fn jobs(&self) {
@@ -1132,6 +1148,26 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
                 message: error.to_string(),
             },
         },
+        Command::BehaviorShow(id) => match client.behavior_show(&session, &id) {
+            Ok(value) => Note::Behavior {
+                text: behavior_text(&value),
+                error: String::new(),
+            },
+            Err(error) => Note::Behavior {
+                text: String::new(),
+                error: error.to_string(),
+            },
+        },
+        Command::BehaviorAdopt(id) => match client.behavior_adopt(&session, &id) {
+            Ok(()) => Note::Behavior {
+                text: format!("{id} is in the Harn config."),
+                error: String::new(),
+            },
+            Err(error) => Note::Behavior {
+                text: String::new(),
+                error: error.to_string(),
+            },
+        },
         Command::Reviews { folder } => match client.reviews(&session, &folder) {
             Ok(rows) => Note::Reviews(rows),
             Err(error) => Note::ReviewFailed {
@@ -1403,6 +1439,19 @@ fn launch_browser(raw_url: &str) {
     {
         let _ = url;
     }
+}
+
+fn behavior_text(value: &Value) -> String {
+    let field = |key| value.get(key).and_then(|item| item.as_str()).unwrap_or("");
+    format!(
+        "conversation_id={}\ncommand_id={}\nverifier={}\nfile={}\naction={}\n{}",
+        field("conversation_id"),
+        field("command_id"),
+        field("verifier"),
+        field("file"),
+        field("action"),
+        field("source"),
+    )
 }
 
 #[cfg(not(test))]

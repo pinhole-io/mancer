@@ -128,6 +128,7 @@ impl Desk {
             ComboboxState::new(SearchableVec::new(Vec::new()), vec![], window, cx).searchable(true)
         });
         let model_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
+        let behavior_id = cx.new(|cx| InputState::new(window, cx).placeholder("proposal id"));
         cx.subscribe(&model_query, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -246,6 +247,9 @@ impl Desk {
             workspace_touched: false,
             worktree_config: None,
             worktree_notice: String::new(),
+            behavior_id,
+            behavior_text: String::new(),
+            behavior_error: String::new(),
             pane: if std::env::var_os("MANCER_STYLEGUIDE").is_some() {
                 Pane::Settings
             } else {
