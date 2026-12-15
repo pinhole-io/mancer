@@ -39,7 +39,6 @@ pub(crate) enum Section {
     Agents,
     Bots,
     Worktrees,
-    Behavior,
     Style,
 }
 
@@ -77,7 +76,6 @@ const NAV: &[(&str, Section)] = &[
     ("Agents", Section::Agents),
     ("Bots", Section::Bots),
     ("Worktrees", Section::Worktrees),
-    ("Behavior", Section::Behavior),
 ];
 
 /// The settings page. A sidebar lists Appearance, Editor, Features, Models, Agents, and Bots.
@@ -182,7 +180,6 @@ fn page(desk: &mut Desk, cx: &mut Context<Desk>, section: Section, fonts: &[Stri
         }
         Section::Bots => bot_builder::view(cx, &desk.bots, &desk.bot_builder).into_any_element(),
         Section::Worktrees => worktrees_page(desk, cx).into_any_element(),
-        Section::Behavior => behavior_page(desk, cx).into_any_element(),
         Section::Style => style_page(cx, desk.guide.as_ref()).into_any_element(),
     }
 }
@@ -260,71 +257,6 @@ fn worktrees_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement
                 cx.notify();
             })),
     )
-}
-
-fn behavior_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
-    let mut column = div()
-        .id("settings-behavior")
-        .flex_1()
-        .min_w(px(0.))
-        .overflow_y_scroll()
-        .p_4()
-        .flex()
-        .flex_col()
-        .gap_2();
-    column = column.child(
-        div()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child("Show a Harn behavior proposal, then copy it into the Harn config."),
-    );
-    column = column.child(Input::new(&desk.behavior_id).small());
-    column = column.child(
-        div()
-            .flex()
-            .gap_2()
-            .child(
-                button("behavior-show")
-                    .label("Show")
-                    .small()
-                    .outline()
-                    .on_click(cx.listener(|desk, _, _, cx| {
-                        let id = desk.behavior_id.read(cx).value().trim().to_string();
-                        desk.behavior_error.clear();
-                        desk.link.behavior_show(id);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                button("behavior-adopt")
-                    .label("Adopt")
-                    .small()
-                    .outline()
-                    .on_click(cx.listener(|desk, _, _, cx| {
-                        let id = desk.behavior_id.read(cx).value().trim().to_string();
-                        desk.behavior_error.clear();
-                        desk.link.behavior_adopt(id);
-                        cx.notify();
-                    })),
-            ),
-    );
-    if !desk.behavior_error.is_empty() {
-        column = column.child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().danger)
-                .child(desk.behavior_error.clone()),
-        );
-    }
-    if !desk.behavior_text.is_empty() {
-        column = column.child(
-            div()
-                .text_sm()
-                .whitespace_normal()
-                .child(desk.behavior_text.clone()),
-        );
-    }
-    column
 }
 
 fn appearance(cx: &mut Context<Desk>, fonts: &[String]) -> impl gpui::IntoElement {

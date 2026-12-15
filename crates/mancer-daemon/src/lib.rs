@@ -1,7 +1,6 @@
 //! Closed daemon. The window talks to this process over the local socket.
 
 mod agents;
-mod behavior;
 mod bots;
 mod checkpoint;
 mod chief;

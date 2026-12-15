@@ -790,16 +790,6 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
                 );
             }
         }
-        ClientFrame::BehaviorShow {
-            id,
-            session_id,
-            proposal_id,
-        } => behavior_call(hub, conn_id, id, &session_id, proposal_id, false),
-        ClientFrame::BehaviorAdopt {
-            id,
-            session_id,
-            proposal_id,
-        } => behavior_call(hub, conn_id, id, &session_id, proposal_id, true),
         ClientFrame::ReviewToss {
             id,
             session_id,
@@ -1520,42 +1510,6 @@ fn terminal_call(
         Ok(value) => hub.send_result(conn_id, id, &value),
         Err(message) => hub.send_error(conn_id, Some(id), CODE_INTERNAL, &message),
     }
-}
-
-fn behavior_call(
-    hub: &Arc<Hub>,
-    conn_id: ConnId,
-    id: u64,
-    session: &SessionId,
-    proposal_id: String,
-    adopt: bool,
-) {
-    if let Err((code, message)) = hub.check_session(conn_id, session) {
-        hub.send_error(conn_id, Some(id), code, message);
-        return;
-    }
-    let worker = Arc::clone(hub);
-    tokio::task::spawn_blocking(move || {
-        let result = if adopt {
-            crate::behavior::adopt_id(&proposal_id)
-                .map(|()| serde_json::json!({ "id": proposal_id }))
-        } else {
-            crate::behavior::show(&proposal_id).map(|view| {
-                serde_json::json!({
-                    "conversation_id": view.conversation_id,
-                    "command_id": view.command_id,
-                    "verifier": view.verifier,
-                    "file": view.file,
-                    "action": view.action,
-                    "source": view.source,
-                })
-            })
-        };
-        match result {
-            Ok(value) => worker.send_result(conn_id, id, &value),
-            Err(message) => worker.send_error(conn_id, Some(id), CODE_INTERNAL, &message),
-        }
-    });
 }
 
 fn job_call(

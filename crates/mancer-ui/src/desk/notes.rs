@@ -234,11 +234,6 @@ impl Desk {
                         self.review.review_error.clear();
                     }
                 }
-                Note::Behavior { text, error } => {
-                    self.behavior_text = text;
-                    self.behavior_error = error;
-                    cx.notify();
-                }
                 Note::ReviewFailed { id, message } => {
                     if id.is_empty() || self.review.review_id.as_deref() == Some(id.as_str()) {
                         self.review.review_error = message;

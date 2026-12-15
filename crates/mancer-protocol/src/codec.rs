@@ -10,25 +10,24 @@ use crate::git::{
 use crate::message::{
     AgentConfig, BotConfig, BotId, Decision, FeatureFlags, JobSave, MAX_AGENT_ARGS, MAX_AGENTS,
     MAX_FS_BYTES, MAX_HOST_FOLDER, MAX_LOG_TEXT, MAX_TERMINAL_WRITE, METHOD_APPROVAL_LIST,
-    METHOD_BEHAVIOR_ADOPT, METHOD_BEHAVIOR_SHOW, METHOD_BOT_DELETE, METHOD_BOT_LIST,
-    METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE,
-    METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CLEAR, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
-    METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT, METHOD_FEATURES_GET, METHOD_FEATURES_SET,
-    METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_BRANCHES, METHOD_GIT_CHECKOUT,
-    METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_FETCH,
-    METHOD_GIT_GENERATE_COMMIT_MESSAGE, METHOD_GIT_GRAPH, METHOD_GIT_PULL, METHOD_GIT_PUSH,
-    METHOD_GIT_REPOS, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_SYNC, METHOD_GIT_UNSTAGE,
-    METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN,
-    METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PROMPT,
-    METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS,
-    METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART,
-    METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START, METHOD_TERMINAL_CLOSE,
-    METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING,
-    METHOD_THREAD_COMMENT, METHOD_THREAD_LOG, METHOD_THREAD_MOUNT, METHOD_THREAD_REWIND,
-    METHOD_THREADS, METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, OpenTarget, RequestId,
-    ServerNotice, SessionId, TurnSource, WorkspacePlan, valid_agent_name, valid_agent_word,
-    valid_host_folder, valid_job_target, valid_terminal_grid, valid_terminal_id, valid_thread_id,
-    valid_workspace_path,
+    METHOD_BOT_DELETE, METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE,
+    METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CLEAR,
+    METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT,
+    METHOD_FEATURES_GET, METHOD_FEATURES_SET, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE,
+    METHOD_GIT_BRANCHES, METHOD_GIT_CHECKOUT, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
+    METHOD_GIT_DISCARD, METHOD_GIT_FETCH, METHOD_GIT_GENERATE_COMMIT_MESSAGE, METHOD_GIT_GRAPH,
+    METHOD_GIT_PULL, METHOD_GIT_PUSH, METHOD_GIT_REPOS, METHOD_GIT_STAGE, METHOD_GIT_STATUS,
+    METHOD_GIT_SYNC, METHOD_GIT_UNSTAGE, METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE,
+    METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
+    METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
+    METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
+    METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
+    METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE,
+    METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG, METHOD_THREAD_MOUNT,
+    METHOD_THREAD_REWIND, METHOD_THREADS, METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, OpenTarget,
+    RequestId, ServerNotice, SessionId, TurnSource, WorkspacePlan, valid_agent_name,
+    valid_agent_word, valid_host_folder, valid_job_target, valid_terminal_grid, valid_terminal_id,
+    valid_thread_id, valid_workspace_path,
 };
 use crate::socket::{MAX_FRAME_BYTES, set_mode};
 
@@ -155,16 +154,6 @@ pub enum ClientFrame {
         session_id: SessionId,
         folder: String,
         review_id: String,
-    },
-    BehaviorShow {
-        id: u64,
-        session_id: SessionId,
-        proposal_id: String,
-    },
-    BehaviorAdopt {
-        id: u64,
-        session_id: SessionId,
-        proposal_id: String,
     },
     JobList {
         id: u64,
@@ -756,22 +745,6 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
                 session_id,
                 folder,
                 review_id,
-            },
-            Err(message) => reject_params(id, message),
-        },
-        METHOD_BEHAVIOR_SHOW => match proposal_id_params(&params) {
-            Ok((session_id, proposal_id)) => ClientFrame::BehaviorShow {
-                id,
-                session_id,
-                proposal_id,
-            },
-            Err(message) => reject_params(id, message),
-        },
-        METHOD_BEHAVIOR_ADOPT => match proposal_id_params(&params) {
-            Ok((session_id, proposal_id)) => ClientFrame::BehaviorAdopt {
-                id,
-                session_id,
-                proposal_id,
             },
             Err(message) => reject_params(id, message),
         },
@@ -1549,22 +1522,6 @@ fn job_save_params(params: &Value) -> Result<(SessionId, JobSave), String> {
     ))
 }
 
-fn proposal_id_params(params: &Value) -> Result<(SessionId, String), String> {
-    let session_id = session_params(params)?;
-    let proposal_id = required_str(params, "id")?;
-    if !valid_proposal_id(&proposal_id) {
-        return Err("invalid proposal id".to_string());
-    }
-    Ok((session_id, proposal_id))
-}
-
-fn valid_proposal_id(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id
-            .chars()
-            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
-}
-
 fn job_id_params(params: &Value) -> Result<(SessionId, String), String> {
     let session_id = session_params(params)?;
     let job_id = required_str(params, "id")?;
@@ -2114,34 +2071,6 @@ mod tests {
             } if code == CODE_PARAMS && message == "invalid agent name" => Ok(()),
             _ => Err(ProtocolError::Message(
                 "config/set accepted a bad name".to_string(),
-            )),
-        }
-    }
-
-    #[test]
-    fn behavior_show_rejects_an_uppercase_id() -> Result<(), ProtocolError> {
-        let frame = decode_client_frame(
-            br#"{"jsonrpc":"2.0","id":8,"method":"behavior/show","params":{"session_id":"s1","id":"role-fix"}}"#,
-        );
-        if !matches!(
-            frame,
-            ClientFrame::BehaviorShow { proposal_id, .. } if proposal_id == "role-fix"
-        ) {
-            return Err(ProtocolError::Message(
-                "behavior/show did not parse".to_string(),
-            ));
-        }
-        let frame = decode_client_frame(
-            br#"{"jsonrpc":"2.0","id":9,"method":"behavior/adopt","params":{"session_id":"s1","id":"Fix"}}"#,
-        );
-        match frame {
-            ClientFrame::Reject {
-                id: Some(9),
-                code,
-                message,
-            } if code == CODE_PARAMS && message == "invalid proposal id" => Ok(()),
-            _ => Err(ProtocolError::Message(
-                "behavior/adopt accepted an uppercase id".to_string(),
             )),
         }
     }
