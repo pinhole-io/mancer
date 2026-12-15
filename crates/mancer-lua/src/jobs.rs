@@ -33,12 +33,15 @@ pub struct FireReport {
     pub project: Option<String>,
     pub emits: Vec<String>,
     pub worktree: bool,
+    /// The callback asked for one habits review.
+    pub habits: bool,
 }
 
 struct FireState {
     session: Mutex<Option<SessionAsk>>,
     emits: Mutex<Vec<String>>,
     notes: Mutex<Vec<String>>,
+    habits: Mutex<bool>,
 }
 
 struct SessionAsk {
@@ -51,6 +54,13 @@ struct SessionAsk {
 impl UserData for FireState {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("session", |_lua, this, spec: Table| {
+            if *this
+                .habits
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+            {
+                return Err(mlua::Error::external("a job records one review"));
+            }
             if this
                 .session
                 .lock()
@@ -92,6 +102,25 @@ impl UserData for FireState {
                 prompt,
                 worktree,
             });
+            Ok(())
+        });
+        methods.add_method("habits", |_lua, this, (): ()| {
+            if this
+                .session
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_some()
+            {
+                return Err(mlua::Error::external("a job records one session"));
+            }
+            let mut habits = this
+                .habits
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if *habits {
+                return Err(mlua::Error::external("a job records one review"));
+            }
+            *habits = true;
             Ok(())
         });
     }
@@ -213,6 +242,7 @@ pub fn fire(
         session: Mutex::new(None),
         emits: Mutex::new(Vec::new()),
         notes: Mutex::new(Vec::new()),
+        habits: Mutex::new(false),
     })?;
     lua.set_named_registry_value("mancer_fire", state.clone())?;
     let event_table = lua.create_table()?;
@@ -264,6 +294,10 @@ pub fn fire(
         .as_ref()
         .and_then(|session| (!session.project.is_empty()).then(|| session.project.clone()));
     let worktree = session.as_ref().is_some_and(|session| session.worktree);
+    let habits = *state
+        .habits
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     Ok(FireReport {
         result: result_text(session.as_ref(), &notes),
         message: message_text(session.as_ref(), &notes),
@@ -272,6 +306,7 @@ pub fn fire(
         project,
         emits,
         worktree,
+        habits,
     })
 }
 

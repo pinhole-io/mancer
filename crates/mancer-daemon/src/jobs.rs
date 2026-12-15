@@ -292,15 +292,25 @@ impl JobHost {
         let fired = lua.fire_event(name, event, &payload);
         let job_failed = fired.is_err();
         let (result, message, prompt, agent, project, emits, worktree) = match fired {
-            Ok(report) => (
-                report.result,
-                report.message,
-                report.prompt,
-                report.agent,
-                report.project,
-                report.emits,
-                report.worktree,
-            ),
+            Ok(report) => {
+                let (result, message) = if report.habits {
+                    match harn::habits::review_blocking() {
+                        Ok(text) => (text.clone(), text),
+                        Err(error) => (error.clone(), error),
+                    }
+                } else {
+                    (report.result, report.message)
+                };
+                (
+                    result,
+                    message,
+                    report.prompt,
+                    report.agent,
+                    report.project,
+                    report.emits,
+                    report.worktree,
+                )
+            }
             Err(error) => {
                 let text = error.to_string();
                 (

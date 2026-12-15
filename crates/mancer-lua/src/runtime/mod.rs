@@ -182,6 +182,8 @@ pub struct JobFire {
     pub project: Option<String>,
     pub emits: Vec<String>,
     pub worktree: bool,
+    /// The callback asked for one habits review.
+    pub habits: bool,
 }
 
 impl From<FireReport> for JobFire {
@@ -194,6 +196,7 @@ impl From<FireReport> for JobFire {
             project: report.project,
             emits: report.emits,
             worktree: report.worktree,
+            habits: report.habits,
         }
     }
 }
@@ -1912,6 +1915,37 @@ return mancer.middleware({
         assert_eq!(crashed.project.as_deref(), Some("api"));
         if !crashed.result.contains("project=api") {
             return Err(LuaError::Message(crashed.result));
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_habits_callback_requests_a_review_and_no_session() -> Result<(), LuaError> {
+        let dir = std::env::temp_dir().join(format!(
+            "mancer-lua-habits-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let automations = dir.join("automations");
+        fs::create_dir_all(&automations).map_err(|source| LuaError::Io {
+            path: automations.clone(),
+            source,
+        })?;
+        let file = automations.join("habits.lua");
+        fs::write(
+            &file,
+            "-- @mancer managed\nmancer.every(\"daily 08:00\", {\n  name = \"habits\",\n  catch_up = \"skip\",\n  overlap = \"skip\",\n  rate = \"24h\",\n}, function(ctx)\n  ctx:habits()\nend)\n",
+        )
+        .map_err(|source| LuaError::Io { path: file, source })?;
+        let runtime = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))?;
+        let fired = runtime.fire_job("habits", "", "")?;
+        if !fired.habits || !fired.prompt.is_empty() || fired.worktree {
+            return Err(LuaError::Message(fired.result));
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
