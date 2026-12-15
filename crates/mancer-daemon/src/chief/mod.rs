@@ -19,7 +19,8 @@ use jig::{
 };
 use mancer_lua::{Runtime, SystemMode};
 use mancer_protocol::{
-    DeletedThread, LineRole, ModelList, OpenedThread, ServerNotice, TranscriptLine, TurnSource,
+    DeletedThread, LineRole, ModelList, OpenedThread, PlanStep, ServerNotice, TranscriptLine,
+    TurnSource,
 };
 use porque::AgentScope;
 use serde_json::{Value, json};
@@ -50,7 +51,7 @@ const CHIEF_DRIVERS: &[&str] = &[CHIEF_LANE_ID];
 
 static CHIEF_SPEC: AgentSpec = AgentSpec {
     id: "mancer-chief",
-    prompt: "You are the resident Mancer Chief coordinating threads, autonomous microVM bots, supervised services, scheduled automations, and git review worktrees across the desk. Reply directly to greetings and conversational messages without calling tools. Inspect state with read actions before mutating, delegate focused coding or browser tasks to bots or agent sessions when helpful, and report concise status. An empty sessions_list means the desk has no threads. That result is complete. Do not call the same read tool again. sessions_list returns titles only. sessions_read returns the conversation for one thread.",
+    prompt: "You are the resident Mancer Chief coordinating threads, autonomous microVM bots, supervised services, scheduled automations, and git review worktrees across the desk. Reply directly to greetings and conversational messages without calling tools. Inspect state with read actions before mutating, delegate focused coding or browser tasks to bots or agent sessions when helpful, and report concise status. When you delegate, write the prompt as the user and include the context they gave you. The receiver sees only that prompt. Do not mention a handoff or that someone else is asking. Use plans_save to publish a plan on this thread. A plan has a title, a markdown body, and steps. plans_read returns the saved plan. An empty sessions_list means the desk has no threads. That result is complete. Do not call the same read tool again. sessions_list returns titles only. sessions_read returns the conversation for one thread.",
     instructions: "",
     tools: ToolPolicy {
         single_attended: ToolSet::Only(CHIEF_TOOL_NAMES),
@@ -102,6 +103,24 @@ struct ChiefThreadState {
     transcript: Vec<ChatMessage>,
     /// Engineering loop. This is not one of `lines`.
     loop_state: Option<Value>,
+    plan_title: String,
+    plan_body: String,
+    plan: Vec<PlanStep>,
+}
+
+fn new_chief_thread(id: String, folder: Option<String>) -> ChiefThreadState {
+    ChiefThreadState {
+        id,
+        title: "Chief".to_string(),
+        updated_at: utc_stamp(),
+        folder,
+        lines: Vec::new(),
+        transcript: Vec::new(),
+        loop_state: None,
+        plan_title: String::new(),
+        plan_body: String::new(),
+        plan: Vec::new(),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -116,7 +135,7 @@ pub(crate) struct ChiefHost {
     http: HttpClient,
     settings: Settings,
     state_path: PathBuf,
-    state: Mutex<PersistedChiefState>,
+    state: Arc<Mutex<PersistedChiefState>>,
     project: PathBuf,
     hub: Arc<Hub>,
     lua: Arc<Runtime>,
@@ -153,7 +172,7 @@ impl ChiefHost {
             http,
             settings: settings.clone(),
             state_path,
-            state: Mutex::new(persisted),
+            state: Arc::new(Mutex::new(persisted)),
             project: settings.project.clone(),
             hub: deps.hub,
             lua: deps.lua,
@@ -170,7 +189,18 @@ impl ChiefHost {
         thread_id: Option<&str>,
         folder: Option<&str>,
     ) -> OpenedThread {
-        let (tid, opened_lines, opened_title, opened_updated, opened_folder, model, thinking) = {
+        let (
+            tid,
+            opened_lines,
+            opened_title,
+            opened_updated,
+            opened_folder,
+            model,
+            thinking,
+            plan,
+            plan_title,
+            plan_body,
+        ) = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let tid = resolve_chief_thread_id(thread_id);
             let default_folder = folder
@@ -180,15 +210,7 @@ impl ChiefHost {
             let entry = guard
                 .threads
                 .entry(tid.clone())
-                .or_insert_with(|| ChiefThreadState {
-                    id: tid.clone(),
-                    title: "Chief".to_string(),
-                    updated_at: utc_stamp(),
-                    folder: default_folder,
-                    lines: Vec::new(),
-                    transcript: Vec::new(),
-                    loop_state: None,
-                });
+                .or_insert_with(|| new_chief_thread(tid.clone(), default_folder));
             if tid == CHIEF_DEFAULT_THREAD {
                 entry.title = "Chief".to_string();
             }
@@ -199,6 +221,9 @@ impl ChiefHost {
             let opened_title = entry.title.clone();
             let opened_updated = entry.updated_at.clone();
             let opened_folder = entry.folder.clone();
+            let plan = entry.plan.clone();
+            let plan_title = entry.plan_title.clone();
+            let plan_body = entry.plan_body.clone();
             let model = guard.model.clone();
             let thinking = guard.thinking.clone();
             save_state(&self.state_path, &guard);
@@ -210,6 +235,9 @@ impl ChiefHost {
                 opened_folder,
                 model,
                 thinking,
+                plan,
+                plan_title,
+                plan_body,
             )
         };
 
@@ -230,9 +258,9 @@ impl ChiefHost {
             models: list.models,
             lines: opened_lines,
             commands: Vec::new(),
-            plan: Vec::new(),
-            plan_title: String::new(),
-            plan_body: String::new(),
+            plan,
+            plan_title,
+            plan_body,
             records: Vec::new(),
             log_seq: 0,
         }
@@ -346,14 +374,11 @@ impl ChiefHost {
             let entry = guard
                 .threads
                 .entry(thread_id.to_string())
-                .or_insert_with(|| ChiefThreadState {
-                    id: thread_id.to_string(),
-                    title: "Chief".to_string(),
-                    updated_at: utc_stamp(),
-                    folder: Some(self.project.display().to_string()),
-                    lines: Vec::new(),
-                    transcript: Vec::new(),
-                    loop_state: None,
+                .or_insert_with(|| {
+                    new_chief_thread(
+                        thread_id.to_string(),
+                        Some(self.project.display().to_string()),
+                    )
                 });
             let folder = folder_override
                 .map(Path::to_path_buf)
@@ -424,6 +449,8 @@ impl ChiefHost {
                 jobs: Arc::clone(&self.jobs),
                 services: Arc::clone(&self.services),
                 sessions: Arc::clone(&self.sessions),
+                state: Arc::clone(&self.state),
+                state_path: self.state_path.clone(),
             },
         )
         .await?;
@@ -669,6 +696,21 @@ fn load_state(path: &Path) -> PersistedChiefState {
                     lines,
                     transcript,
                     loop_state: item.get("loop").filter(|value| value.is_object()).cloned(),
+                    plan_title: item
+                        .get("plan_title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    plan_body: item
+                        .get("plan_body")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    plan: item
+                        .get("plan")
+                        .cloned()
+                        .and_then(|value| serde_json::from_value::<Vec<PlanStep>>(value).ok())
+                        .unwrap_or_default(),
                 },
             );
         }
@@ -693,6 +735,9 @@ fn save_state(path: &Path, state: &PersistedChiefState) {
                 "lines": entry.lines,
                 "transcript": entry.transcript,
                 "loop": entry.loop_state,
+                "plan_title": entry.plan_title,
+                "plan_body": entry.plan_body,
+                "plan": entry.plan,
             })
         })
         .collect();

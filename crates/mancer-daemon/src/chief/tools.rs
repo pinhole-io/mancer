@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use mancer_lua::{Outcome, Runtime};
 use mancer_protocol::{
-    BotConfig, BotId, BotVmMode, Decision, RequestSource, ToolKind, valid_host_folder,
+    BotConfig, BotId, BotVmMode, Decision, PlanStep, RequestSource, ServerNotice, ToolKind,
+    TurnSource, valid_host_folder,
 };
 use serde_json::{Map, Value, json};
 use superglue::tools::{
@@ -30,6 +31,7 @@ pub(super) const CHIEF_TOOL_NAMES: &[&str] = &[
     "bots_delegate",
     "bots_wake",
     "bots_pause",
+    "agents_list",
     "sessions_list",
     "sessions_read",
     "sessions_delegate",
@@ -43,6 +45,8 @@ pub(super) const CHIEF_TOOL_NAMES: &[&str] = &[
     "services_restart",
     "reviews_list",
     "reviews_diff",
+    "plans_read",
+    "plans_save",
 ];
 
 #[derive(Clone)]
@@ -55,6 +59,8 @@ pub(super) struct ChiefToolContext {
     pub(super) jobs: Arc<JobHost>,
     pub(super) services: Arc<ServiceHost>,
     pub(super) sessions: Arc<dyn SessionDesk>,
+    pub(super) state: Arc<Mutex<super::PersistedChiefState>>,
+    pub(super) state_path: PathBuf,
 }
 
 pub(super) async fn register_chief_tools(
@@ -93,6 +99,7 @@ enum ChiefToolKind {
     BotsDelegate,
     BotsWake,
     BotsPause,
+    AgentsList,
     SessionsList,
     SessionsRead,
     SessionsDelegate,
@@ -106,16 +113,19 @@ enum ChiefToolKind {
     ServicesRestart,
     ReviewsList,
     ReviewsDiff,
+    PlansRead,
+    PlansSave,
 }
 
 impl ChiefToolKind {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 22] = [
         Self::BotsList,
         Self::BotsStatus,
         Self::BotsCreate,
         Self::BotsDelegate,
         Self::BotsWake,
         Self::BotsPause,
+        Self::AgentsList,
         Self::SessionsList,
         Self::SessionsRead,
         Self::SessionsDelegate,
@@ -129,6 +139,8 @@ impl ChiefToolKind {
         Self::ServicesRestart,
         Self::ReviewsList,
         Self::ReviewsDiff,
+        Self::PlansRead,
+        Self::PlansSave,
     ];
 
     fn name(self) -> &'static str {
@@ -139,6 +151,7 @@ impl ChiefToolKind {
             Self::BotsDelegate => "bots_delegate",
             Self::BotsWake => "bots_wake",
             Self::BotsPause => "bots_pause",
+            Self::AgentsList => "agents_list",
             Self::SessionsList => "sessions_list",
             Self::SessionsRead => "sessions_read",
             Self::SessionsDelegate => "sessions_delegate",
@@ -152,6 +165,8 @@ impl ChiefToolKind {
             Self::ServicesRestart => "services_restart",
             Self::ReviewsList => "reviews_list",
             Self::ReviewsDiff => "reviews_diff",
+            Self::PlansRead => "plans_read",
+            Self::PlansSave => "plans_save",
         }
     }
 
@@ -160,12 +175,14 @@ impl ChiefToolKind {
             self,
             Self::BotsList
                 | Self::BotsStatus
+                | Self::AgentsList
                 | Self::SessionsList
                 | Self::SessionsRead
                 | Self::AutomationsList
                 | Self::ServicesList
                 | Self::ReviewsList
                 | Self::ReviewsDiff
+                | Self::PlansRead
         )
     }
 }
@@ -181,6 +198,7 @@ struct ReadSnapshot {
 #[derive(Clone, PartialEq, Eq)]
 struct DelegateKey {
     prompt: String,
+    agent: Option<String>,
     thread_id: Option<String>,
     worktree: bool,
 }
@@ -338,12 +356,14 @@ impl Tool for ChiefTool {
                 tool_schema(
                     vec![
                         ("bot_id", prop_str(BOT_ID_DESC)),
-                        ("prompt", prop_str("Task instruction to send to the bot.")),
+                        ("prompt", prop_str("The user's request, written as the user, plus the context they gave you. The bot sees only this text.")),
                     ],
                     &["bot_id", "prompt"],
                 ),
             )
-            .with_description("Wake a Coven bot and immediately assign it a task prompt."),
+            .with_description(
+                "Wake a Coven bot and send the user's request. Write the prompt as the user and include the context they gave you.",
+            ),
             ChiefToolKind::BotsWake => ToolSpec::new(
                 "bots_wake",
                 tool_schema(
@@ -360,6 +380,10 @@ impl Tool for ChiefTool {
                 tool_schema(vec![("bot_id", prop_str(BOT_ID_DESC))], &["bot_id"]),
             )
             .with_description("Pause an active Coven bot and cancel any pending wake."),
+            ChiefToolKind::AgentsList => ToolSpec::new("agents_list", tool_schema(vec![], &[]))
+                .with_description(
+                    "List configured harnesses and whether each one is running. Pass a running name as agent to sessions_delegate when you open a new thread.",
+                ),
             ChiefToolKind::SessionsList => ToolSpec::new("sessions_list", tool_schema(vec![], &[]))
                 .with_description(
                     "List existing agent threads. An empty list means there are no threads. The list has titles only. Do not call this again for the same question.",
@@ -389,7 +413,13 @@ impl Tool for ChiefTool {
                 "sessions_delegate",
                 tool_schema(
                     vec![
-                        ("prompt", prop_str("Task instruction to send to an agent thread.")),
+                        ("prompt", prop_str("The user's request, written as the user, plus the context they gave you. The thread sees only this text.")),
+                        (
+                            "agent",
+                            prop_str(
+                                "Harness name from agents_list. Applies when thread_id is omitted. Omit it to use the first running harness.",
+                            ),
+                        ),
                         (
                             "thread_id",
                             prop_str(
@@ -402,7 +432,7 @@ impl Tool for ChiefTool {
                 ),
             )
             .with_description(
-                "Delegate a prompt to a coding agent session. Pass thread_id to continue that thread. Omit thread_id to open a new thread. Call this once for each delegation. Do not repeat the same delegation in one turn.",
+                "Open or continue a thread on one configured harness. Write the prompt as the user and include the context they gave you. Omit thread_id to open a new thread and pass agent from agents_list. Omit agent to use the first running harness. Pass thread_id to continue that thread. Call this once for each delegation.",
             ),
             ChiefToolKind::AutomationsList => {
                 ToolSpec::new("automations_list", tool_schema(vec![], &[]))
@@ -482,6 +512,41 @@ impl Tool for ChiefTool {
                 ),
             )
             .with_description("Read the git diff for an open review worktree."),
+            ChiefToolKind::PlansRead => ToolSpec::new("plans_read", tool_schema(vec![], &[]))
+                .with_description("Read the plan saved on this chief thread."),
+            ChiefToolKind::PlansSave => ToolSpec::new(
+                "plans_save",
+                tool_schema(
+                    vec![
+                        ("title", prop_str("Short plan title.")),
+                        (
+                            "body",
+                            prop_str("Markdown plan. The thread shows this document."),
+                        ),
+                        (
+                            "steps",
+                            json!({
+                                "type": "array",
+                                "description": "Checklist for the plan. Each item has content, and may set priority to high, medium, or low, and status to pending, in_progress, or completed.",
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "content": { "type": "string" },
+                                        "priority": { "type": "string", "enum": ["high", "medium", "low"] },
+                                        "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
+                                    },
+                                    "required": ["content"]
+                                }
+                            }),
+                        ),
+                    ],
+                    &["body"],
+                ),
+            )
+            .with_description(
+                "Replace the plan on this chief thread. Pass a markdown body and the steps. The thread shows this plan.",
+            ),
         }
     }
 
@@ -515,6 +580,7 @@ impl Tool for ChiefTool {
                 ChiefToolKind::BotsDelegate => exec_bots_delegate(&self.ctx, &arguments).await,
                 ChiefToolKind::BotsWake => exec_bots_wake(&self.ctx, &arguments).await,
                 ChiefToolKind::BotsPause => exec_bots_pause(&self.ctx, &arguments).await,
+                ChiefToolKind::AgentsList => self.ctx.sessions.list_agents().await,
                 ChiefToolKind::SessionsList => self.ctx.sessions.list_threads().await,
                 ChiefToolKind::SessionsRead => exec_sessions_read(&self.ctx, &arguments).await,
                 ChiefToolKind::SessionsDelegate => {
@@ -540,6 +606,8 @@ impl Tool for ChiefTool {
                 }
                 ChiefToolKind::ReviewsList => exec_reviews_list(&self.ctx, &arguments),
                 ChiefToolKind::ReviewsDiff => exec_reviews_diff(&self.ctx, &arguments),
+                ChiefToolKind::PlansRead => exec_plans_read(&self.ctx),
+                ChiefToolKind::PlansSave => exec_plans_save(&self.ctx, &arguments),
             };
             let value = outcome.map_err(|msg| {
                 ToolInvokeError::handler(msg, Some("chief_tool_error".to_owned()))
@@ -741,12 +809,29 @@ fn delegate_key(args: &Value) -> Result<DelegateKey, String> {
         }
         Some(_) => return Err("invalid `thread_id` (expected string)".to_string()),
     };
+    let agent = match args.get("agent") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            let name = value.trim();
+            if !mancer_protocol::valid_agent_name(name)
+                || matches!(name, "owner" | "chief" | "mine")
+            {
+                return Err("invalid `agent`".to_string());
+            }
+            Some(name.to_string())
+        }
+        Some(_) => return Err("invalid `agent`".to_string()),
+    };
     let worktree = opt_bool(args, "worktree")?;
     if thread_id.is_some() && worktree {
         return Err("worktree applies only to a new thread".to_string());
     }
+    if thread_id.is_some() && agent.is_some() {
+        return Err("agent applies only to a new thread".to_string());
+    }
     Ok(DelegateKey {
         prompt,
+        agent,
         thread_id,
         worktree,
     })
@@ -761,6 +846,7 @@ async fn exec_sessions_read(ctx: &ChiefToolContext, args: &Value) -> Result<Valu
 async fn exec_sessions_delegate(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
     let key = delegate_key(args)?;
     let prompt = key.prompt;
+    let agent = key.agent;
     let thread_id = key.thread_id;
     let worktree = key.worktree;
     require_chief_approval(
@@ -773,7 +859,13 @@ async fn exec_sessions_delegate(ctx: &ChiefToolContext, args: &Value) -> Result<
     .await?;
     let res = ctx
         .sessions
-        .prompt(&prompt, thread_id.is_none(), worktree, thread_id.as_deref())
+        .prompt_on(
+            &prompt,
+            thread_id.is_none(),
+            worktree,
+            thread_id.as_deref(),
+            agent.as_deref(),
+        )
         .await;
     let _ = ctx
         .jobs
@@ -911,6 +1003,106 @@ fn review_root(ctx: &ChiefToolContext, args: &Value) -> Result<PathBuf, String> 
 fn exec_reviews_list(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
     let root = review_root(ctx, args)?;
     review::run(&root, ReviewOp::List)
+}
+
+fn exec_plans_read(ctx: &ChiefToolContext) -> Result<Value, String> {
+    let guard = ctx
+        .state
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let entry = guard.threads.get(&ctx.thread_id);
+    Ok(json!({
+        "title": entry.map(|row| row.plan_title.clone()).unwrap_or_default(),
+        "body": entry.map(|row| row.plan_body.clone()).unwrap_or_default(),
+        "steps": entry.map(|row| row.plan.clone()).unwrap_or_default(),
+    }))
+}
+
+fn exec_plans_save(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
+    let title = plan_text(args, "title", mancer_protocol::MAX_PLAN_TITLE)?;
+    let body = plan_text(args, "body", mancer_protocol::MAX_PLAN_BODY)?;
+    let steps = plan_steps(args)?;
+    if body.is_empty() && steps.is_empty() {
+        return Err("plan is empty".to_string());
+    }
+    {
+        let mut guard = ctx
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let entry = guard
+            .threads
+            .entry(ctx.thread_id.clone())
+            .or_insert_with(|| {
+                super::new_chief_thread(
+                    ctx.thread_id.clone(),
+                    Some(ctx.folder.display().to_string()),
+                )
+            });
+        entry.plan_title = title.clone();
+        entry.plan_body = body.clone();
+        entry.plan = steps.clone();
+        entry.updated_at = crate::agents::utc_stamp();
+        super::save_state(&ctx.state_path, &guard);
+    }
+    ctx.hub.send_event(ServerNotice::Plan {
+        source: TurnSource::Chief {
+            thread_id: ctx.thread_id.clone(),
+        },
+        entries: steps.clone(),
+        title: title.clone(),
+        body: body.clone(),
+        replace_body: true,
+        replace_steps: true,
+    });
+    Ok(json!({
+        "title": title,
+        "body": body,
+        "steps": steps,
+    }))
+}
+
+fn plan_text(args: &Value, key: &str, max: usize) -> Result<String, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(value)) if !value.contains('\0') => {
+            Ok(mancer_protocol::clip_plan_text(value, max))
+        }
+        Some(_) => Err("plan text is invalid".to_string()),
+    }
+}
+
+fn plan_steps(args: &Value) -> Result<Vec<PlanStep>, String> {
+    let Some(raw) = args.get("steps") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = raw.as_array() else {
+        return Err("plan text is invalid".to_string());
+    };
+    let mut steps = Vec::new();
+    for item in items {
+        let Some(content) = item.get("content").and_then(Value::as_str) else {
+            return Err("plan text is invalid".to_string());
+        };
+        let content = content.trim();
+        if content.is_empty() {
+            continue;
+        }
+        let priority = item.get("priority").and_then(Value::as_str).unwrap_or("");
+        let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+        if content.contains('\0') || priority.contains('\0') || status.contains('\0') {
+            return Err("plan text is invalid".to_string());
+        }
+        steps.push(PlanStep {
+            content: content.to_string(),
+            priority: priority.to_string(),
+            status: status.to_string(),
+        });
+    }
+    Ok(PlanStep::bound(steps))
 }
 
 fn exec_reviews_diff(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
@@ -1062,6 +1254,10 @@ mod tests {
             jobs,
             services,
             sessions: Arc::new(DummyDesk),
+            state: Arc::new(std::sync::Mutex::new(
+                super::super::PersistedChiefState::default(),
+            )),
+            state_path: dir.join("chief-state.json"),
         })
     }
 
@@ -1097,6 +1293,7 @@ mod tests {
             ("bots_delegate", &["bot_id", "prompt"]),
             ("bots_wake", &["bot_id"]),
             ("bots_pause", &["bot_id"]),
+            ("agents_list", &[]),
             ("sessions_list", &[]),
             ("sessions_read", &["thread_id"]),
             ("sessions_delegate", &["prompt"]),
@@ -1110,7 +1307,26 @@ mod tests {
             ("services_restart", &["id"]),
             ("reviews_list", &[]),
             ("reviews_diff", &["id"]),
+            ("plans_read", &[]),
+            ("plans_save", &["body"]),
         ];
+
+        let delegate = by_name
+            .get("sessions_delegate")
+            .ok_or("missing sessions_delegate")?;
+        let voice = delegate.description.as_deref().unwrap_or("");
+        assert!(
+            voice.contains("as the user"),
+            "sessions_delegate must tell the chief to write as the user"
+        );
+        let prompt_field = &delegate.parameters_schema["properties"]["prompt"]["description"];
+        assert!(
+            prompt_field
+                .as_str()
+                .unwrap_or("")
+                .contains("written as the user"),
+            "the delegate prompt field must tell the chief to write as the user"
+        );
 
         for &(name, req) in expected_required {
             let spec = by_name.remove(name).ok_or("missing tool spec")?;
@@ -1351,6 +1567,17 @@ mod tests {
             Box::pin(async { Ok(json!({})) })
         }
 
+        fn list_agents(&self) -> BoxDeskFuture<'_, Result<Value, String>> {
+            Box::pin(async {
+                Ok(json!({
+                    "agents": [
+                        { "name": "cursor", "state": "running" },
+                        { "name": "harn", "state": "failed" }
+                    ]
+                }))
+            })
+        }
+
         fn prompt<'a>(
             &'a self,
             text: &'a str,
@@ -1358,12 +1585,24 @@ mod tests {
             worktree: bool,
             thread_id: Option<&'a str>,
         ) -> BoxDeskFuture<'a, Result<Value, String>> {
+            self.prompt_on(text, fresh, worktree, thread_id, None)
+        }
+
+        fn prompt_on<'a>(
+            &'a self,
+            text: &'a str,
+            fresh: bool,
+            worktree: bool,
+            thread_id: Option<&'a str>,
+            agent: Option<&'a str>,
+        ) -> BoxDeskFuture<'a, Result<Value, String>> {
             let mut prompts = self.prompts.lock().unwrap_or_else(|p| p.into_inner());
             prompts.push(json!({
                 "text": text,
                 "fresh": fresh,
                 "worktree": worktree,
                 "thread_id": thread_id,
+                "agent": agent,
             }));
             let id = format!("t{}", prompts.len());
             Box::pin(async move { Ok(json!({ "thread": id, "text": "ok" })) })
@@ -1440,6 +1679,106 @@ mod tests {
         assert_eq!(prompts[1]["fresh"], json!(false));
         assert_eq!(prompts[1]["thread_id"], json!("t1"));
         assert_eq!(prompts[2]["text"], json!("A different task"));
+        assert_eq!(prompts[0]["agent"], Value::Null);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sessions_delegate_opens_a_new_thread_on_a_named_harness()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        std::fs::write(
+            tmp.path().join("config.lua"),
+            "mancer.permissions({ preset = \"trusting\" })\n",
+        )?;
+        let desk = Arc::new(CountingDesk {
+            prompts: Mutex::new(Vec::new()),
+        });
+        let mut ctx = test_context_in(tmp.path(), Some(tmp.path())).await?;
+        ctx.sessions = Arc::clone(&desk) as Arc<dyn SessionDesk>;
+        let registry = ToolRegistry::new();
+        register_chief_tools(&registry, None, ctx).await?;
+
+        let listed = registry.invoke("agents_list", json!({})).await?;
+        assert_eq!(listed["agents"][0]["name"], json!("cursor"));
+        assert_eq!(listed["agents"][0]["state"], json!("running"));
+
+        let opened = registry
+            .invoke(
+                "sessions_delegate",
+                json!({ "prompt": "Read the logs", "agent": "cursor" }),
+            )
+            .await?;
+        assert_eq!(opened["thread"], json!("t1"));
+        let prompts = desk.prompts.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0]["agent"], json!("cursor"));
+        assert_eq!(prompts[0]["fresh"], json!(true));
+        drop(prompts);
+
+        let both = registry
+            .invoke(
+                "sessions_delegate",
+                json!({ "prompt": "Read the logs", "agent": "cursor", "thread_id": "t1" }),
+            )
+            .await;
+        let Err(error) = both else {
+            return Err("agent and thread_id were both accepted".into());
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("agent applies only to a new thread")
+        );
+
+        let bad = registry
+            .invoke(
+                "sessions_delegate",
+                json!({ "prompt": "Read the logs", "agent": "Chief" }),
+            )
+            .await;
+        let Err(error) = bad else {
+            return Err("an invalid harness name was accepted".into());
+        };
+        assert!(error.to_string().contains("invalid `agent`"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plans_save_replaces_the_chief_plan() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let ctx = test_context(tmp.path()).await?;
+        let registry = ToolRegistry::new();
+        register_chief_tools(&registry, None, ctx).await?;
+
+        let empty = registry
+            .invoke("plans_save", json!({ "body": "   ", "steps": [] }))
+            .await;
+        let Err(error) = empty else {
+            return Err("an empty plan was stored".into());
+        };
+        assert!(error.to_string().contains("plan is empty"));
+
+        let saved = registry
+            .invoke(
+                "plans_save",
+                json!({
+                    "title": "Ship the route",
+                    "body": "# Ship the route\n\nAdd the handler.",
+                    "steps": [
+                        { "content": "Add the handler", "priority": "high", "status": "pending" },
+                        { "content": "   " }
+                    ]
+                }),
+            )
+            .await?;
+        assert_eq!(saved["title"], json!("Ship the route"));
+        assert_eq!(saved["steps"].as_array().map(Vec::len), Some(1));
+        assert_eq!(saved["steps"][0]["status"], json!("pending"));
+
+        let read = registry.invoke("plans_read", json!({})).await?;
+        assert_eq!(read["body"], saved["body"]);
+        assert_eq!(read["steps"], saved["steps"]);
         Ok(())
     }
 }

@@ -93,7 +93,34 @@ impl SessionDesk for McpSessions {
         worktree: bool,
         thread_id: Option<&'a str>,
     ) -> BoxDeskFuture<'a, Result<serde_json::Value, String>> {
-        Box::pin(async move { run_mcp_prompt(self, text, fresh, worktree, thread_id).await })
+        Box::pin(async move { run_mcp_prompt(self, text, fresh, worktree, thread_id, None).await })
+    }
+
+    fn list_agents(&self) -> BoxDeskFuture<'_, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            let agents: Vec<serde_json::Value> = lock(&self.roster)
+                .views()
+                .into_iter()
+                .map(|view| {
+                    serde_json::json!({
+                        "name": view.name,
+                        "state": view.state,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({ "agents": agents }))
+        })
+    }
+
+    fn prompt_on<'a>(
+        &'a self,
+        text: &'a str,
+        fresh: bool,
+        worktree: bool,
+        thread_id: Option<&'a str>,
+        agent: Option<&'a str>,
+    ) -> BoxDeskFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move { run_mcp_prompt(self, text, fresh, worktree, thread_id, agent).await })
     }
 
     fn notify_review(&self, id: &str) {
@@ -136,6 +163,7 @@ async fn run_mcp_prompt(
     fresh: bool,
     worktree: bool,
     thread_id: Option<&str>,
+    harness: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     if desk.jobs.paused_all() {
         return Err("everything is paused".to_string());
@@ -171,7 +199,7 @@ async fn run_mcp_prompt(
         let (agent, brain, folder) = lock(&desk.roster).thread_by_id(id)?;
         (agent, id.to_string(), brain, folder)
     } else if fresh {
-        let (agent, brain) = agents::start_fresh(&desk.roster, None, &base_folder).await?;
+        let (agent, brain) = agents::start_fresh(&desk.roster, harness, &base_folder).await?;
         let thread = open_job_thread_async(&brain, &base_folder).await?;
         brain.set_thread_id(&thread);
         agents::store_thread(
@@ -207,6 +235,7 @@ async fn run_mcp_prompt(
         agent: agent_name.clone(),
         thread_id: thread_id.clone(),
     };
+    let opened_agent = agent_name.clone();
     let cancel = desk
         .hub
         .try_begin_turn(source.clone(), None)
@@ -246,6 +275,7 @@ async fn run_mcp_prompt(
         timed = tokio::time::timeout(Duration::from_secs(600), reply_rx) => match timed {
             Ok(Ok(Ok(reply))) => {
                 let mut value = serde_json::json!({
+                    "agent": opened_agent,
                     "thread": reply.thread,
                     "text": reply.text,
                 });

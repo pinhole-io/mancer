@@ -179,6 +179,24 @@ pub(crate) trait SessionDesk: Send + Sync {
         worktree: bool,
         thread_id: Option<&'a str>,
     ) -> BoxDeskFuture<'a, Result<Value, String>>;
+
+    /// Configured harnesses. The default is an empty list.
+    fn list_agents(&self) -> BoxDeskFuture<'_, Result<Value, String>> {
+        Box::pin(async { Ok(serde_json::json!({ "agents": [] })) })
+    }
+
+    /// `prompt` on one harness. `agent` applies when `fresh` is true.
+    fn prompt_on<'a>(
+        &'a self,
+        text: &'a str,
+        fresh: bool,
+        worktree: bool,
+        thread_id: Option<&'a str>,
+        agent: Option<&'a str>,
+    ) -> BoxDeskFuture<'a, Result<Value, String>> {
+        let _ = agent;
+        self.prompt(text, fresh, worktree, thread_id)
+    }
     fn notify_review(&self, id: &str);
     fn ask_permission(&self, ask: PermissionAsk) -> BoxDeskFuture<'_, Decision>;
 }

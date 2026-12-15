@@ -9,6 +9,7 @@ pub const CHIEF_TOOLS: &[&str] = &[
     "bots_delegate",
     "bots_wake",
     "bots_pause",
+    "agents_list",
     "sessions_list",
     "sessions_delegate",
     "automations_list",
@@ -21,6 +22,8 @@ pub const CHIEF_TOOLS: &[&str] = &[
     "services_restart",
     "reviews_list",
     "reviews_diff",
+    "plans_read",
+    "plans_save",
 ];
 
 pub const DEFAULT_MAX_ROUNDS: u32 = 16;
