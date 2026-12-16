@@ -484,7 +484,7 @@ pub(crate) fn launch() {
             let holder_for_window = desk_holder.clone();
             let (window_handle, _workspace) = match gpui_kit::open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Mancer".into()),
                         ..Default::default()
