@@ -42,6 +42,13 @@ It does not open another window.
 Login starts the icon from `~/.config/autostart/mancer-tray.desktop`.
 `mancer --tray` starts the icon without the window.
 
+A first launch with no model key opens setup before the desk.
+The steps are the key, appearance, agents, and features.
+The daemon stores the key in `~/.mancer/credentials`.
+The file mode is `0600`. An environment variable wins over the file.
+Finish or skip opens the desk and does not show setup again.
+Settings has a Setup row that opens the flow again.
+
 The service sets `MANCER_CONFIG` to `~/.mancer/config`.
 The service working directory is the home directory.
 The service does not start `kevind`.

@@ -128,6 +128,18 @@ impl Desk {
             ComboboxState::new(SearchableVec::new(Vec::new()), vec![], window, cx).searchable(true)
         });
         let model_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
+        let openai_key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("OpenAI API key")
+        });
+        let gateway_url =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://gateway.example"));
+        let gateway_key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Gateway key")
+        });
         cx.subscribe(&model_query, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -251,6 +263,18 @@ impl Desk {
             } else {
                 Pane::Chat
             },
+            setup_open: false,
+            setup_focus: cx.focus_handle(),
+            setup_checked: crate::prefs::current().setup_done,
+            setup_saving: false,
+            setup_forced: false,
+            setup_step: super::setup::SetupStep::Welcome,
+            setup_error: String::new(),
+            key_present: false,
+            key_choice: "openai".to_string(),
+            openai_key,
+            gateway_url,
+            gateway_key,
             code_open: false,
             terminal_open: false,
             git_open: false,

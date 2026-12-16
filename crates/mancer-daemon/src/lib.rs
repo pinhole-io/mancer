@@ -5,6 +5,7 @@ mod bots;
 mod checkpoint;
 mod chief;
 mod config_seed;
+mod credentials;
 mod features;
 mod fs;
 mod git;

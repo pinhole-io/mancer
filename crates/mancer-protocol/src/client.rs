@@ -27,14 +27,15 @@ use crate::message::{
     METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
     METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
     METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
-    METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
-    METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE,
-    METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG, METHOD_THREAD_MOUNT,
-    METHOD_THREAD_REWIND, METHOD_THREADS, METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, ModelList,
-    OpenTarget, OpenedThread, PathList, PermissionRequest, RequestId, ReviewDiff, ReviewList,
-    ReviewRow, ServerNotice, ServiceList, ServiceLogs, ServiceStatus, SessionId, SessionStarted,
-    TerminalOpened, ThreadList, ThreadLogPage, ThreadMount, ThreadRewind, ThreadRow, TurnSource,
-    WorkspacePlan, WorktreeConfig,
+    METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_SETUP_SAVE_KEY,
+    METHOD_SETUP_STATUS, METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN,
+    METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREAD_COMMENT,
+    METHOD_THREAD_LOG, METHOD_THREAD_MOUNT, METHOD_THREAD_REWIND, METHOD_THREADS,
+    METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, ModelList, OpenTarget, OpenedThread, PathList,
+    PermissionRequest, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList,
+    ServiceLogs, ServiceStatus, SessionId, SessionStarted, SetupKey, SetupStatus, TerminalOpened,
+    ThreadList, ThreadLogPage, ThreadMount, ThreadRewind, ThreadRow, TurnSource, WorkspacePlan,
+    WorktreeConfig,
 };
 
 enum Pending {
@@ -313,6 +314,35 @@ impl Client {
                 "reviews": flags.reviews,
                 "jobs": flags.jobs,
                 "bots": flags.bots,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn setup_status(&self, session: &SessionId) -> Result<SetupStatus, ProtocolError> {
+        let value = self.call(
+            METHOD_SETUP_STATUS,
+            json!({ "session_id": session.as_str() }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn setup_save_key(
+        &self,
+        session: &SessionId,
+        key: &SetupKey,
+    ) -> Result<SetupStatus, ProtocolError> {
+        let provider = match key.provider {
+            crate::message::SetupProvider::OpenAi => "openai",
+            crate::message::SetupProvider::Gateway => "gateway",
+        };
+        let value = self.call(
+            METHOD_SETUP_SAVE_KEY,
+            json!({
+                "session_id": session.as_str(),
+                "provider": provider,
+                "api_key": key.api_key,
+                "base_url": key.base_url,
             }),
         )?;
         serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
@@ -1397,6 +1427,8 @@ mod tests {
             | ClientFrame::ConfigSet { id, .. }
             | ClientFrame::FeaturesGet { id, .. }
             | ClientFrame::FeaturesSet { id, .. }
+            | ClientFrame::SetupStatus { id, .. }
+            | ClientFrame::SetupSaveKey { id, .. }
             | ClientFrame::FsList { id, .. }
             | ClientFrame::FsRead { id, .. }
             | ClientFrame::FsWrite { id, .. }

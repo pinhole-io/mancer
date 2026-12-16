@@ -169,6 +169,29 @@ impl Desk {
                 Note::FeaturesFailed(message) => {
                     cx.emit(DeskEvent::NotifyError(message.into()));
                 }
+                Note::SetupStatus { key_present } => {
+                    self.key_present = key_present;
+                    self.setup_checked = true;
+                    if self.setup_saving {
+                        self.setup_saving = false;
+                        self.setup_error.clear();
+                        self.advance_setup();
+                    } else if key_present && !self.setup_forced {
+                        self.setup_open = false;
+                    } else if !key_present && !crate::prefs::current().setup_done {
+                        self.setup_open = true;
+                    }
+                    cx.notify();
+                }
+                Note::SetupFailed(message) => {
+                    self.setup_checked = true;
+                    self.setup_saving = false;
+                    self.setup_error = message;
+                    if !crate::prefs::current().setup_done {
+                        self.setup_open = true;
+                    }
+                    cx.notify();
+                }
                 Note::Bots(rows) => {
                     if matches!(self.thread.target, Some(TurnSource::Bot { .. })) {
                         self.start_error.clear();

@@ -91,6 +91,9 @@ pub(crate) struct WindowPrefs {
     /// An ACP agent keeps the list it sends.
     #[serde(default)]
     pub picker_models: Vec<String>,
+    /// The first-launch setup has been finished or skipped.
+    #[serde(default)]
+    pub setup_done: bool,
 }
 
 impl Default for WindowPrefs {
@@ -107,6 +110,7 @@ impl Default for WindowPrefs {
             auto_close: true,
             smart_indent: true,
             picker_models: Vec::new(),
+            setup_done: false,
         }
     }
 }
@@ -275,6 +279,7 @@ mod tests {
             tab_size: 4,
             auto_close: false,
             smart_indent: false,
+            setup_done: false,
             picker_models: vec![
                 "openai:gpt-5.4".to_string(),
                 "openai:gpt-6-luna".to_string(),
@@ -288,6 +293,7 @@ mod tests {
         let old = load_from(&path);
         assert_eq!(old.theme, "ink");
         assert!(old.picker_models.is_empty());
+        assert!(!old.setup_done);
         std::fs::write(
             &path,
             "picker_models = [\" openai:gpt-5.4 \", \"openai:gpt-5.4\", \"\", \"openai:gpt-6-luna\"]\n",

@@ -972,6 +972,46 @@ Result: the updated `AgentSection` object.
 
 An agent `name` has 1 to 32 characters from `a-z`, `0-9`, and `-`. `argv` holds 1 to 32 strings of at most 256 bytes each. `mancerd` executes the program directly without a shell.
 
+## Setup methods
+
+The window asks whether a model key exists. The reply is a boolean. It does not include the key.
+
+`setup/save_key` stores one key in `~/.mancer/credentials`. The directory mode is `0700`. The file mode is `0600`. The file holds `KEY=value` lines. It is not `config.lua` and not `~/.config/mancer/config.toml`. An environment variable wins over the file. A new save replaces the other provider in that file.
+
+Who can reach this: the one local Unix socket client. The worst input is a long key. A failure returns a fixed error and does not include the key.
+
+### `setup/status`
+
+Params:
+
+```json
+{ "session_id": "..." }
+```
+
+Result:
+
+```json
+{ "key_present": false }
+```
+
+A missing `key_present` field means no key is present.
+
+### `setup/save_key`
+
+Params:
+
+```json
+{ "session_id": "...", "provider": "openai", "api_key": "..." }
+```
+
+`provider` is `openai` or `gateway`. A gateway also sends `base_url`. An empty key is rejected. A key over 512 bytes is rejected. A gateway URL must be `https://`, or `http://` on localhost.
+
+Result:
+
+```json
+{ "key_present": true }
+```
+
 ## Feature methods
 
 A missing file means every flag is on. The daemon stores the flags in `features.json` next to the other state files. The file mode is `0600`.

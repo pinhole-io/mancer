@@ -14,6 +14,7 @@ mod rail;
 mod schedule;
 mod services;
 mod settings;
+mod setup;
 mod transcript;
 mod view;
 
@@ -32,8 +33,8 @@ use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::time_field::{TimeFieldEvent, TimeFieldState};
 use gpui_kit::component::tree::TreeEvent;
 use gpui_kit::{
-    App, AppContext as _, Bounds, Entity, EventEmitter, Focusable as _, KeyBinding, SharedString,
-    TitlebarOptions, WindowBounds, WindowOptions, actions, px, size,
+    App, AppContext as _, Bounds, Entity, EventEmitter, FocusHandle, Focusable as _, KeyBinding,
+    SharedString, TitlebarOptions, WindowBounds, WindowOptions, actions, px, size,
 };
 use mancer_protocol::{
     AgentConfig, BotId, BotSummary, FeatureFlags, JobRun, JobStatus, LiveViewOpened, OpenTarget,
@@ -431,6 +432,18 @@ pub(super) struct Desk {
     worktree_config: Option<mancer_protocol::WorktreeConfig>,
     worktree_notice: String,
     pane: Pane,
+    setup_open: bool,
+    setup_focus: FocusHandle,
+    setup_checked: bool,
+    setup_saving: bool,
+    setup_forced: bool,
+    setup_step: setup::SetupStep,
+    setup_error: String,
+    key_present: bool,
+    key_choice: String,
+    openai_key: Entity<InputState>,
+    gateway_url: Entity<InputState>,
+    gateway_key: Entity<InputState>,
     code_open: bool,
     terminal_open: bool,
     git_open: bool,

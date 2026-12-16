@@ -30,7 +30,9 @@ pub(crate) fn provider_credentials(settings: &Settings) -> ProviderCredentials {
         creds.insert_base_url(ProviderId::OpenAi, base_url);
         return creds;
     }
-    provider_credentials_env()
+    let mut creds = provider_credentials_env();
+    crate::credentials::apply_file(&mut creds);
+    creds
 }
 
 /// Returns provider credentials directly from `harn::runtime::provider_credentials`.
@@ -105,12 +107,20 @@ pub(crate) async fn fetch_catalog(
     settings: &Settings,
 ) -> Result<Vec<String>, String> {
     if trimmed(settings.model_base_url.as_deref()).is_some() {
+        let key = settings.model_api_key.as_deref().unwrap_or("");
         return coven::fetch_model_catalog(
             http,
             settings.model_base_url.as_deref(),
             settings.model_api_key.as_deref(),
         )
-        .await;
+        .await
+        .map_err(|error| crate::credentials::redact(&error, key));
+    }
+
+    if let Some((url, key)) = crate::credentials::gateway_from_file() {
+        return coven::fetch_model_catalog(http, Some(&url), Some(&key))
+            .await
+            .map_err(|error| crate::credentials::redact(&error, &key));
     }
 
     match harn::runtime::model_catalog().await {
@@ -119,9 +129,16 @@ pub(crate) async fn fetch_catalog(
             if env_non_empty(GATEWAY_KEY_ENV).is_some() {
                 return Err(format!("model catalog failed: {harn_err}"));
             }
-            coven::fetch_model_catalog(http, None, settings.model_api_key.as_deref())
+            let file_key = crate::credentials::openai_from_file();
+            let key = settings.model_api_key.as_deref().or(file_key.as_deref());
+            coven::fetch_model_catalog(http, None, key)
                 .await
-                .map_err(|fallback_err| format!("model catalog failed: {fallback_err}"))
+                .map_err(|fallback_err| {
+                    crate::credentials::redact(
+                        &format!("model catalog failed: {fallback_err}"),
+                        key.unwrap_or(""),
+                    )
+                })
         }
     }
 }

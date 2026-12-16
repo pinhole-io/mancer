@@ -21,13 +21,14 @@ use crate::message::{
     METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
     METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
     METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
-    METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_START,
-    METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE,
-    METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG, METHOD_THREAD_MOUNT,
-    METHOD_THREAD_REWIND, METHOD_THREADS, METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, OpenTarget,
-    RequestId, ServerNotice, SessionId, TurnSource, WorkspacePlan, valid_agent_name,
-    valid_agent_word, valid_host_folder, valid_job_target, valid_terminal_grid, valid_terminal_id,
-    valid_thread_id, valid_workspace_path,
+    METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_SETUP_SAVE_KEY,
+    METHOD_SETUP_STATUS, METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN,
+    METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREAD_COMMENT,
+    METHOD_THREAD_LOG, METHOD_THREAD_MOUNT, METHOD_THREAD_REWIND, METHOD_THREADS,
+    METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, OpenTarget, RequestId, ServerNotice, SessionId,
+    SetupKey, TurnSource, WorkspacePlan, parse_setup_key, valid_agent_name, valid_agent_word,
+    valid_host_folder, valid_job_target, valid_terminal_grid, valid_terminal_id, valid_thread_id,
+    valid_workspace_path,
 };
 use crate::socket::{MAX_FRAME_BYTES, set_mode};
 
@@ -239,6 +240,15 @@ pub enum ClientFrame {
         id: u64,
         session_id: SessionId,
         flags: FeatureFlags,
+    },
+    SetupStatus {
+        id: u64,
+        session_id: SessionId,
+    },
+    SetupSaveKey {
+        id: u64,
+        session_id: SessionId,
+        key: SetupKey,
     },
     FsList {
         id: u64,
@@ -912,6 +922,18 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
             },
             Err(message) => reject_params(id, message),
         },
+        METHOD_SETUP_STATUS => match session_params(&params) {
+            Ok(session_id) => ClientFrame::SetupStatus { id, session_id },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_SETUP_SAVE_KEY => match setup_key_params(&params) {
+            Ok((session_id, key)) => ClientFrame::SetupSaveKey {
+                id,
+                session_id,
+                key,
+            },
+            Err(message) => reject_params(id, message),
+        },
         METHOD_FS_LIST => match fs_path_params(&params) {
             Ok((session_id, folder, path)) => ClientFrame::FsList {
                 id,
@@ -1138,6 +1160,15 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
             message: "unknown method".to_string(),
         },
     }
+}
+
+fn setup_key_params(params: &Value) -> Result<(SessionId, SetupKey), String> {
+    let session_id = session_params(params)?;
+    let provider = required_str(params, "provider")?;
+    let api_key = required_str(params, "api_key")?;
+    let base_url = params.get("base_url").and_then(Value::as_str);
+    let key = parse_setup_key(&provider, &api_key, base_url).map_err(str::to_string)?;
+    Ok((session_id, key))
 }
 
 fn session_params(params: &Value) -> Result<SessionId, String> {

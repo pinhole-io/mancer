@@ -10,8 +10,8 @@ use mancer_protocol::{
     AgentConfig, AgentSection, BotConfig, BotId, BotSummary, Client, Decision, FeatureFlags,
     FsEntry, FsFile, FsWritten, GitBranchList, GitCommitMessage, GitDiff, GitGraph, GitRepoInfo,
     GitStatus, JobList, JobSave, LiveViewOpened, ModelList, OpenTarget, OpenedThread,
-    PermissionRequest, RequestId, ReviewRow, ServerNotice, ServiceStatus, SessionId, ThreadRow,
-    TurnSource, WorkspacePlan, WorktreeConfig, valid_host_folder,
+    PermissionRequest, RequestId, ReviewRow, ServerNotice, ServiceStatus, SessionId, SetupKey,
+    ThreadRow, TurnSource, WorkspacePlan, WorktreeConfig, valid_host_folder,
 };
 
 pub(crate) struct Loaded {
@@ -121,6 +121,10 @@ pub(crate) enum Note {
     TerminalFailed(String),
     Features(FeatureFlags),
     FeaturesFailed(String),
+    SetupStatus {
+        key_present: bool,
+    },
+    SetupFailed(String),
     GitRepos {
         folder: String,
         repos: Vec<GitRepoInfo>,
@@ -200,6 +204,7 @@ pub(crate) enum Command {
     ConfigSet(Vec<AgentConfig>),
     FeaturesGet,
     FeaturesSet(FeatureFlags),
+    SetupSave(SetupKey),
     BotList,
     BotSave(BotConfig),
     BotDelete(BotId),
@@ -451,6 +456,10 @@ impl Link {
 
     pub(crate) fn features_set(&self, flags: FeatureFlags) {
         let _ = self.commands.send(Command::FeaturesSet(flags));
+    }
+
+    pub(crate) fn setup_save(&self, key: SetupKey) {
+        let _ = self.commands.send(Command::SetupSave(key));
     }
 
     pub(crate) fn config_set(&self, agents: Vec<AgentConfig>) {
@@ -832,6 +841,16 @@ pub(crate) fn load_initial_session(
             let _ = notes.send(Note::CallFailed(error.to_string()));
         }
     }
+    match client.setup_status(session) {
+        Ok(status) => {
+            let _ = notes.send(Note::SetupStatus {
+                key_present: status.key_present,
+            });
+        }
+        Err(error) => {
+            let _ = notes.send(Note::SetupFailed(error.to_string()));
+        }
+    }
     match client.features_get(session) {
         Ok(flags) => {
             let _ = notes.send(Note::Features(flags));
@@ -1022,6 +1041,12 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
         Command::FeaturesSet(flags) => match client.features_set(&session, flags) {
             Ok(flags) => Note::Features(flags),
             Err(error) => Note::FeaturesFailed(error.to_string()),
+        },
+        Command::SetupSave(key) => match client.setup_save_key(&session, &key) {
+            Ok(status) => Note::SetupStatus {
+                key_present: status.key_present,
+            },
+            Err(error) => Note::SetupFailed(error.to_string()),
         },
         Command::BotList => match client.bots(&session) {
             Ok(rows) => Note::Bots(rows),

@@ -49,6 +49,9 @@ pub const METHOD_CONFIG_GET: &str = "config/get";
 pub const METHOD_CONFIG_SET: &str = "config/set";
 pub const METHOD_FEATURES_GET: &str = "features/get";
 pub const METHOD_FEATURES_SET: &str = "features/set";
+pub const METHOD_SETUP_STATUS: &str = "setup/status";
+pub const METHOD_SETUP_SAVE_KEY: &str = "setup/save_key";
+pub const MAX_API_KEY_BYTES: usize = 512;
 pub const METHOD_EVENT: &str = "session/event";
 pub const METHOD_FS_LIST: &str = "fs/list";
 pub const METHOD_FS_READ: &str = "fs/read";
@@ -1182,11 +1185,98 @@ pub enum ServerNotice {
     },
 }
 
+/// Whether a model key is already configured. The value is never the key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupStatus {
+    /// True when the environment or the private file has a key.
+    #[serde(default)]
+    pub key_present: bool,
+}
+
+/// Which key the setup flow saves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupProvider {
+    /// `OPENAI_API_KEY`.
+    OpenAi,
+    /// `SUPERGLUE_GATEWAY_URL` and `SUPERGLUE_GATEWAY_KEY`.
+    Gateway,
+}
+
+/// A key the daemon may store. The error text does not include the key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupKey {
+    pub provider: SetupProvider,
+    pub api_key: String,
+    pub base_url: Option<String>,
+}
+
+/// Check a setup key. The error does not include the submitted key.
+pub fn parse_setup_key(
+    provider: &str,
+    api_key: &str,
+    base_url: Option<&str>,
+) -> Result<SetupKey, &'static str> {
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        return Err("the key is empty");
+    }
+    if api_key.len() > MAX_API_KEY_BYTES {
+        return Err("the key is too long");
+    }
+    if api_key
+        .chars()
+        .any(|ch| ch.is_control() || ch == '=' || ch.is_whitespace())
+    {
+        return Err("the key is not valid");
+    }
+    match provider {
+        "openai" => Ok(SetupKey {
+            provider: SetupProvider::OpenAi,
+            api_key: api_key.to_string(),
+            base_url: None,
+        }),
+        "gateway" => {
+            let url = base_url.unwrap_or("").trim();
+            if url.is_empty() {
+                return Err("the gateway URL is empty");
+            }
+            if url.len() > MAX_API_KEY_BYTES
+                || url
+                    .chars()
+                    .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '@')
+            {
+                return Err("the gateway URL is not allowed");
+            }
+            Ok(SetupKey {
+                provider: SetupProvider::Gateway,
+                api_key: api_key.to_string(),
+                base_url: Some(url.to_string()),
+            })
+        }
+        _ => Err("the provider is not allowed"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        FileChange, LogKind, LogRecord, MAX_PLAN_CONTENT, PlanStep, ServerNotice, ThreadRow,
+        FileChange, LogKind, LogRecord, MAX_PLAN_CONTENT, PlanStep, ServerNotice, SetupStatus,
+        ThreadRow, parse_setup_key,
     };
+
+    #[test]
+    fn a_missing_setup_flag_means_no_key() {
+        let status: SetupStatus = serde_json::from_str("{}").expect("status");
+        assert!(!status.key_present);
+    }
+
+    #[test]
+    fn a_long_key_is_rejected_without_the_key() {
+        let key = "k".repeat(513);
+        let error = parse_setup_key("openai", &key, None).expect_err("long key");
+        assert_eq!(error, "the key is too long");
+        assert!(!error.contains(&key));
+    }
 
     #[test]
     fn a_thread_row_without_busy_is_idle() {

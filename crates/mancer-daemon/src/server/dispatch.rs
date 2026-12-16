@@ -1185,6 +1185,33 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
                 });
             }
         }
+        ClientFrame::SetupStatus { id, session_id } => {
+            if let Err((code, message)) = hub.check_session(conn_id, &session_id) {
+                hub.send_error(conn_id, Some(id), code, message);
+                return;
+            }
+            let value = serde_json::json!({ "key_present": crate::credentials::key_present() });
+            hub.send_result(conn_id, id, &value);
+        }
+        ClientFrame::SetupSaveKey {
+            id,
+            session_id,
+            key,
+        } => {
+            if let Err((code, message)) = hub.check_session(conn_id, &session_id) {
+                hub.send_error(conn_id, Some(id), code, message);
+                return;
+            }
+            match crate::credentials::save(&key) {
+                Ok(()) => {
+                    let value = serde_json::json!({ "key_present": true });
+                    hub.send_result(conn_id, id, &value);
+                }
+                Err(message) => {
+                    hub.send_error(conn_id, Some(id), mancer_protocol::CODE_INVALID, message);
+                }
+            }
+        }
         ClientFrame::Reject { id, code, message } => hub.send_error(conn_id, id, code, &message),
     }
 }

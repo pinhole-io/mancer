@@ -622,44 +622,50 @@ impl Render for MancerWorkspace {
 
         let surface_open = self.desk.read(cx).surface_open;
         let surface = surface_open.then(|| self.surface.clone());
+        let setup = self.setup_layer(window, cx);
 
         div()
             .relative()
             .size_full()
-            .flex()
-            .flex_col()
-            .bg(cx.theme().background)
-            .text_sm()
-            .text_color(cx.theme().foreground)
-            .on_action(cx.listener(Self::on_toggle_code))
-            .on_action(cx.listener(Self::on_toggle_terminal))
-            .on_action(cx.listener(Self::on_toggle_git))
-            .on_action(cx.listener(Self::on_reset_layout))
-            .on_mouse_down(MouseButton::Middle, |_, window, cx| {
-                if crate::clipboard::paste_primary_to_focused_input(window, cx) {
-                    cx.stop_propagation();
-                }
-            })
-            .on_mouse_up(MouseButton::Left, |_, window, cx| {
-                if let Some(state) = window.focused_input(cx) {
-                    crate::clipboard::copy_primary_from(&state, cx);
-                }
-            })
             .child(
                 div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    // A row hover dirties this view. Reuse the dock frame so the
-                    // chat does not rebuild before the highlight paints.
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(cx.theme().background)
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .on_action(cx.listener(Self::on_toggle_code))
+                    .on_action(cx.listener(Self::on_toggle_terminal))
+                    .on_action(cx.listener(Self::on_toggle_git))
+                    .on_action(cx.listener(Self::on_reset_layout))
+                    .on_mouse_down(MouseButton::Middle, |_, window, cx| {
+                        if crate::clipboard::paste_primary_to_focused_input(window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_mouse_up(MouseButton::Left, |_, window, cx| {
+                        if let Some(state) = window.focused_input(cx) {
+                            crate::clipboard::copy_primary_from(&state, cx);
+                        }
+                    })
                     .child(
-                        AnyView::from(self.dock_area.clone())
-                            .cached(StyleRefinement::default().size_full()),
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .w_full()
+                            // A row hover dirties this view. Reuse the dock frame so the
+                            // chat does not rebuild before the highlight paints.
+                            .child(
+                                AnyView::from(self.dock_area.clone())
+                                    .cached(StyleRefinement::default().size_full()),
+                            )
+                            .children(surface),
                     )
-                    .children(surface),
+                    .child(self.render_status_bar(cx)),
             )
-            .child(self.render_status_bar(cx))
+            .children(setup)
     }
 }
 
@@ -902,6 +908,26 @@ fn bind_surface_row(
 }
 
 impl MancerWorkspace {
+    /// The setup modal sits beside the desk, so desk actions do not see its focus.
+    fn setup_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let show = {
+            let desk = self.desk.read(cx);
+            desk.setup_open || (!crate::prefs::current().setup_done && !desk.setup_checked)
+        };
+        if !show {
+            return None;
+        }
+        let focus = self.desk.read(cx).setup_focus.clone();
+        window.defer(cx, move |window, cx| {
+            if !focus.contains_focused(window, cx) {
+                focus.focus(window, cx);
+            }
+        });
+        Some(self.desk.update(cx, |desk, cx| {
+            super::setup::layer(desk, cx).into_any_element()
+        }))
+    }
+
     fn open_code_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.desk.update(cx, |desk, cx| {
             desk.code_open = true;

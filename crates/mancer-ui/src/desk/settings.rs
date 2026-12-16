@@ -39,6 +39,7 @@ pub(crate) enum Section {
     Agents,
     Bots,
     Worktrees,
+    Setup,
     Style,
 }
 
@@ -76,6 +77,7 @@ const NAV: &[(&str, Section)] = &[
     ("Agents", Section::Agents),
     ("Bots", Section::Bots),
     ("Worktrees", Section::Worktrees),
+    ("Setup", Section::Setup),
 ];
 
 /// The settings page. A sidebar lists Appearance, Editor, Features, Models, Agents, and Bots.
@@ -150,6 +152,11 @@ fn nav_row(
                 .hover(|row| row.bg(cx.theme().list_hover))
         })
         .on_click(cx.listener(move |desk, _, _, cx| {
+            if page == Section::Setup {
+                desk.open_setup();
+                cx.notify();
+                return;
+            }
             desk.section = page;
             if page == Section::Models && desk.bot_builder.models.is_empty() {
                 desk.request_bot_catalog();
@@ -164,9 +171,9 @@ fn nav_row(
 
 fn page(desk: &mut Desk, cx: &mut Context<Desk>, section: Section, fonts: &[String]) -> AnyElement {
     match section {
-        Section::Appearance => appearance(cx, fonts).into_any_element(),
+        Section::Appearance => appearance(cx, fonts, false).into_any_element(),
         Section::Editor => editor(cx).into_any_element(),
-        Section::Features => features(cx, desk.features).into_any_element(),
+        Section::Features => features(cx, desk.features, false).into_any_element(),
         Section::Models => models_page(desk, cx).into_any_element(),
         Section::Agents => {
             let names = desk
@@ -176,10 +183,16 @@ fn page(desk: &mut Desk, cx: &mut Context<Desk>, section: Section, fonts: &[Stri
                 .collect::<Vec<_>>();
             let error = desk.settings_error.clone();
             let from_cli = desk.settings_from_cli;
-            agents(cx, &desk.drafts, &names, from_cli, &error).into_any_element()
+            agents(cx, &desk.drafts, &names, from_cli, &error, false).into_any_element()
         }
         Section::Bots => bot_builder::view(cx, &desk.bots, &desk.bot_builder).into_any_element(),
         Section::Worktrees => worktrees_page(desk, cx).into_any_element(),
+        Section::Setup => div()
+            .p_4()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child("Setup is open over the desk.")
+            .into_any_element(),
         Section::Style => style_page(cx, desk.guide.as_ref()).into_any_element(),
     }
 }
@@ -259,7 +272,11 @@ fn worktrees_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement
     )
 }
 
-fn appearance(cx: &mut Context<Desk>, fonts: &[String]) -> impl gpui::IntoElement {
+pub(super) fn appearance(
+    cx: &mut Context<Desk>,
+    fonts: &[String],
+    bare: bool,
+) -> gpui::AnyElement {
     let names = theme_choices();
     let font_names = font_choices(fonts);
     let theme = theme_label();
@@ -339,6 +356,9 @@ fn appearance(cx: &mut Context<Desk>, fonts: &[String]) -> impl gpui::IntoElemen
                 }
             },
         ));
+    if bare {
+        return body.into_any_element();
+    }
     scroll_page(
         cx,
         "Appearance",
@@ -354,6 +374,7 @@ fn appearance(cx: &mut Context<Desk>, fonts: &[String]) -> impl gpui::IntoElemen
         },
         body,
     )
+    .into_any_element()
 }
 
 fn editor(cx: &mut Context<Desk>) -> impl gpui::IntoElement {
@@ -429,7 +450,11 @@ fn editor(cx: &mut Context<Desk>) -> impl gpui::IntoElement {
     )
 }
 
-fn features(cx: &mut Context<Desk>, flags: FeatureFlags) -> impl gpui::IntoElement {
+pub(super) fn features(
+    cx: &mut Context<Desk>,
+    flags: FeatureFlags,
+    bare: bool,
+) -> gpui::AnyElement {
     let desk = cx.entity();
     let body = div()
         .flex()
@@ -437,7 +462,7 @@ fn features(cx: &mut Context<Desk>, flags: FeatureFlags) -> impl gpui::IntoEleme
         .child(feature_row(
             cx,
             "Services",
-            "Run project services and allow start.",
+            "Start and stop project services. Off stops a service that is running.",
             "settings-services",
             flags.services,
             |flags, on| flags.services = on,
@@ -446,7 +471,7 @@ fn features(cx: &mut Context<Desk>, flags: FeatureFlags) -> impl gpui::IntoEleme
         .child(feature_row(
             cx,
             "Reviews",
-            "Open, accept, and toss review diffs.",
+            "Open a diff, accept it, or toss it. Off blocks those actions. Files stay on disk.",
             "settings-reviews",
             flags.reviews,
             |flags, on| flags.reviews = on,
@@ -455,7 +480,7 @@ fn features(cx: &mut Context<Desk>, flags: FeatureFlags) -> impl gpui::IntoEleme
         .child(feature_row(
             cx,
             "Jobs",
-            "Run the scheduler and allow a job save.",
+            "Run saved jobs on a schedule. Off pauses the scheduler. Saved jobs stay.",
             "settings-jobs",
             flags.jobs,
             |flags, on| flags.jobs = on,
@@ -464,13 +489,16 @@ fn features(cx: &mut Context<Desk>, flags: FeatureFlags) -> impl gpui::IntoEleme
         .child(feature_row(
             cx,
             "Bots",
-            "Wake a saved bot.",
+            "Wake a saved bot. Off pauses every bot. Saved bots stay.",
             "settings-bots",
             flags.bots,
             |flags, on| flags.bots = on,
             desk,
         ));
-    scroll_page(cx, "Features", false, |_, _| {}, body)
+    if bare {
+        return body.into_any_element();
+    }
+    scroll_page(cx, "Features", false, |_, _| {}, body).into_any_element()
 }
 
 fn models_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
@@ -879,64 +907,31 @@ fn style_page(
         .child(content)
 }
 
-fn agents(
+pub(super) fn agents(
     cx: &mut Context<Desk>,
     drafts: &[AgentDraft],
     names: &[String],
     from_cli: bool,
     error: &str,
+    bare: bool,
 ) -> impl gpui::IntoElement + use<> {
     let mut body = div()
         .id("settings-agents")
-        .flex_1()
+        .w_full()
         .min_w(px(0.))
-        .h_full()
-        .overflow_y_scroll()
-        .p_4()
         .flex()
         .flex_col()
-        .gap_4()
-        .child(
+        .gap_3();
+    if !bare {
+        body = body.flex_1().h_full().overflow_y_scroll().p_4().child(
             div()
                 .text_sm()
                 .font_semibold()
                 .text_color(cx.theme().foreground)
                 .child("Agents"),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(
-                    "Each row is one program and its arguments. The page does not store API keys.",
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child("A missing claude-agent-acp or codex-acp is installed with npm."),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(
-                    "Claude Code runs claude-agent-acp. Log in with that CLI before the first prompt.",
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child("Codex runs codex-acp. Log in with Codex before the first prompt."),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child("Cursor runs agent acp. Log in with agent login before the first prompt."),
         );
+    }
+    body = body.child(agent_notes(cx));
     if from_cli {
         body = body.child(Alert::warning(
             "settings-cli-warning",
@@ -1006,25 +1001,30 @@ fn preset_row(cx: &mut Context<Desk>, names: &[String]) -> impl gpui::IntoElemen
     row
 }
 
+fn agent_notes(cx: &mut Context<Desk>) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child("Each card is a name, a program, and its arguments. This page does not store API keys.")
+        .child("Claude Code runs claude-agent-acp. Codex runs codex-acp. Cursor runs agent acp.")
+        .child("Log in with that CLI before the first prompt. A missing package is installed with npm.")
+}
+
 fn agent_row(
     cx: &mut Context<Desk>,
     index: usize,
     draft: &AgentDraft,
     from_cli: bool,
 ) -> impl gpui::IntoElement + use<> {
-    let mut line = div()
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(field_slot(draft.name.clone()))
-        .child(field_slot(draft.program.clone()));
+    let mut args = div().w_full().flex().flex_wrap().items_center().gap_2();
     for (arg_index, field) in draft.args.iter().enumerate() {
-        line = line.child(field_slot(field.clone()));
+        args = args.child(field_slot(field.clone()).min_w(px(140.)));
         if !from_cli {
             let row = index;
-            line = line.child(
+            args = args.child(
                 icon_button(SharedString::from(format!("drop-arg-{index}-{arg_index}")))
                     .icon(IconName::Minus)
                     .xsmall()
@@ -1036,12 +1036,23 @@ fn agent_row(
             );
         }
     }
+    if !from_cli {
+        let row = index;
+        args = args.child(
+            icon_button(SharedString::from(format!("add-arg-{index}")))
+                .icon(IconName::Plus)
+                .xsmall()
+                .ghost()
+                .on_click(cx.listener(move |desk, _, window, cx| {
+                    desk.add_argument(row, window, cx);
+                    cx.notify();
+                })),
+        );
+    }
+    let mut end = div().flex().items_center().gap_2();
     if !draft.state.is_empty() {
-        line = line.child(
+        end = end.child(
             div()
-                .flex_none()
-                .max_w(px(88.))
-                .truncate()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(draft.state.clone()),
@@ -1049,36 +1060,42 @@ fn agent_row(
     }
     if !from_cli {
         let row = index;
-        line = line
-            .child(
-                icon_button(SharedString::from(format!("add-arg-{index}")))
-                    .icon(IconName::Plus)
-                    .xsmall()
-                    .ghost()
-                    .on_click(cx.listener(move |desk, _, window, cx| {
-                        desk.add_argument(row, window, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                icon_button(SharedString::from(format!("drop-agent-{index}")))
-                    .icon(IconName::Close)
-                    .xsmall()
-                    .danger()
-                    .ghost()
-                    .on_click(cx.listener(move |desk, _, _, cx| {
-                        desk.remove_draft(row);
-                        cx.notify();
-                    })),
-            );
+        end = end.child(
+            icon_button(SharedString::from(format!("drop-agent-{index}")))
+                .icon(IconName::Close)
+                .xsmall()
+                .danger()
+                .ghost()
+                .on_click(cx.listener(move |desk, _, _, cx| {
+                    desk.remove_draft(row);
+                    cx.notify();
+                })),
+        );
     }
+    let title = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(field_label(cx, "Name"))
+        .child(end);
     let mut block = div()
         .w_full()
         .min_w(px(0.))
+        .p_3()
         .flex()
         .flex_col()
-        .gap_1()
-        .child(line);
+        .gap_2()
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded(cx.theme().radius)
+        .child(title)
+        .child(field_block(draft.name.clone()))
+        .child(field_label(cx, "Program"))
+        .child(field_block(draft.program.clone()))
+        .child(field_label(cx, "Arguments"))
+        .child(args);
     if !draft.error.is_empty() {
         block = block.child(Alert::error(
             SharedString::from(format!("agent-error-{index}")),
@@ -1086,6 +1103,17 @@ fn agent_row(
         ));
     }
     block
+}
+
+fn field_label(cx: &gpui::App, text: &'static str) -> gpui::Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+}
+
+fn field_block(field: Entity<InputState>) -> gpui::Div {
+    crate::clipboard::primary_input(field.clone(), Input::new(&field).small()).w_full()
 }
 
 fn field_slot(field: Entity<InputState>) -> gpui::Div {
