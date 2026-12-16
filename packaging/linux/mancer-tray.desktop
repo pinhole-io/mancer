@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Mancer Tray
+Comment=Mancer tray icon
+Exec=@BINDIR@/mancer --tray
+TryExec=@BINDIR@/mancer
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

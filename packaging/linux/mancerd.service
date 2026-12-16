@@ -1,0 +1,15 @@
+[Unit]
+Description=Mancer daemon
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mancerd --config %h/.mancer/config
+WorkingDirectory=%h
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+Environment=MANCER_CONFIG=%h/.mancer/config
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target

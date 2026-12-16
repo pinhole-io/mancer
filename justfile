@@ -1,4 +1,4 @@
-# Start mancerd, wait until it is accepting sessions, then open the window.
+# Open the window. Start mancerd only when the socket is down.
 default *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -23,6 +23,16 @@ default *args:
         else
             export MANCER_SOCKET="${HOME:-.}/.mancer/mancerd.sock"
         fi
+    fi
+    # A socket file can outlive the process. Connect before treating it as live.
+    socket_accepts() {
+        python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])' "$1"
+    }
+    if socket_accepts "$MANCER_SOCKET"; then
+        echo "mancerd is already listening; opening the window" >&2
+        cargo build -p mancer-ui
+        "${bin_dir}/mancer"
+        exit 0
     fi
     log="$(dirname "$MANCER_SOCKET")/mancerd.log"
     mkdir -p "$(dirname "$log")"
@@ -85,7 +95,7 @@ default *args:
         sleep 0.2
     done
     echo "opening the window" >&2
-    "${bin_dir}/mancer-ui"
+    "${bin_dir}/mancer"
 
 # Start the daemon. An empty agent argv runs the Harn turn loop.
 daemon *args:
@@ -108,4 +118,45 @@ daemon *args:
 
 # Open the window.
 ui:
-    cargo run -p mancer-ui
+    cargo run -p mancer-ui --bin mancer
+
+# Build the release binaries, install them, and enable the user service.
+install:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --release -p mancer-daemon -p mancer-mcp -p mancer-ui
+    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+        bin_dir="${CARGO_TARGET_DIR}/release"
+    else
+        bin_dir="${PWD}/target/release"
+    fi
+    dest="${HOME}/.local/bin"
+    mkdir -p "$dest"
+    install -m 0755 "${bin_dir}/mancerd" "${dest}/mancerd"
+    install -m 0755 "${bin_dir}/mancer-mcp" "${dest}/mancer-mcp"
+    install -m 0755 "${bin_dir}/mancer" "${dest}/mancer"
+    unit_dir="${HOME}/.config/systemd/user"
+    mkdir -p "$unit_dir"
+    install -m 0644 packaging/linux/mancerd.service "${unit_dir}/mancerd.service"
+    apps="${HOME}/.local/share/applications"
+    autostart="${HOME}/.config/autostart"
+    mkdir -p "$apps" "$autostart"
+    sed "s|@BINDIR@|${dest}|g" packaging/linux/mancer.desktop > "${apps}/mancer.desktop"
+    cp "${apps}/mancer.desktop" "${autostart}/mancer.desktop"
+    sed "s|@BINDIR@|${dest}|g" packaging/linux/mancer-tray.desktop > "${autostart}/mancer-tray.desktop"
+    chmod 0644 "${apps}/mancer.desktop" "${autostart}/mancer.desktop" "${autostart}/mancer-tray.desktop"
+    icon_root="${HOME}/.local/share/icons/hicolor"
+    icon_src="packaging/assets/mancer.png"
+    if command -v ffmpeg >/dev/null 2>&1; then
+        for size in 32 48 64 128 256 512; do
+            icon_dir="${icon_root}/${size}x${size}/apps"
+            mkdir -p "$icon_dir"
+            ffmpeg -y -loglevel error -i "$icon_src" -vf "scale=${size}:${size}:flags=lanczos" "${icon_dir}/mancer.png"
+        done
+    else
+        icon_dir="${icon_root}/512x512/apps"
+        mkdir -p "$icon_dir"
+        install -m 0644 "$icon_src" "${icon_dir}/mancer.png"
+    fi
+    systemctl --user daemon-reload
+    systemctl --user enable --now mancerd.service

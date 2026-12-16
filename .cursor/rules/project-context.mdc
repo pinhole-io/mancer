@@ -20,6 +20,11 @@ Chief-of-staff slice at `projects/mancer/`.
 - Each thread runs in its own agent process. Harn uses one session per thread.
 - That process starts when the thread opens. Switching threads does not call `session/load`.
 - The socket path is `$XDG_RUNTIME_DIR/mancer/mancerd.sock`, or `~/.mancer/mancerd.sock`.
+- A second `mancerd` exits when that socket is already listening. It does not remove the socket.
+- `just install` copies `mancerd`, `mancer-mcp`, and `mancer` to `~/.local/bin`.
+- The user service `mancerd.service` starts `mancerd` at login. Its config directory is `~/.mancer/config`.
+- The window binary is `mancer`. The desktop name is `Mancer`. The icon name is `mancer`. The autostart file is `~/.config/autostart/mancer.desktop`.
+- `mancer` starts a tray icon. Right-click lists threads whose `busy` field is true. Left-click opens the window. A second start raises that window. Login starts `mancer --tray` from `~/.config/autostart/mancer-tray.desktop`.
 - Thread titles are `~/.mancer/titles.json`. A copy in the config directory moves there on startup.
 - Agent thread records live in `threads.json` in the config directory. Chief chats live in `chief/state.json`. `session/threads` lists agents, bots, and the chief.
 - The directory mode is `0700`. There is no TCP listener.

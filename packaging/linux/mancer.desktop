@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Mancer
+GenericName=Chief of staff
+Icon=mancer
+Comment=Mancer window
+Exec=@BINDIR@/mancer
+TryExec=@BINDIR@/mancer
+Terminal=false
+Categories=Development;
+StartupNotify=true
+StartupWMClass=mancer

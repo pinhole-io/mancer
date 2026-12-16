@@ -152,6 +152,8 @@ Result:
 
 The list merges threads from running agents, bots, and the chief.
 
+`busy` is true when that thread has a turn in progress. A missing `busy` field means the thread is idle.
+
 ### `session/delete`
 
 Params:

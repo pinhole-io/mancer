@@ -678,10 +678,14 @@ pub(crate) fn launch() {
                     tick = tick.wrapping_add(1);
                     let pulse = tick.is_multiple_of(20);
                     let tool_tick = tick.is_multiple_of(25);
-                    if batch.is_empty() && !pulse && !tool_tick {
+                    let focus = crate::instance::focus_pending();
+                    if batch.is_empty() && !pulse && !tool_tick && !focus {
                         continue;
                     }
                     let applied = cx.update(|cx| {
+                        if focus {
+                            raise_open_window(cx);
+                        }
                         weak_desk.update(cx, |desk, cx| {
                             let fresh = !batch.is_empty();
                             if fresh {
@@ -704,6 +708,17 @@ pub(crate) fn launch() {
             .detach();
             cx.activate(true);
         });
+}
+
+fn raise_open_window(cx: &mut App) {
+    if cx.windows().is_empty() {
+        return;
+    }
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+    }
+    crate::instance::clear_focus();
+    let _ = crate::instance::raise_via_compositor();
 }
 
 fn bind_suggestion_keys(desk: &Entity<Desk>, cx: &mut App) {

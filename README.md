@@ -20,13 +20,45 @@ The client links `mancer-protocol` only. It does not link the daemon.
 
 `third_party/xattr` is a patched `xattr` 0.2.3. Current `libc` has no `ENOATTR` on Linux. The patch uses `ENODATA` there.
 
+## Install
+
+From this directory, run `just install`.
+
+`just install` builds the release binaries and copies them to `~/.local/bin`.
+The copies are `mancerd`, `mancer-mcp`, and `mancer`.
+It enables the user service `mancerd.service`.
+Login starts `mancerd` in the background.
+It also installs the desktop file `Mancer`.
+The icon is `packaging/assets/mancer.png`. The installed icon name is `mancer`.
+Login opens that window.
+The autostart file is `~/.config/autostart/mancer.desktop`.
+Remove that file to keep the daemon and skip the window.
+
+`mancer` also starts a tray icon. Waybar shows that icon.
+Right-click the icon to see threads that are working.
+Left-click the icon to open the window.
+A second start raises that window.
+It does not open another window.
+Login starts the icon from `~/.config/autostart/mancer-tray.desktop`.
+`mancer --tray` starts the icon without the window.
+
+The service sets `MANCER_CONFIG` to `~/.mancer/config`.
+The service working directory is the home directory.
+The service does not start `kevind`.
+
 ## Start the daemon and the window
 
 From this directory, run `just`.
 
-`just` builds the daemon, starts `mancerd`, waits for the socket, then opens the window. The window exit stops the daemon. The daemon log is `mancerd.log` in the socket directory.
+When the socket already accepts a connection, `just` opens the window.
+It does not stop that daemon.
 
-`MANCER_CONFIG` selects the config directory. The default is `examples/config`.
+When the socket is down, `just` builds the daemon, starts `mancerd`, waits for the socket, then opens the window.
+The window exit stops that daemon.
+The daemon log is `mancerd.log` in the socket directory.
+
+`MANCER_CONFIG` selects the config directory. `just` uses `~/.mancer/config` when that variable is unset.
+`just daemon` uses `examples/config` when that variable is unset.
 `MANCER_SOCKET` selects the socket path.
 
 ## Start the daemon
@@ -57,7 +89,7 @@ export PATH="$PWD/target/debug:$PATH"
 ## Start the window
 
 1. Start the daemon.
-2. Run `cargo run -p mancer-ui`.
+2. Run `mancer`, or `cargo run -p mancer-ui --bin mancer`.
 
 `MANCER_SOCKET` selects a socket path. The default path is the daemon socket.
 

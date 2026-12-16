@@ -707,6 +707,7 @@ impl Desk {
                         title: self.preview.clone(),
                         updated_at,
                         folder: self.thread.folder.clone(),
+                        busy: false,
                     },
                 );
             }
@@ -807,6 +808,7 @@ impl Desk {
                         title: self.preview.clone(),
                         updated_at,
                         folder: self.thread.folder.clone(),
+                        busy: false,
                     },
                 );
             }
@@ -1808,12 +1810,14 @@ mod tests {
             title: "Nick says hello".into(),
             updated_at: String::new(),
             folder: None,
+            busy: false,
         }];
         let incoming = vec![ThreadRow {
             target,
             title: "<!-- mancer-memory --> ## Mode".into(),
             updated_at: "now".into(),
             folder: None,
+            busy: false,
         }];
         let rows = keep_titles(&current, incoming);
         assert_eq!(rows[0].title, "Nick says hello");
@@ -1832,6 +1836,7 @@ mod tests {
             title: "Chief".into(),
             updated_at: "2026-12-02T18:38:33Z".into(),
             folder: Some("/work".into()),
+            busy: false,
         }];
         let rows = keep_titles(&[], incoming);
         assert_eq!(rows.len(), 1);

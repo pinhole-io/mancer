@@ -533,6 +533,10 @@ pub struct ThreadRow {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// True when this thread has a turn in progress.
+    /// A missing field means the thread is idle.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub busy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1180,7 +1184,19 @@ pub enum ServerNotice {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileChange, LogKind, LogRecord, MAX_PLAN_CONTENT, PlanStep, ServerNotice};
+    use super::{
+        FileChange, LogKind, LogRecord, MAX_PLAN_CONTENT, PlanStep, ServerNotice, ThreadRow,
+    };
+
+    #[test]
+    fn a_thread_row_without_busy_is_idle() {
+        let raw = r#"{"target":{"kind":"agent","agent":"harn","thread_id":"t1"},"title":"Fix"}"#;
+        let row: ThreadRow = serde_json::from_str(raw).expect("row");
+        assert!(!row.busy);
+        let busy = ThreadRow { busy: true, ..row };
+        let stored = serde_json::to_string(&busy).expect("json");
+        assert!(stored.contains("\"busy\":true"));
+    }
 
     #[test]
     fn a_tool_event_without_changes_decodes_as_empty() {

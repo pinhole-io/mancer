@@ -809,7 +809,7 @@ where
                         .fs(FileSystemCapabilities::new())
                         .plan(PlanCapabilities::new()),
                 )
-                .client_info(Implementation::new("mancerd", "0.1.0"));
+                .client_info(Implementation::new("mancerd", env!("CARGO_PKG_VERSION")));
             let started = connection.send_request(init).block_task().await?;
             if offers_cursor_login(&started.auth_methods) {
                 connection

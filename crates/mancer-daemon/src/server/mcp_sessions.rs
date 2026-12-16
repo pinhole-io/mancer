@@ -34,7 +34,12 @@ pub(super) struct McpSessions {
 
 impl SessionDesk for McpSessions {
     fn list_threads(&self) -> BoxDeskFuture<'_, Result<serde_json::Value, String>> {
-        Box::pin(async move { merged_threads_async(&self.roster, &self.hub.titles, None, None) })
+        Box::pin(async move {
+            let hub = &self.hub;
+            merged_threads_async(&self.roster, &hub.titles, None, None, |source| {
+                hub.is_source_busy(source)
+            })
+        })
     }
 
     fn read_thread(

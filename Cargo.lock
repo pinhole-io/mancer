@@ -5581,6 +5581,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ksni"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a8d7f1e0780c380123b30566c46f273a42612eb54b607724ed99a6f7dedb332"
+dependencies = [
+ "arc-swap",
+ "crossbeam-queue",
+ "futures-util",
+ "pastey 0.2.3",
+ "serde",
+ "tokio",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5861,7 +5876,7 @@ dependencies = [
 
 [[package]]
 name = "mancer-acp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "agent-client-protocol",
  "mancer-protocol",
@@ -5872,7 +5887,7 @@ dependencies = [
 
 [[package]]
 name = "mancer-daemon"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "charlotte",
@@ -5903,7 +5918,7 @@ dependencies = [
 
 [[package]]
 name = "mancer-lua"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "mancer-protocol",
  "mancer-schedule",
@@ -5917,14 +5932,14 @@ dependencies = [
 
 [[package]]
 name = "mancer-mcp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "mancer-protocol",
 ]
 
 [[package]]
 name = "mancer-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -5934,7 +5949,7 @@ dependencies = [
 
 [[package]]
 name = "mancer-schedule"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "mancer-protocol",
  "serde",
@@ -5943,7 +5958,7 @@ dependencies = [
 
 [[package]]
 name = "mancer-services"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -5951,7 +5966,7 @@ dependencies = [
 
 [[package]]
 name = "mancer-stub-agent"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "agent-client-protocol",
  "kevin",
@@ -5966,13 +5981,15 @@ dependencies = [
 
 [[package]]
 name = "mancer-ui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
  "gpui-kit",
  "jiff 1.1.0",
+ "ksni",
  "mancer-protocol",
+ "png 0.18.1",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -10431,6 +10448,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -12783,6 +12801,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

@@ -6,7 +6,7 @@ start:
 	@set -eu; \
 	test -x ./mancerd; \
 	test -x ./mancer-mcp; \
-	test -x ./mancer-ui; \
+	test -x ./mancer; \
 	if [ -n "$${XDG_RUNTIME_DIR:-}" ]; then \
 		socket="$${MANCER_SOCKET:-$$XDG_RUNTIME_DIR/mancer/mancerd.sock}"; \
 	else \
@@ -22,4 +22,4 @@ start:
 	./mancer-mcp "$$socket" >>"$$mcp_log" 2>&1 & \
 	mcp_pid=$$!; \
 	trap 'kill "$$daemon_pid" "$$mcp_pid" 2>/dev/null || true; wait "$$daemon_pid" "$$mcp_pid" 2>/dev/null || true' EXIT INT TERM; \
-	./mancer-ui
+	./mancer

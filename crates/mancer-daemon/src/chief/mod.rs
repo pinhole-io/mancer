@@ -285,6 +285,7 @@ impl ChiefHost {
                 },
                 updated_at: entry.updated_at.clone(),
                 folder: entry.folder.clone(),
+                busy: false,
             })
             .collect()
     }

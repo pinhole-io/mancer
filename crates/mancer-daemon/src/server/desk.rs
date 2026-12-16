@@ -113,7 +113,11 @@ pub(super) async fn run_desk_call(
     wait_boot_async(roster).await;
 
     match call {
-        DeskCall::Threads => merged_threads_async(roster, &hub.titles, Some(chief), Some(bots)),
+        DeskCall::Threads => {
+            merged_threads_async(roster, &hub.titles, Some(chief), Some(bots), |source| {
+                hub.is_source_busy(source)
+            })
+        }
         DeskCall::Open {
             target,
             folder,
@@ -240,6 +244,7 @@ pub(super) fn merged_threads_async(
     titles: &crate::titles::Titles,
     chief: Option<&ChiefHost>,
     bots: Option<&BotHost>,
+    busy: impl Fn(&TurnSource) -> bool,
 ) -> Result<serde_json::Value, String> {
     let (live, saved) = {
         let roster = lock(roster);
@@ -263,6 +268,7 @@ pub(super) fn merged_threads_async(
             title,
             updated_at: listed.updated_at,
             folder: (!listed.folder.is_empty()).then_some(listed.folder),
+            busy: false,
         });
     }
     if let Some(chief) = chief {
@@ -270,6 +276,9 @@ pub(super) fn merged_threads_async(
     }
     if let Some(bots) = bots {
         rows.extend(bots.thread_rows());
+    }
+    for row in &mut rows {
+        row.busy = busy(&row.target);
     }
     rows.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
     let list = ThreadList { threads: rows };
