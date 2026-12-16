@@ -26,11 +26,7 @@ default *args:
     fi
     # A socket file can outlive the process. Connect before treating it as live.
     socket_accepts() {
-        python3 -c 'import socket,sys
-try:
-    s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
-except OSError:
-    sys.exit(1)' "$1"
+        python3 -c $'import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(sys.argv[1])\nexcept OSError:\n sys.exit(1)' "$1"
     }
     if socket_accepts "$MANCER_SOCKET"; then
         echo "mancerd is already listening; opening the window" >&2
