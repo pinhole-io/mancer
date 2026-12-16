@@ -272,11 +272,7 @@ fn worktrees_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement
     )
 }
 
-pub(super) fn appearance(
-    cx: &mut Context<Desk>,
-    fonts: &[String],
-    bare: bool,
-) -> gpui::AnyElement {
+pub(super) fn appearance(cx: &mut Context<Desk>, fonts: &[String], bare: bool) -> gpui::AnyElement {
     let names = theme_choices();
     let font_names = font_choices(fonts);
     let theme = theme_label();
@@ -930,8 +926,14 @@ pub(super) fn agents(
                 .text_color(cx.theme().foreground)
                 .child("Agents"),
         );
+        body = body.child(agent_notes(cx));
+    } else {
+        body = body.child(
+            div().text_xs().text_color(cx.theme().muted_foreground).child(
+                "This list does not store API keys. Log in with each CLI before the first prompt.",
+            ),
+        );
     }
-    body = body.child(agent_notes(cx));
     if from_cli {
         body = body.child(Alert::warning(
             "settings-cli-warning",
@@ -948,17 +950,17 @@ pub(super) fn agents(
     body = body.child(rows);
     if !from_cli {
         body = body.child(preset_row(cx, names));
-        body = body.child(
-            div().child(
-                button("save-agents")
-                    .label("Save")
-                    .primary()
-                    .on_click(cx.listener(|desk, _, _, cx| {
-                        desk.save_agents(cx);
-                        cx.notify();
-                    })),
-            ),
-        );
+        if !bare {
+            body =
+                body.child(
+                    div().child(button("save-agents").label("Save").primary().on_click(
+                        cx.listener(|desk, _, _, cx| {
+                            desk.save_agents(cx);
+                            cx.notify();
+                        }),
+                    )),
+                );
+        }
     }
     body
 }
@@ -1164,7 +1166,13 @@ impl Desk {
             self.settings_error.clear();
             if self.saving_agents {
                 self.saving_agents = false;
-                cx.emit(DeskEvent::NotifySuccess("Agents saved.".into()));
+                if self.setup_advance_agents {
+                    self.setup_advance_agents = false;
+                    self.setup_error.clear();
+                    self.advance_setup();
+                } else {
+                    cx.emit(DeskEvent::NotifySuccess("Agents saved.".into()));
+                }
             }
         }
     }
@@ -1319,7 +1327,9 @@ impl Desk {
             }
             Err(message) => {
                 self.settings_error = message.clone();
-                cx.emit(DeskEvent::NotifyError(message.into()));
+                if !self.setup_open {
+                    cx.emit(DeskEvent::NotifyError(message.into()));
+                }
             }
         }
     }

@@ -267,6 +267,7 @@ impl Desk {
             setup_focus: cx.focus_handle(),
             setup_checked: crate::prefs::current().setup_done,
             setup_saving: false,
+            setup_advance_agents: false,
             setup_forced: false,
             setup_step: super::setup::SetupStep::Welcome,
             setup_error: String::new(),

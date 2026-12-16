@@ -2,6 +2,7 @@
 
 use gpui::{Context, IntoElement, SharedString, div, prelude::*, px, relative};
 use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
@@ -90,25 +91,22 @@ pub(super) fn layer(desk: &mut Desk, cx: &mut Context<Desk>) -> impl IntoElement
         .items_center()
         .justify_center()
         .bg(cx.theme().overlay)
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            |_, _, cx: &mut gpui::App| cx.stop_propagation(),
-        )
-        .on_mouse_down(
-            gpui::MouseButton::Right,
-            |_, _, cx: &mut gpui::App| cx.stop_propagation(),
-        )
-        .on_mouse_down(
-            gpui::MouseButton::Middle,
-            |_, _, cx: &mut gpui::App| cx.stop_propagation(),
-        )
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx: &mut gpui::App| {
+            cx.stop_propagation()
+        })
+        .on_mouse_down(gpui::MouseButton::Right, |_, _, cx: &mut gpui::App| {
+            cx.stop_propagation()
+        })
+        .on_mouse_down(gpui::MouseButton::Middle, |_, _, cx: &mut gpui::App| {
+            cx.stop_propagation()
+        })
         .on_key_down(|_, _, cx: &mut gpui::App| cx.stop_propagation())
         .child(
             div()
                 .occlude()
                 .w(px(720.))
                 .max_w(relative(0.92))
-                .h(relative(0.82))
+                .max_h(relative(0.82))
                 .bg(cx.theme().background)
                 .border_1()
                 .border_color(cx.theme().border)
@@ -122,12 +120,13 @@ pub(super) fn layer(desk: &mut Desk, cx: &mut Context<Desk>) -> impl IntoElement
 
 fn checking(cx: &mut Context<Desk>) -> impl IntoElement {
     div()
-        .size_full()
+        .w_full()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .gap_3()
+        .p_6()
         .child(
             div()
                 .text_sm()
@@ -150,9 +149,9 @@ fn view(desk: &mut Desk, cx: &mut Context<Desk>) -> impl IntoElement {
     let fonts = cx.text_system().all_font_names();
     let mut body = div()
         .id("mancer-setup")
-        .flex_1()
         .min_h(px(0.))
         .overflow_y_scroll()
+        .flex_shrink(1.)
         .flex()
         .flex_col()
         .px_4()
@@ -180,17 +179,16 @@ fn view(desk: &mut Desk, cx: &mut Context<Desk>) -> impl IntoElement {
         SetupStep::Features => body.child(settings::features(cx, desk.features, true)),
         SetupStep::Done => body.child(done(cx)),
     };
+    let busy = desk.setup_saving || (step == SetupStep::Agents && desk.saving_agents);
     div()
-        .size_full()
+        .w_full()
+        .max_h(relative(1.))
+        .min_h(px(0.))
+        .overflow_hidden()
         .flex()
         .flex_col()
         .child(header(cx, step))
-        .child(
-            div()
-                .px_4()
-                .pt_3()
-                .child(intro(cx, step)),
-        )
+        .child(div().px_4().pt_3().flex_shrink_0().child(intro(cx, step)))
         .child(body)
         .when(!desk.setup_error.is_empty(), |card| {
             let message = desk.setup_error.clone();
@@ -198,18 +196,18 @@ fn view(desk: &mut Desk, cx: &mut Context<Desk>) -> impl IntoElement {
                 div()
                     .px_4()
                     .pb_2()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(message),
+                    .flex_shrink_0()
+                    .child(Alert::error("setup-error", message)),
             )
         })
         .child(
             div()
                 .px_4()
                 .py_3()
+                .flex_shrink_0()
                 .border_t_1()
                 .border_color(cx.theme().border)
-                .child(actions(cx, step, desk.setup_saving)),
+                .child(actions(cx, step, busy)),
         )
 }
 
@@ -218,6 +216,7 @@ fn header(cx: &mut Context<Desk>, step: SetupStep) -> impl IntoElement {
         .px_4()
         .pt_4()
         .pb_3()
+        .flex_shrink_0()
         .border_b_1()
         .border_color(cx.theme().border)
         .flex()
@@ -287,14 +286,18 @@ fn key_form(desk: &Desk, cx: &mut Context<Desk>) -> impl IntoElement {
         .child(choice(cx, "openai", "OpenAI key", openai))
         .child(choice(cx, "gateway", "Gateway URL and key", !openai))
         .when(openai, |column| {
-            column.child(masked_field(&desk.openai_key))
+            column
+                .child(field_label(cx, "OpenAI API key"))
+                .child(masked_field(&desk.openai_key))
         })
         .when(!openai, |column| {
             column
+                .child(field_label(cx, "Gateway URL"))
                 .child(crate::clipboard::primary_input(
                     desk.gateway_url.clone(),
                     Input::new(&desk.gateway_url).small(),
                 ))
+                .child(field_label(cx, "Gateway key"))
                 .child(masked_field(&desk.gateway_key))
         })
         .child(
@@ -329,6 +332,13 @@ fn choice(
             cx.notify();
         }))
         .child(label)
+}
+
+fn field_label(cx: &mut Context<Desk>, text: &'static str) -> impl IntoElement {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
 }
 
 fn masked_field(state: &gpui::Entity<gpui_kit::component::input::InputState>) -> impl IntoElement {
@@ -398,6 +408,10 @@ fn skip_or_next(cx: &mut Context<Desk>, step: SetupStep, saving: bool) -> impl I
                     desk.submit_key(cx);
                     return;
                 }
+                if step == SetupStep::Agents {
+                    desk.submit_agents(cx);
+                    return;
+                }
                 desk.setup_error.clear();
                 desk.advance_setup();
                 cx.notify();
@@ -453,10 +467,21 @@ impl Desk {
         cx.notify();
     }
 
+    pub(super) fn submit_agents(&mut self, cx: &mut Context<Self>) {
+        self.setup_advance_agents = true;
+        self.setup_error.clear();
+        self.save_agents(cx);
+        if !self.saving_agents {
+            self.setup_advance_agents = false;
+        }
+        cx.notify();
+    }
+
     fn setup_done_closed(&mut self) {
         self.setup_open = false;
         self.setup_forced = false;
         self.setup_saving = false;
+        self.setup_advance_agents = false;
         if self.section == Section::Setup {
             self.section = Section::Appearance;
         }

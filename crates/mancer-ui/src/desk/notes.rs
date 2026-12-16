@@ -590,6 +590,8 @@ impl Desk {
         if self.expect_roster {
             self.settings_error = message;
             self.expect_roster = false;
+            self.saving_agents = false;
+            self.setup_advance_agents = false;
         } else if !has_conversation(&self.lines) {
             self.start_error = message;
         } else {

@@ -436,6 +436,7 @@ pub(super) struct Desk {
     setup_focus: FocusHandle,
     setup_checked: bool,
     setup_saving: bool,
+    setup_advance_agents: bool,
     setup_forced: bool,
     setup_step: setup::SetupStep,
     setup_error: String,
