@@ -129,6 +129,7 @@ pub fn diff(repo: &Path, id: &str) -> Result<String, String> {
     Ok(text)
 }
 
+#[cfg(test)]
 pub fn accept(repo: &Path, id: &str) -> Result<(), String> {
     crate::worktree::open_pr(repo, id).map(|_| ())
 }
@@ -188,6 +189,7 @@ pub(crate) fn mount(repo: &Path, id: &str) -> Result<PathBuf, String> {
 pub(crate) use crate::worktree::FreshCheckout;
 
 /// A new thread stays in the project folder unless the workspace asks for a tree.
+#[cfg(test)]
 pub(crate) fn folder_for_thread(
     thread_id: Option<&str>,
     folder: &Path,

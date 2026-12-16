@@ -178,7 +178,10 @@ impl Desk {
                         self.advance_setup();
                     } else if key_present && !self.setup_forced {
                         self.setup_open = false;
-                    } else if !key_present && !crate::prefs::current().setup_done {
+                    } else if super::setup::should_show(
+                        crate::prefs::current().setup_done,
+                        key_present,
+                    ) {
                         self.setup_open = true;
                     }
                     cx.notify();

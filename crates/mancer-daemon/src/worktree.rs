@@ -116,6 +116,7 @@ pub(crate) fn settings() -> WorktreeConfig {
 }
 
 /// Give this thread a private registry and worktree parent.
+#[cfg(test)]
 pub(crate) fn isolate() {
     static N: AtomicU64 = AtomicU64::new(1);
     let n = N.fetch_add(1, Ordering::Relaxed);
@@ -997,6 +998,7 @@ fn gh_program() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("gh"))
 }
 
+#[cfg(test)]
 pub(crate) fn set_gh_for_test(path: PathBuf) {
     LOCAL.with(|slot| slot.borrow_mut().gh = Some(path));
 }
