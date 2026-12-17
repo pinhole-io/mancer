@@ -160,6 +160,24 @@ impl ksni::Tray for MancerTray {
             }
             .into(),
         );
+        items.push(
+            StandardItem {
+                label: "Reset daemon".to_string(),
+                enabled: true,
+                activate: Box::new(|_| reset_daemon()),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
+                label: "Exit".to_string(),
+                enabled: true,
+                activate: Box::new(|_| std::process::exit(0)),
+                ..Default::default()
+            }
+            .into(),
+        );
         items
     }
 }
@@ -269,6 +287,13 @@ fn open_window() {
         return;
     };
     spawn_detached(Command::new(exe));
+}
+
+/// Restart the user service. The next poll connects again.
+fn reset_daemon() {
+    let mut command = Command::new("systemctl");
+    command.args(["--user", "restart", "mancerd.service"]);
+    spawn_detached(command);
 }
 
 /// The running program after `install` replaces the file.
@@ -409,6 +434,25 @@ mod tests {
     #[test]
     fn an_underscore_in_a_title_is_escaped() {
         assert_eq!(menu_text("fix_tray"), "fix__tray");
+    }
+
+    #[test]
+    fn the_menu_ends_with_reset_and_exit() {
+        let tray = MancerTray {
+            snapshot: Snapshot::down(),
+            icons: Vec::new(),
+            theme: String::new(),
+        };
+        let labels: Vec<String> = ksni::Tray::menu(&tray)
+            .into_iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(item) => Some(item.label),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.iter().any(|label| label == "Open Mancer"));
+        let tail: Vec<&str> = labels.iter().rev().take(2).map(String::as_str).collect();
+        assert_eq!(tail, ["Exit", "Reset daemon"]);
     }
 
     #[test]
