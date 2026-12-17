@@ -37,9 +37,9 @@ use gpui_kit::{
     SharedString, TitlebarOptions, WindowBounds, WindowOptions, actions, px, size,
 };
 use mancer_protocol::{
-    AgentConfig, BotId, BotSummary, FeatureFlags, JobRun, JobStatus, LiveViewOpened, OpenTarget,
-    PermissionRequest, PlanStep, RequestId, ReviewRow, ServiceStatus, SlashCommand, ThreadRow,
-    TurnSource, default_socket_path,
+    AgentConfig, AskMode, BotId, BotSummary, FeatureFlags, JobRun, JobStatus, LiveViewOpened,
+    OpenTarget, PermissionRequest, PlanStep, RequestId, ReviewRow, ServiceStatus, SlashCommand,
+    ThreadRow, TurnSource, default_socket_path,
 };
 
 use crate::mention::Mention;
@@ -49,7 +49,7 @@ use crate::workspace::{
     TerminalView,
 };
 use bot_builder::BotBuilderPane;
-use settings::{AgentDraft, Pane, Section};
+use settings::{AgentDraft, Pane, RulePane, Section};
 use transcript::{Entry, ToolFace};
 
 const MAX_CONCURRENT_RUNS: usize = 8;
@@ -421,6 +421,8 @@ pub(super) struct Desk {
     phase: u8,
     section: Section,
     features: FeatureFlags,
+    ask_mode: AskMode,
+    rule_pane: RulePane,
     thread_start: Option<ThreadStart>,
     workspace_error: String,
     /// `folder`, `branch`, or `checkout`.

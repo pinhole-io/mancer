@@ -1,4 +1,4 @@
-//! Settings pane. Appearance, editor, features, models, agents, and bots.
+//! Settings pane. Appearance, editor, features, permissions, rules, models, agents, and bots.
 
 use crate::control::{button, icon_button, menu_rows};
 use gpui::{
@@ -7,14 +7,15 @@ use gpui::{
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
 };
 use mancer_protocol::{
-    AgentConfig, FeatureFlags, MAX_AGENT_ARGS, MAX_AGENTS, valid_agent_name, valid_agent_word,
+    AgentConfig, AskMode, FeatureFlags, MAX_AGENT_ARGS, MAX_AGENTS, PromptRule, RuleApply,
+    valid_agent_name, valid_agent_word,
 };
 
 use crate::prefs::{self, TextSize};
@@ -35,6 +36,8 @@ pub(crate) enum Section {
     Appearance,
     Editor,
     Features,
+    Permissions,
+    Rules,
     Models,
     Agents,
     Bots,
@@ -73,6 +76,8 @@ const NAV: &[(&str, Section)] = &[
     ("Appearance", Section::Appearance),
     ("Editor", Section::Editor),
     ("Features", Section::Features),
+    ("Permissions", Section::Permissions),
+    ("Rules", Section::Rules),
     ("Models", Section::Models),
     ("Agents", Section::Agents),
     ("Bots", Section::Bots),
@@ -164,6 +169,12 @@ fn nav_row(
             if page == Section::Worktrees {
                 desk.link.worktree_get();
             }
+            if page == Section::Permissions {
+                desk.link.permissions();
+            }
+            if page == Section::Rules {
+                desk.link.rules();
+            }
             cx.notify();
         }))
         .child(label)
@@ -174,6 +185,8 @@ fn page(desk: &mut Desk, cx: &mut Context<Desk>, section: Section, fonts: &[Stri
         Section::Appearance => appearance(cx, fonts, false).into_any_element(),
         Section::Editor => editor(cx).into_any_element(),
         Section::Features => features(cx, desk.features, false).into_any_element(),
+        Section::Permissions => permissions_page(desk, cx).into_any_element(),
+        Section::Rules => rules_page(desk, cx).into_any_element(),
         Section::Models => models_page(desk, cx).into_any_element(),
         Section::Agents => {
             let names = desk
@@ -495,6 +508,299 @@ pub(super) fn features(
         return body.into_any_element();
     }
     scroll_page(cx, "Features", false, |_, _| {}, body).into_any_element()
+}
+
+const ASK_CHOICES: &[(&str, &str)] = &[
+    ("everything", "Everything"),
+    ("files", "File changes"),
+    ("network", "Network"),
+    ("files_and_network", "Files and network"),
+    ("allow_all", "Allow all"),
+];
+
+fn permissions_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
+    let entity = cx.entity();
+    let current = SharedString::from(desk.ask_mode.as_str());
+    let options = ASK_CHOICES
+        .iter()
+        .map(|(value, label)| (SharedString::from(*value), SharedString::from(*label)))
+        .collect();
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Choose when a tool opens a permission card. A shell command asks only for Everything. A human lock still asks. A deny rule still blocks the tool."),
+        )
+        .child(choice_row(
+            cx,
+            "When to ask",
+            "File changes cover write, patch, and delete. Network covers fetch.",
+            "settings-ask-mode",
+            options,
+            current,
+            false,
+            move |value, _, cx| {
+                let Some(mode) = AskMode::parse(value.as_ref()) else {
+                    return;
+                };
+                entity.update(cx, |desk, cx| {
+                    desk.ask_mode = mode;
+                    desk.link.permissions_set(mode);
+                    cx.notify();
+                });
+            },
+        ));
+    scroll_page(cx, "Permissions", false, |_, _| {}, body)
+}
+
+/// The open rule editor on the Rules page.
+pub(super) struct RulePane {
+    pub(super) rules: Vec<PromptRule>,
+    pub(super) loaded: bool,
+    pub(super) error: String,
+    pub(super) open: bool,
+    pub(super) mode: RuleApply,
+    pub(super) origin: String,
+    pub(super) editable: bool,
+    pub(super) id: Entity<InputState>,
+    pub(super) extra: Entity<InputState>,
+    pub(super) body: Entity<TextareaState>,
+}
+
+impl RulePane {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Desk>) -> Self {
+        Self {
+            rules: Vec::new(),
+            loaded: false,
+            error: String::new(),
+            open: false,
+            mode: RuleApply::Always,
+            origin: String::new(),
+            editable: true,
+            id: cx.new(|cx| InputState::new(window, cx).placeholder("name")),
+            extra: cx.new(|cx| InputState::new(window, cx)),
+            body: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(3, 8)
+                    .placeholder("Rule text")
+            }),
+        }
+    }
+}
+
+const RULE_CHOICES: &[(&str, &str)] = &[
+    ("always", "Always apply"),
+    ("choice", "LLM choice"),
+    ("paths", "Paths"),
+];
+
+fn rules_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
+    let entity = cx.entity();
+    let pane = &desk.rule_pane;
+    let mut body = div().flex().flex_col().gap_2().child(
+        div()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child("A rule joins the prompt for every Harn agent. Always apply is on every turn. LLM choice is followed when its description fits. Paths apply when the message names a matching path."),
+    );
+    if !pane.error.is_empty() {
+        body = body.child(Alert::error("settings-rules-error", pane.error.clone()));
+    }
+    if !pane.loaded {
+        body = body.child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("The rule list is loading."),
+        );
+    } else if pane.rules.is_empty() && !pane.open {
+        body = body.child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("No rules yet."),
+        );
+    }
+    for (index, rule) in pane.rules.iter().enumerate() {
+        let selected = pane.open && pane.origin == rule.id && pane.editable == rule.editable;
+        let label = format!("{}  {}", rule.id, rule_mode_label(rule.mode));
+        let shown = if rule.editable {
+            label
+        } else {
+            format!("{label}  project")
+        };
+        let picked = rule.clone();
+        let row_desk = entity.clone();
+        body = body.child(
+            div()
+                .id(SharedString::from(format!("settings-rule-{index}")))
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded(cx.theme().radius)
+                .text_sm()
+                .cursor_pointer()
+                .when(selected, |row| row.bg(cx.theme().list_active))
+                .when(!selected, |row| {
+                    row.hover(|row| row.bg(cx.theme().list_hover))
+                })
+                .on_click(move |_, window, cx| {
+                    let picked = picked.clone();
+                    row_desk.update(cx, |desk, cx| {
+                        desk.open_rule(&picked, window, cx);
+                        cx.notify();
+                    });
+                })
+                .child(shown),
+        );
+    }
+    body = body.child(
+        div().child(
+            button("settings-add-rule")
+                .label("Add rule")
+                .icon(IconName::Plus)
+                .small()
+                .ghost()
+                .on_click(cx.listener(|desk, _, window, cx| {
+                    desk.add_rule(window, cx);
+                    cx.notify();
+                })),
+        ),
+    );
+    if pane.open {
+        body = body.child(rule_editor(desk, cx));
+    }
+    scroll_page(cx, "Rules", false, |_, _| {}, body)
+}
+
+fn rule_editor(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
+    let entity = cx.entity();
+    let pane = &desk.rule_pane;
+    let current = SharedString::from(pane.mode.as_str());
+    let options = RULE_CHOICES
+        .iter()
+        .map(|(value, label)| (SharedString::from(*value), SharedString::from(*label)))
+        .collect();
+    let mode_desk = entity.clone();
+    let mut column = div().flex().flex_col().gap_2();
+    if pane.editable {
+        let id_state = pane.id.clone();
+        let body_state = pane.body.clone();
+        column = column
+            .child(div().text_sm().child("Name"))
+            .child(crate::clipboard::primary_input(
+                id_state.clone(),
+                Input::new(&id_state).small(),
+            ))
+            .child(choice_row(
+                cx,
+                "Mode",
+                "Always apply joins every prompt. LLM choice follows the description. Paths match an @path.",
+                "settings-rule-mode",
+                options,
+                current,
+                false,
+                move |value, _, cx| {
+                    let Some(mode) = RuleApply::parse(value.as_ref()) else {
+                        return;
+                    };
+                    mode_desk.update(cx, |desk, cx| {
+                        desk.rule_pane.mode = mode;
+                        cx.notify();
+                    });
+                },
+            ));
+        if pane.mode == RuleApply::Choice {
+            let extra_state = pane.extra.clone();
+            column = column.child(div().text_sm().child("Description")).child(
+                crate::clipboard::primary_input(
+                    extra_state.clone(),
+                    Input::new(&extra_state).small(),
+                ),
+            );
+        }
+        if pane.mode == RuleApply::Paths {
+            let extra_state = pane.extra.clone();
+            column = column.child(div().text_sm().child("Paths")).child(
+                crate::clipboard::primary_input(
+                    extra_state.clone(),
+                    Input::new(&extra_state).small(),
+                ),
+            );
+        }
+        column =
+            column
+                .child(div().text_sm().child("Text"))
+                .child(crate::clipboard::primary_input(
+                    body_state.clone(),
+                    Textarea::new(&body_state).small(),
+                ));
+        let save_desk = entity.clone();
+        column = column.child(
+            div().flex().gap_2().child(
+                button("settings-save-rule")
+                    .label("Save")
+                    .small()
+                    .primary()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        let _ = &save_desk;
+                        desk.save_rule(cx);
+                        cx.notify();
+                    })),
+            ),
+        );
+        if !pane.origin.is_empty() {
+            column = column.child(
+                div().child(
+                    button("settings-remove-rule")
+                        .label("Remove")
+                        .small()
+                        .outline()
+                        .on_click(cx.listener(|desk, _, _, cx| {
+                            desk.remove_rule();
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+    } else if let Some(rule) = pane
+        .rules
+        .iter()
+        .find(|rule| rule.id == pane.origin && !rule.editable)
+    {
+        column = column
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("A project rule stays in the project folder."),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .child(format!("{}  {}", rule.id, rule_mode_label(rule.mode))),
+            );
+        if rule.mode == RuleApply::Choice && !rule.description.is_empty() {
+            column = column.child(div().text_sm().child(rule.description.clone()));
+        }
+        if rule.mode == RuleApply::Paths && !rule.paths.is_empty() {
+            column = column.child(div().text_sm().child(rule.paths.join(", ")));
+        }
+        column = column.child(div().text_sm().child(rule.body.clone()));
+    }
+    column
+}
+
+fn rule_mode_label(mode: RuleApply) -> &'static str {
+    match mode {
+        RuleApply::Always => "Always apply",
+        RuleApply::Choice => "LLM choice",
+        RuleApply::Paths => "Paths",
+    }
 }
 
 fn models_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
@@ -929,7 +1235,10 @@ pub(super) fn agents(
         body = body.child(agent_notes(cx));
     } else {
         body = body.child(
-            div().text_xs().text_color(cx.theme().muted_foreground).child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(
                 "This list does not store API keys. Log in with each CLI before the first prompt.",
             ),
         );

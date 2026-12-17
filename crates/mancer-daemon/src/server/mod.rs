@@ -38,17 +38,18 @@ mod tests {
         ApprovalSpec, decide_permission, desk_owns_mcp, evaluate_approval_async, wait_for_decision,
     };
     use super::desk::{DeskCall, open_folder, shown_preview};
+    use super::hub::ConnId;
     use super::hub::Hub;
     use super::mcp_sessions::McpSessions;
     use super::turn::{
         DYNAMIC_PROMPT_BYTES, choose_context, dynamic_context, kind_for, memory_preamble,
-        permission_title,
+        permission_title, tool_decision,
     };
-    use harn::runtime::ToolAsk;
+    use harn::runtime::{ToolAnswer, ToolAsk};
     use mancer_acp::PermissionAsk;
     use mancer_lua::{InMemoryStore, MemoryStore, Runtime};
     use mancer_protocol::{
-        BotId, Decision, MAX_FRAME_BYTES, OpenTarget, RequestSource, SessionId, ToolKind,
+        AskMode, BotId, Decision, MAX_FRAME_BYTES, OpenTarget, RequestSource, SessionId, ToolKind,
         TurnSource,
     };
     use tokio::sync::mpsc;
@@ -280,7 +281,7 @@ mod tests {
         std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
         std::fs::write(
             dir.join("config.lua"),
-            "mancer.permissions({ preset = \"strict\", fallback = \"me\", timeout = \"200ms\" })\n",
+            "mancer.permissions({ preset = \"strict\", fallback = \"deny\" })\n",
         )
         .map_err(|err| err.to_string())?;
         let runtime = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
@@ -315,6 +316,493 @@ mod tests {
         );
         assert_eq!(other, Decision::Deny);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn an_agent_ask_ignores_the_lua_clock_and_a_deny_returns() -> TestResult {
+        let rt = build_rt()?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mancer-unbounded-ask-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        std::fs::write(
+            dir.join("config.lua"),
+            "mancer.permissions({ preset = \"strict\", fallback = \"me\", timeout = \"50ms\" })\n",
+        )
+        .map_err(|err| err.to_string())?;
+        let runtime = Arc::new(
+            Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
+                .map_err(|err| err.to_string())?,
+        );
+        let hub = Arc::new(Hub::new(
+            PathBuf::from("/tmp"),
+            Arc::new(crate::titles::Titles::open(None)),
+        ));
+        let (conn_id, sid, mut rx) = open_desk(&rt, &hub)?;
+        let project = PathBuf::from("/tmp");
+        let lua = Arc::clone(&runtime);
+        let ask_hub = Arc::clone(&hub);
+        let handle = rt.handle().clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let decision = decide_permission(
+                &lua,
+                &ask_hub,
+                &handle,
+                RequestSource::Agent {
+                    agent: "harn".to_string(),
+                    thread_id: "t1".to_string(),
+                },
+                &project,
+                ask("Approve tool call: dispatch"),
+            );
+            let _ = done_tx.send(decision);
+        });
+        let requested = wait_for_permission(&rt, &mut rx)?;
+        if requested.contains("expires_unix") {
+            return Err(release_ask(
+                &hub,
+                conn_id,
+                &sid,
+                &done_rx,
+                format!("the agent card has an expiry: {requested}"),
+            ));
+        }
+        let listed = hub.list_approvals();
+        if listed.approvals.len() != 1 {
+            return Err(release_ask(
+                &hub,
+                conn_id,
+                &sid,
+                &done_rx,
+                format!("the agent ask queued {} cards", listed.approvals.len()),
+            ));
+        }
+        let req_id = listed.approvals[0].id.clone();
+
+        let expire_hub = Arc::clone(&hub);
+        let expired = rt
+            .block_on(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    expire_hub.request_approval_async(
+                        agent_spec("timed"),
+                        Some(Duration::from_millis(30)),
+                        Decision::Deny,
+                    ),
+                )
+                .await
+            })
+            .map_err(|_| "a timed approval stalled".to_string())?;
+        assert_eq!(expired, Decision::Deny);
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(80)).await });
+        let still = hub.list_approvals();
+        if still.approvals.len() != 1 || still.approvals[0].id != req_id {
+            return Err(release_ask(
+                &hub,
+                conn_id,
+                &sid,
+                &done_rx,
+                format!(
+                    "the agent ask did not outlive the clock: {} cards left",
+                    still.approvals.len()
+                ),
+            ));
+        }
+        if done_rx.try_recv().is_ok() {
+            return Err("the agent ask returned before a decision".to_string());
+        }
+
+        hub.answer(conn_id, 2, &sid, &req_id, Decision::Deny);
+        let decision = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .map_err(|_| "deny did not return".to_string())?;
+        assert_eq!(decision, Decision::Deny);
+        assert!(hub.list_approvals().approvals.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_tool_ask_has_no_expiry() -> TestResult {
+        let rt = build_rt()?;
+        let runtime = Runtime::open(None, Arc::new(InMemoryStore::default()))
+            .map_err(|err| err.to_string())?;
+        let hub = Arc::new(Hub::new(
+            PathBuf::from("/tmp"),
+            Arc::new(crate::titles::Titles::open(None)),
+        ));
+        let (conn_id, sid, mut rx) = open_desk(&rt, &hub)?;
+        let project = PathBuf::from("/tmp");
+        let ask_hub = Arc::clone(&hub);
+        let handle = rt.handle().clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = tool_decision(
+                &runtime,
+                &ask_hub,
+                &handle,
+                RequestSource::Agent {
+                    agent: "harn".to_string(),
+                    thread_id: "t1".to_string(),
+                },
+                &project,
+                ToolAsk {
+                    tool: "dispatch".to_string(),
+                    detail: String::new(),
+                    command: None,
+                    path: None,
+                },
+            );
+            let _ = done_tx.send(answer);
+        });
+        let requested = wait_for_permission(&rt, &mut rx)?;
+        if requested.contains("expires_unix") {
+            return Err(release_ask(
+                &hub,
+                conn_id,
+                &sid,
+                &done_rx,
+                format!("the tool card has an expiry: {requested}"),
+            ));
+        }
+        let listed = hub.list_approvals();
+        if listed.approvals.len() != 1 {
+            return Err(release_ask(
+                &hub,
+                conn_id,
+                &sid,
+                &done_rx,
+                format!("the tool ask queued {} cards", listed.approvals.len()),
+            ));
+        }
+        let req_id = listed.approvals[0].id.clone();
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(80)).await });
+        if done_rx.try_recv().is_ok() {
+            return Err("the tool ask returned before a decision".to_string());
+        }
+        hub.answer(conn_id, 2, &sid, &req_id, Decision::Deny);
+        let answer = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .map_err(|_| "deny did not return".to_string())?;
+        assert_eq!(answer, ToolAnswer::Deny);
+        assert!(hub.list_approvals().approvals.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_an_unbounded_wait_clears_the_card() -> TestResult {
+        let rt = build_rt()?;
+        let hub = Arc::new(Hub::new(
+            PathBuf::from("/tmp"),
+            Arc::new(crate::titles::Titles::open(None)),
+        ));
+        let (_conn_id, _sid, mut rx) = open_desk(&rt, &hub)?;
+        let ask_hub = Arc::clone(&hub);
+        let pending = rt.spawn(async move {
+            ask_hub
+                .request_approval_unbounded(agent_spec("shell"))
+                .await
+        });
+        let _ = wait_for_permission(&rt, &mut rx)?;
+        assert_eq!(hub.list_approvals().approvals.len(), 1);
+        pending.abort();
+        let joined = rt.block_on(pending);
+        if joined.is_ok() {
+            return Err("the wait finished instead of dropping".to_string());
+        }
+        if !hub.list_approvals().approvals.is_empty() {
+            return Err("the card stayed after the wait dropped".to_string());
+        }
+        let frame = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(1), rx.recv()).await })
+            .map_err(|_| "the card did not clear".to_string())?
+            .ok_or_else(|| "the approval channel closed".to_string())?;
+        let text = String::from_utf8_lossy(&frame);
+        if !text.contains("approval_resolved") || !text.contains("deny") {
+            return Err(format!("the clear frame was {text}"));
+        }
+        Ok(())
+    }
+
+    fn open_desk(
+        rt: &tokio::runtime::Runtime,
+        hub: &Hub,
+    ) -> Result<(ConnId, SessionId, mpsc::Receiver<Arc<[u8]>>), String> {
+        let (tx, mut rx) = mpsc::channel(16);
+        let conn_id = hub.attach_conn(tx, CancellationToken::new());
+        hub.start_session(conn_id, 1);
+        let started = rt
+            .block_on(rx.recv())
+            .ok_or_else(|| "missing session".to_string())?;
+        let started_json: serde_json::Value =
+            serde_json::from_slice(&started).map_err(|error| error.to_string())?;
+        let sid = SessionId::new(
+            started_json["result"]["session_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok((conn_id, sid, rx))
+    }
+
+    fn wait_for_permission(
+        rt: &tokio::runtime::Runtime,
+        rx: &mut mpsc::Receiver<Arc<[u8]>>,
+    ) -> Result<String, String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let received = rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            });
+            let Ok(frame) = received else {
+                continue;
+            };
+            let frame = frame.ok_or_else(|| "the approval channel closed".to_string())?;
+            let text = String::from_utf8_lossy(&frame).into_owned();
+            if text.contains("permission_requested") {
+                return Ok(text);
+            }
+        }
+        Err("the approval card did not arrive".to_string())
+    }
+
+    fn release_ask<T>(
+        hub: &Hub,
+        conn_id: ConnId,
+        sid: &SessionId,
+        done: &std::sync::mpsc::Receiver<T>,
+        message: String,
+    ) -> String {
+        if let Some(pending) = hub.list_approvals().approvals.into_iter().next() {
+            hub.answer(conn_id, 2, sid, &pending.id, Decision::Deny);
+            let _ = done.recv_timeout(Duration::from_secs(1));
+        }
+        message
+    }
+
+    fn agent_spec(title: &str) -> ApprovalSpec {
+        ApprovalSpec {
+            source: RequestSource::Agent {
+                agent: "harn".to_string(),
+                thread_id: "t1".to_string(),
+            },
+            kind: ToolKind::Execute,
+            title: title.to_string(),
+            command: None,
+            path: None,
+            project: Some("/tmp".to_string()),
+            resource: None,
+            input: String::new(),
+            requires_human: false,
+        }
+    }
+
+    fn kind_spec(kind: ToolKind, title: &str) -> ApprovalSpec {
+        let mut spec = agent_spec(title);
+        spec.kind = kind;
+        spec
+    }
+
+    fn lua_runtime(body: &str) -> Result<(tempfile::TempDir, Arc<Runtime>), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        std::fs::write(dir.path().join("config.lua"), body).map_err(|error| error.to_string())?;
+        let runtime = Arc::new(
+            Runtime::open(
+                Some(dir.path().to_path_buf()),
+                Arc::new(InMemoryStore::default()),
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        Ok((dir, runtime))
+    }
+
+    #[test]
+    fn file_changes_allow_a_fetch_and_still_ask_for_an_edit() -> TestResult {
+        let rt = build_rt()?;
+        let (_dir, runtime) =
+            lua_runtime("mancer.permissions({ preset = \"strict\", fallback = \"me\" })\n")?;
+        let hub = Arc::new(Hub::new(
+            PathBuf::from("/tmp"),
+            Arc::new(crate::titles::Titles::open(None)),
+        ));
+        hub.set_ask_mode(AskMode::Files);
+        let (conn_id, sid, mut rx) = open_desk(&rt, &hub)?;
+        let fetch = rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                evaluate_approval_async(
+                    &runtime,
+                    &hub,
+                    std::path::Path::new("/tmp"),
+                    kind_spec(ToolKind::Fetch, "fetch"),
+                ),
+            )
+            .await
+        });
+        let fetch = fetch.map_err(|_| "a fetch ask stayed open".to_string())?;
+        assert_eq!(fetch, Decision::Allow);
+        assert!(hub.list_approvals().approvals.is_empty());
+
+        let edit_hub = Arc::clone(&hub);
+        let edit_lua = Arc::clone(&runtime);
+        let pending = rt.spawn(async move {
+            evaluate_approval_async(
+                &edit_lua,
+                &edit_hub,
+                std::path::Path::new("/tmp"),
+                kind_spec(ToolKind::Edit, "write"),
+            )
+            .await
+        });
+        let _ = wait_for_permission(&rt, &mut rx)?;
+        let req_id = hub.list_approvals().approvals[0].id.clone();
+        hub.answer(conn_id, 2, &sid, &req_id, Decision::Deny);
+        let decision = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(1), pending).await })
+            .map_err(|_| "the edit ask did not return".to_string())?
+            .map_err(|error| error.to_string())?;
+        assert_eq!(decision, Decision::Deny);
+        Ok(())
+    }
+
+    #[test]
+    fn allow_all_allows_an_ask_and_a_lua_deny_still_denies() -> TestResult {
+        let rt = build_rt()?;
+        let (_dir, runtime) =
+            lua_runtime("mancer.permissions({ preset = \"strict\", fallback = \"me\" })\n")?;
+        let hub = Arc::new(Hub::new(
+            PathBuf::from("/tmp"),
+            Arc::new(crate::titles::Titles::open(None)),
+        ));
+        hub.set_ask_mode(AskMode::AllowAll);
+        let allowed = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    evaluate_approval_async(
+                        &runtime,
+                        &hub,
+                        std::path::Path::new("/tmp"),
+                        kind_spec(ToolKind::Execute, "shell"),
+                    ),
+                )
+                .await
+            })
+            .map_err(|_| "allow all still asked".to_string())?;
+        assert_eq!(allowed, Decision::Allow);
+
+        let (_deny_dir, deny_runtime) = lua_runtime(
+            "mancer.permissions({ rules = { { kind = \"execute\", decide = \"deny\" } } })\n",
+        )?;
+        let denied = rt.block_on(evaluate_approval_async(
+            &deny_runtime,
+            &hub,
+            std::path::Path::new("/tmp"),
+            kind_spec(ToolKind::Execute, "shell"),
+        ));
+        assert_eq!(denied, Decision::Deny);
+        Ok(())
+    }
+
+    #[test]
+    fn a_human_lock_still_asks_when_everything_is_allowed() -> TestResult {
+        let rt = build_rt()?;
+        let (_dir, runtime) =
+            lua_runtime("mancer.permissions({ preset = \"trusting\", fallback = \"me\" })\n")?;
+        let hub = Arc::new(Hub::new(
+            PathBuf::from("/tmp"),
+            Arc::new(crate::titles::Titles::open(None)),
+        ));
+        hub.set_ask_mode(AskMode::AllowAll);
+        let (conn_id, sid, mut rx) = open_desk(&rt, &hub)?;
+        let mut spec = kind_spec(ToolKind::Execute, "Inject credential");
+        spec.requires_human = true;
+        spec.resource = Some("credential://github".to_string());
+        let ask_hub = Arc::clone(&hub);
+        let ask_lua = Arc::clone(&runtime);
+        let pending = rt.spawn(async move {
+            evaluate_approval_async(&ask_lua, &ask_hub, std::path::Path::new("/tmp"), spec).await
+        });
+        let _ = wait_for_permission(&rt, &mut rx)?;
+        let req_id = hub.list_approvals().approvals[0].id.clone();
+        hub.answer(conn_id, 2, &sid, &req_id, Decision::Deny);
+        let decision = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(1), pending).await })
+            .map_err(|_| "the human lock did not return".to_string())?
+            .map_err(|error| error.to_string())?;
+        assert_eq!(decision, Decision::Deny);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_tool_follows_the_ask_mode() -> TestResult {
+        let rt = build_rt()?;
+        let runtime = Runtime::open(None, Arc::new(InMemoryStore::default()))
+            .map_err(|error| error.to_string())?;
+        let hub = Arc::new(Hub::new(
+            PathBuf::from("/tmp"),
+            Arc::new(crate::titles::Titles::open(None)),
+        ));
+        hub.set_ask_mode(AskMode::AllowAll);
+        let project = PathBuf::from("/tmp");
+        let allowed = tool_decision(
+            &runtime,
+            &hub,
+            rt.handle(),
+            RequestSource::Agent {
+                agent: "harn".to_string(),
+                thread_id: "t1".to_string(),
+            },
+            &project,
+            ToolAsk {
+                tool: "dispatch".to_string(),
+                detail: String::new(),
+                command: None,
+                path: None,
+            },
+        );
+        assert_eq!(allowed, ToolAnswer::Allow);
+        assert!(hub.list_approvals().approvals.is_empty());
+
+        hub.set_ask_mode(AskMode::Everything);
+        let (conn_id, sid, mut rx) = open_desk(&rt, &hub)?;
+        let ask_hub = Arc::clone(&hub);
+        let handle = rt.handle().clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = tool_decision(
+                &runtime,
+                &ask_hub,
+                &handle,
+                RequestSource::Agent {
+                    agent: "harn".to_string(),
+                    thread_id: "t1".to_string(),
+                },
+                &project,
+                ToolAsk {
+                    tool: "dispatch".to_string(),
+                    detail: String::new(),
+                    command: None,
+                    path: None,
+                },
+            );
+            let _ = done_tx.send(answer);
+        });
+        let _ = wait_for_permission(&rt, &mut rx)?;
+        let req_id = hub.list_approvals().approvals[0].id.clone();
+        hub.answer(conn_id, 2, &sid, &req_id, Decision::Deny);
+        let answer = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .map_err(|_| "the unknown tool ask did not return".to_string())?;
+        assert_eq!(answer, ToolAnswer::Deny);
         Ok(())
     }
 

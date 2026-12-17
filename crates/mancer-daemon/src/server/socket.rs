@@ -53,6 +53,7 @@ pub(super) struct SharedParts {
     pub(super) terminals: Arc<TerminalHost>,
     pub(super) turn_runtime: Handle,
     pub(super) features: Arc<crate::features::FeatureGate>,
+    pub(super) ask_modes: Arc<crate::ask_mode::AskStore>,
 }
 
 pub(crate) async fn serve(
@@ -178,6 +179,10 @@ async fn listen(
     let features = Arc::new(crate::features::FeatureGate::open(
         settings.config_dir.as_deref(),
     ));
+    let ask_modes = Arc::new(crate::ask_mode::AskStore::open(
+        settings.config_dir.as_deref(),
+    ));
+    hub.set_ask_mode(ask_modes.get());
     let flags = features.get();
     let supervisor = match services::open(&lua, flags.services) {
         Ok(supervisor) => supervisor,
@@ -308,6 +313,7 @@ async fn listen(
         terminals: Arc::clone(&terminals),
         turn_runtime,
         features,
+        ask_modes,
     };
 
     let cleanup_hub = Arc::clone(&hub);

@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use mancer_acp::AgentHandle;
 use mancer_protocol::{
-    CODE_NO_SESSION, CODE_SESSION_OPEN, MAX_FRAME_BYTES, RequestId, ServerNotice, SessionId,
-    SessionStarted, TurnSource, cap, encode_error, encode_event, encode_result,
+    AskMode, CODE_NO_SESSION, CODE_SESSION_OPEN, MAX_FRAME_BYTES, RequestId, ServerNotice,
+    SessionId, SessionStarted, TurnSource, cap, encode_error, encode_event, encode_result,
 };
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -65,6 +65,7 @@ pub(crate) struct Hub {
     pub(crate) project: PathBuf,
     pub(crate) titles: Arc<crate::titles::Titles>,
     porque: Mutex<Option<Arc<AppState>>>,
+    ask_mode: Mutex<AskMode>,
 }
 
 impl Hub {
@@ -85,7 +86,16 @@ impl Hub {
             project,
             titles,
             porque: Mutex::new(None),
+            ask_mode: Mutex::new(AskMode::Everything),
         }
+    }
+
+    pub(crate) fn ask_mode(&self) -> AskMode {
+        *self.ask_mode.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub(crate) fn set_ask_mode(&self, mode: AskMode) {
+        *self.ask_mode.lock().unwrap_or_else(|err| err.into_inner()) = mode;
     }
 
     pub(crate) fn attach_porque(&self, state: Option<Arc<AppState>>) {

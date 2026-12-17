@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use mancer_lua::Runtime;
 use mancer_protocol::{
-    BotId, CODE_INTERNAL, CODE_TURN, ClientFrame, ServerNotice, SessionId, TurnSource, cap,
-    decode_client_frame, valid_host_folder,
+    AskMode, BotId, CODE_INTERNAL, CODE_PARAMS, CODE_TURN, ClientFrame, PromptRule, RuleApply,
+    ServerNotice, SessionId, TurnSource, cap, decode_client_frame, valid_host_folder,
 };
 
 use crate::agents;
@@ -299,6 +299,44 @@ fn report_job_start_failure(hub: &Hub, jobs: &JobHost, run: u64, name: &str, mes
     });
 }
 
+fn mode_value(mode: AskMode) -> serde_json::Value {
+    serde_json::json!({ "mode": mode.as_str() })
+}
+
+fn harn_mode(mode: RuleApply) -> harn::RuleMode {
+    match mode {
+        RuleApply::Always => harn::RuleMode::Always,
+        RuleApply::Choice => harn::RuleMode::Choice,
+        RuleApply::Paths => harn::RuleMode::Paths,
+    }
+}
+
+fn rule_code(error: harn::RuleWriteError) -> i64 {
+    match error {
+        harn::RuleWriteError::Io => CODE_INTERNAL,
+        _ => CODE_PARAMS,
+    }
+}
+
+fn rules_value(rules: Vec<harn::PromptRule>) -> serde_json::Value {
+    let rules: Vec<PromptRule> = rules
+        .into_iter()
+        .map(|rule| PromptRule {
+            id: rule.id,
+            mode: match rule.mode {
+                harn::RuleMode::Always => RuleApply::Always,
+                harn::RuleMode::Choice => RuleApply::Choice,
+                harn::RuleMode::Paths => RuleApply::Paths,
+            },
+            description: rule.description,
+            paths: rule.paths,
+            body: rule.body,
+            editable: rule.editable,
+        })
+        .collect();
+    serde_json::json!({ "rules": rules })
+}
+
 pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
     let hub = &parts.hub;
     match decode_client_frame(bytes) {
@@ -507,6 +545,90 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
                 let value = serde_json::to_value(flags).unwrap_or_else(|_| serde_json::json!({}));
                 hub.send_result(conn_id, id, &value);
             });
+        }
+        ClientFrame::PermissionsGet { id, session_id } => {
+            if let Err((code, message)) = hub.check_session(conn_id, &session_id) {
+                hub.send_error(conn_id, Some(id), code, message);
+                return;
+            }
+            hub.send_result(conn_id, id, &mode_value(hub.ask_mode()));
+        }
+        ClientFrame::PermissionsSet {
+            id,
+            session_id,
+            mode,
+        } => {
+            if let Err((code, message)) = hub.check_session(conn_id, &session_id) {
+                hub.send_error(conn_id, Some(id), code, message);
+                return;
+            }
+            if let Err(message) = parts.ask_modes.store(mode) {
+                hub.send_error(conn_id, Some(id), CODE_INTERNAL, &message);
+                return;
+            }
+            hub.set_ask_mode(mode);
+            hub.send_result(conn_id, id, &mode_value(mode));
+        }
+        ClientFrame::RulesList { id, session_id } => {
+            if let Err((code, message)) = hub.check_session(conn_id, &session_id) {
+                hub.send_error(conn_id, Some(id), code, message);
+                return;
+            }
+            match harn::list_prompt_rules() {
+                Ok(rules) => hub.send_result(conn_id, id, &rules_value(rules)),
+                Err(error) => hub.send_error(conn_id, Some(id), rule_code(error), error.as_str()),
+            }
+        }
+        ClientFrame::RulesPut {
+            id,
+            session_id,
+            rule_id,
+            previous_id,
+            mode,
+            description,
+            paths,
+            body,
+        } => {
+            if let Err((code, message)) = hub.check_session(conn_id, &session_id) {
+                hub.send_error(conn_id, Some(id), code, message);
+                return;
+            }
+            let mode = harn_mode(mode);
+            if let Err(error) = harn::put_prompt_rule(&rule_id, mode, &description, &paths, &body) {
+                hub.send_error(conn_id, Some(id), rule_code(error), error.as_str());
+                return;
+            }
+            if let Some(previous) = previous_id.filter(|previous| previous != &rule_id) {
+                match harn::delete_prompt_rule(&previous) {
+                    Ok(()) | Err(harn::RuleWriteError::NotFound) => {}
+                    Err(error) => {
+                        hub.send_error(conn_id, Some(id), rule_code(error), error.as_str());
+                        return;
+                    }
+                }
+            }
+            match harn::list_prompt_rules() {
+                Ok(rules) => hub.send_result(conn_id, id, &rules_value(rules)),
+                Err(error) => hub.send_error(conn_id, Some(id), rule_code(error), error.as_str()),
+            }
+        }
+        ClientFrame::RulesDelete {
+            id,
+            session_id,
+            rule_id,
+        } => {
+            if let Err((code, message)) = hub.check_session(conn_id, &session_id) {
+                hub.send_error(conn_id, Some(id), code, message);
+                return;
+            }
+            if let Err(error) = harn::delete_prompt_rule(&rule_id) {
+                hub.send_error(conn_id, Some(id), rule_code(error), error.as_str());
+                return;
+            }
+            match harn::list_prompt_rules() {
+                Ok(rules) => hub.send_result(conn_id, id, &rules_value(rules)),
+                Err(error) => hub.send_error(conn_id, Some(id), rule_code(error), error.as_str()),
+            }
         }
         ClientFrame::ServiceList { id, session_id } => service_call(
             hub,

@@ -7,11 +7,11 @@ use std::thread;
 use std::time::Duration;
 
 use mancer_protocol::{
-    AgentConfig, AgentSection, BotConfig, BotId, BotSummary, Client, Decision, FeatureFlags,
-    FsEntry, FsFile, FsWritten, GitBranchList, GitCommitMessage, GitDiff, GitGraph, GitRepoInfo,
-    GitStatus, JobList, JobSave, LiveViewOpened, ModelList, OpenTarget, OpenedThread,
-    PermissionRequest, RequestId, ReviewRow, ServerNotice, ServiceStatus, SessionId, SetupKey,
-    ThreadRow, TurnSource, WorkspacePlan, WorktreeConfig, valid_host_folder,
+    AgentConfig, AgentSection, AskMode, BotConfig, BotId, BotSummary, Client, Decision,
+    FeatureFlags, FsEntry, FsFile, FsWritten, GitBranchList, GitCommitMessage, GitDiff, GitGraph,
+    GitRepoInfo, GitStatus, JobList, JobSave, LiveViewOpened, ModelList, OpenTarget, OpenedThread,
+    PermissionRequest, PromptRule, RequestId, ReviewRow, ServerNotice, ServiceStatus, SessionId,
+    SetupKey, ThreadRow, TurnSource, WorkspacePlan, WorktreeConfig, valid_host_folder,
 };
 
 pub(crate) struct Loaded {
@@ -121,6 +121,10 @@ pub(crate) enum Note {
     TerminalFailed(String),
     Features(FeatureFlags),
     FeaturesFailed(String),
+    AskMode(AskMode),
+    AskModeFailed(String),
+    Rules(Vec<PromptRule>),
+    RulesFailed(String),
     SetupStatus {
         key_present: bool,
     },
@@ -204,6 +208,14 @@ pub(crate) enum Command {
     ConfigSet(Vec<AgentConfig>),
     FeaturesGet,
     FeaturesSet(FeatureFlags),
+    PermissionsGet,
+    PermissionsSet(AskMode),
+    RulesList,
+    RulesPut {
+        rule: PromptRule,
+        previous_id: Option<String>,
+    },
+    RulesDelete(String),
     SetupSave(SetupKey),
     BotList,
     BotSave(BotConfig),
@@ -456,6 +468,26 @@ impl Link {
 
     pub(crate) fn features_set(&self, flags: FeatureFlags) {
         let _ = self.commands.send(Command::FeaturesSet(flags));
+    }
+
+    pub(crate) fn permissions(&self) {
+        let _ = self.commands.send(Command::PermissionsGet);
+    }
+
+    pub(crate) fn permissions_set(&self, mode: AskMode) {
+        let _ = self.commands.send(Command::PermissionsSet(mode));
+    }
+
+    pub(crate) fn rules(&self) {
+        let _ = self.commands.send(Command::RulesList);
+    }
+
+    pub(crate) fn rules_put(&self, rule: PromptRule, previous_id: Option<String>) {
+        let _ = self.commands.send(Command::RulesPut { rule, previous_id });
+    }
+
+    pub(crate) fn rules_delete(&self, id: String) {
+        let _ = self.commands.send(Command::RulesDelete(id));
     }
 
     pub(crate) fn setup_save(&self, key: SetupKey) {
@@ -859,6 +891,14 @@ pub(crate) fn load_initial_session(
             let _ = notes.send(Note::FeaturesFailed(error.to_string()));
         }
     }
+    match client.permissions_get(session) {
+        Ok(mode) => {
+            let _ = notes.send(Note::AskMode(mode));
+        }
+        Err(error) => {
+            let _ = notes.send(Note::AskModeFailed(error.to_string()));
+        }
+    }
     match client.jobs(session) {
         Ok(jobs) => {
             let _ = notes.send(Note::Jobs(jobs));
@@ -1041,6 +1081,28 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
         Command::FeaturesSet(flags) => match client.features_set(&session, flags) {
             Ok(flags) => Note::Features(flags),
             Err(error) => Note::FeaturesFailed(error.to_string()),
+        },
+        Command::PermissionsGet => match client.permissions_get(&session) {
+            Ok(mode) => Note::AskMode(mode),
+            Err(error) => Note::AskModeFailed(error.to_string()),
+        },
+        Command::PermissionsSet(mode) => match client.permissions_set(&session, mode) {
+            Ok(mode) => Note::AskMode(mode),
+            Err(error) => Note::AskModeFailed(error.to_string()),
+        },
+        Command::RulesList => match client.rules_list(&session) {
+            Ok(rules) => Note::Rules(rules),
+            Err(error) => Note::RulesFailed(error.to_string()),
+        },
+        Command::RulesPut { rule, previous_id } => {
+            match client.rules_put(&session, &rule, previous_id.as_deref()) {
+                Ok(rules) => Note::Rules(rules),
+                Err(error) => Note::RulesFailed(error.to_string()),
+            }
+        }
+        Command::RulesDelete(id) => match client.rules_delete(&session, &id) {
+            Ok(rules) => Note::Rules(rules),
+            Err(error) => Note::RulesFailed(error.to_string()),
         },
         Command::SetupSave(key) => match client.setup_save_key(&session, &key) {
             Ok(status) => Note::SetupStatus {

@@ -5905,6 +5905,7 @@ dependencies = [
  "mancer-services",
  "porque",
  "portable-pty",
+ "secrecy",
  "serde",
  "serde_json",
  "superglue",

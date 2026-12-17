@@ -22,6 +22,8 @@ use crate::server::Hub;
 use crate::server::approvals::{ApprovalSpec, evaluate_approval_async};
 use crate::services::{self, ServiceHost, ServiceOp};
 
+use super::research::{self, ResearchSession};
+
 const BOT_ID_DESC: &str = "Bot identifier slug (1-32 lowercase chars of a-z, 0-9, and '-'; cannot be 'chief', 'owner', or 'mine').";
 
 pub(super) const CHIEF_TOOL_NAMES: &[&str] = &[
@@ -47,6 +49,7 @@ pub(super) const CHIEF_TOOL_NAMES: &[&str] = &[
     "reviews_diff",
     "plans_read",
     "plans_save",
+    "research",
 ];
 
 #[derive(Clone)]
@@ -61,6 +64,7 @@ pub(super) struct ChiefToolContext {
     pub(super) sessions: Arc<dyn SessionDesk>,
     pub(super) state: Arc<Mutex<super::PersistedChiefState>>,
     pub(super) state_path: PathBuf,
+    pub(super) research: ResearchSession,
 }
 
 pub(super) async fn register_chief_tools(
@@ -115,10 +119,11 @@ enum ChiefToolKind {
     ReviewsDiff,
     PlansRead,
     PlansSave,
+    Research,
 }
 
 impl ChiefToolKind {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::BotsList,
         Self::BotsStatus,
         Self::BotsCreate,
@@ -141,6 +146,7 @@ impl ChiefToolKind {
         Self::ReviewsDiff,
         Self::PlansRead,
         Self::PlansSave,
+        Self::Research,
     ];
 
     fn name(self) -> &'static str {
@@ -167,6 +173,7 @@ impl ChiefToolKind {
             Self::ReviewsDiff => "reviews_diff",
             Self::PlansRead => "plans_read",
             Self::PlansSave => "plans_save",
+            Self::Research => "research",
         }
     }
 
@@ -547,6 +554,30 @@ impl Tool for ChiefTool {
             .with_description(
                 "Replace the plan on this chief thread. Pass a markdown body and the steps. The thread shows this plan.",
             ),
+            ChiefToolKind::Research => ToolSpec::new(
+                "research",
+                tool_schema(
+                    vec![
+                        (
+                            "query",
+                            prop_str(
+                                "The user's question plus the context they gave you. Charlotte returns a cited report.",
+                            ),
+                        ),
+                        (
+                            "level",
+                            prop_str_enum(
+                                &["brief", "standard", "deep"],
+                                "How far search and read may go. brief is a short check. standard is the default. deep reads more sources. Omit this for standard.",
+                            ),
+                        ),
+                    ],
+                    &["query"],
+                ),
+            )
+            .with_description(
+                "Research a current public-web question. Pass the user's question and the context they gave you. Set level to brief, standard, or deep.",
+            ),
         }
     }
 
@@ -608,6 +639,7 @@ impl Tool for ChiefTool {
                 ChiefToolKind::ReviewsDiff => exec_reviews_diff(&self.ctx, &arguments),
                 ChiefToolKind::PlansRead => exec_plans_read(&self.ctx),
                 ChiefToolKind::PlansSave => exec_plans_save(&self.ctx, &arguments),
+                ChiefToolKind::Research => research::exec_research(&self.ctx, &arguments).await,
             };
             let value = outcome.map_err(|msg| {
                 ToolInvokeError::handler(msg, Some("chief_tool_error".to_owned()))
@@ -1258,6 +1290,7 @@ mod tests {
                 super::super::PersistedChiefState::default(),
             )),
             state_path: dir.join("chief-state.json"),
+            research: ResearchSession::inert(),
         })
     }
 
@@ -1309,6 +1342,7 @@ mod tests {
             ("reviews_diff", &["id"]),
             ("plans_read", &[]),
             ("plans_save", &["body"]),
+            ("research", &["query"]),
         ];
 
         let delegate = by_name
@@ -1779,6 +1813,99 @@ mod tests {
         let read = registry.invoke("plans_read", json!({})).await?;
         assert_eq!(read["body"], saved["body"]);
         assert_eq!(read["steps"], saved["steps"]);
+        Ok(())
+    }
+
+    fn deny_fetch(dir: &Path) -> std::io::Result<()> {
+        std::fs::write(
+            dir.join("config.lua"),
+            "mancer.permissions({ rules = { { kind = \"fetch\", decide = \"deny\" } } })\n",
+        )
+    }
+
+    async fn research_message(
+        dir: &Path,
+        args: Value,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        deny_fetch(dir)?;
+        let ctx = test_context_in(dir, Some(dir)).await?;
+        let registry = ToolRegistry::new();
+        register_chief_tools(&registry, None, ctx).await?;
+        match registry.invoke("research", args).await {
+            Ok(value) => Err(format!("research returned {value}").into()),
+            Err(error) => Ok(error.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn research_rejects_an_empty_query_before_approval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let message = research_message(tmp.path(), json!({ "query": "" })).await?;
+        assert!(
+            message.contains("invalid `query`"),
+            "empty query should fail validation, got {message}"
+        );
+        assert!(
+            !message.contains("permission required"),
+            "empty query must fail before approval, got {message}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn research_rejects_an_unknown_level_before_approval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let message = research_message(
+            tmp.path(),
+            json!({ "query": "What is the Rust release cadence?", "level": "ultra" }),
+        )
+        .await?;
+        assert!(
+            message.contains("invalid `level`"),
+            "an unknown level should fail validation, got {message}"
+        );
+        assert!(
+            !message.contains("permission required"),
+            "an unknown level must fail before approval, got {message}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn research_rejects_an_oversized_query_before_approval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let query = "a".repeat(8_001);
+        let message = research_message(tmp.path(), json!({ "query": query })).await?;
+        assert!(
+            message.contains("query exceeds 8000 characters"),
+            "oversized query should fail validation, got {message}"
+        );
+        assert!(
+            !message.contains("permission required"),
+            "oversized query must fail before approval, got {message}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn research_stops_when_fetch_is_denied() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let message = research_message(
+            tmp.path(),
+            json!({ "query": "What is the Rust release cadence?" }),
+        )
+        .await?;
+        assert!(
+            message.contains("permission required"),
+            "a denied fetch must stop research, got {message}"
+        );
+        assert!(
+            !message.contains("OPENAI_API_KEY"),
+            "a deny must not reach the graph, got {message}"
+        );
         Ok(())
     }
 }

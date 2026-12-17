@@ -1,8 +1,9 @@
 //! Durable approval queue and Lua permission gating.
 //!
-//! Pending approvals live in `Hub` keyed by `RequestId`, survive client
-//! disconnects until `expires_unix`, and broadcast `ApprovalResolved` on
-//! explicit user decision or timeout expiry.
+//! Pending approvals live in `Hub` keyed by `RequestId` and survive client
+//! disconnects. A timed approval ends at `expires_unix`. An unbounded approval
+//! stays until the user answers or the waiter is dropped. Both broadcast
+//! `ApprovalResolved`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +29,39 @@ pub(crate) struct PendingApproval {
     pub(crate) request: PermissionRequest,
     pub(crate) tx: oneshot::Sender<Decision>,
     pub(crate) forbid_allow_always: bool,
+}
+
+struct OpenedApproval {
+    seq: u64,
+    request_id: RequestId,
+    rx: oneshot::Receiver<Decision>,
+}
+
+/// Removes the card when an unbounded wait is dropped before the user answers.
+struct ClearOnDrop {
+    hub: Arc<Hub>,
+    seq: u64,
+    live: bool,
+}
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        if !self.live {
+            return;
+        }
+        let Some(entry) = lock(&self.hub.approvals).remove(&self.seq) else {
+            return;
+        };
+        let _ = entry.tx.send(Decision::Deny);
+        self.hub.note_signal(crate::porque::approval_signal(
+            &entry.request,
+            Decision::Deny,
+        ));
+        self.hub.send_event(ServerNotice::ApprovalResolved {
+            request_id: entry.request.id.clone(),
+            decision: Decision::Deny,
+        });
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -153,11 +187,66 @@ impl Hub {
         } else {
             unanswered
         };
-        let (seq, request_id) = match self.next_request_id() {
-            Some(pair) => pair,
-            None => return Decision::Deny,
-        };
         let expires_unix = Some(now_unix_secs().saturating_add(ttl.as_secs().max(1)));
+        let Some(opened) = self.open_approval(spec, expires_unix) else {
+            return Decision::Deny;
+        };
+        let seq = opened.seq;
+        let expiry_hub = Arc::clone(self);
+        let expiry_id = opened.request_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            let expired = lock(&expiry_hub.approvals).remove(&seq);
+            if let Some(entry) = expired {
+                let _ = entry.tx.send(effective_unanswered);
+                expiry_hub.send_event(ServerNotice::ApprovalResolved {
+                    request_id: expiry_id,
+                    decision: effective_unanswered,
+                });
+                expiry_hub.note_signal(crate::porque::ignored_approval_signal(&entry.request));
+                expiry_hub.push_bus(
+                    "permission.expired",
+                    event_payload(&entry.request.source, &entry.request.title),
+                );
+            }
+        });
+
+        let resolved = opened.rx.await.unwrap_or(effective_unanswered);
+        lock(&self.approvals).remove(&seq);
+        resolved
+    }
+
+    /// Waits until the user answers. The card has no expiry.
+    ///
+    /// Dropping this future removes the card and resolves it as deny.
+    pub(crate) async fn request_approval_unbounded(
+        self: &Arc<Self>,
+        spec: ApprovalSpec,
+    ) -> Decision {
+        if spec_exceeds_frame(&spec) {
+            return Decision::Deny;
+        }
+        let Some(opened) = self.open_approval(spec, None) else {
+            return Decision::Deny;
+        };
+        let seq = opened.seq;
+        let mut guard = ClearOnDrop {
+            hub: Arc::clone(self),
+            seq,
+            live: true,
+        };
+        let resolved = opened.rx.await.unwrap_or(Decision::Deny);
+        guard.live = false;
+        lock(&self.approvals).remove(&seq);
+        resolved
+    }
+
+    fn open_approval(
+        self: &Arc<Self>,
+        spec: ApprovalSpec,
+        expires_unix: Option<u64>,
+    ) -> Option<OpenedApproval> {
+        let (seq, request_id) = self.next_request_id()?;
         let forbid_allow_always = spec.forbids_allow_always();
         let request = PermissionRequest {
             id: request_id.clone(),
@@ -188,29 +277,11 @@ impl Hub {
             "permission.requested",
             event_payload(&request.source, &request.title),
         );
-
-        let expiry_hub = Arc::clone(self);
-        let expiry_id = request_id.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(ttl).await;
-            let expired = lock(&expiry_hub.approvals).remove(&seq);
-            if let Some(entry) = expired {
-                let _ = entry.tx.send(effective_unanswered);
-                expiry_hub.send_event(ServerNotice::ApprovalResolved {
-                    request_id: expiry_id,
-                    decision: effective_unanswered,
-                });
-                expiry_hub.note_signal(crate::porque::ignored_approval_signal(&entry.request));
-                expiry_hub.push_bus(
-                    "permission.expired",
-                    event_payload(&entry.request.source, &entry.request.title),
-                );
-            }
-        });
-
-        let resolved = rx.await.unwrap_or(effective_unanswered);
-        lock(&self.approvals).remove(&seq);
-        resolved
+        Some(OpenedApproval {
+            seq,
+            request_id,
+            rx,
+        })
     }
 }
 
@@ -318,16 +389,33 @@ fn event_payload(source: &RequestSource, title: &str) -> EventPayload {
     }
 }
 
+enum ApprovalWait {
+    Timed,
+    Unbounded,
+}
+
 /// Evaluates Lua permissions and, on `Outcome::Ask` (or whenever `requires_human` is true),
 /// enqueues a durable approval on `Hub`.
 ///
 /// Security invariant: `requires_human` (`credential://` or `request_human_takeover`) is NEVER
 /// bypassed by `Outcome::Allow` (`Preset::Trusting`). Only `Outcome::Deny` rejects early.
+///
+/// `timeout: None` on the timed path stays [`DEFAULT_APPROVAL_TTL`].
 pub(crate) async fn evaluate_approval_async(
     lua: &Runtime,
     hub: &Arc<Hub>,
     folder: &Path,
     spec: ApprovalSpec,
+) -> Decision {
+    evaluate_approval(lua, hub, folder, spec, ApprovalWait::Timed).await
+}
+
+async fn evaluate_approval(
+    lua: &Runtime,
+    hub: &Arc<Hub>,
+    folder: &Path,
+    spec: ApprovalSpec,
+    wait: ApprovalWait,
 ) -> Decision {
     match lua.reload_if_changed() {
         Ok(Reload::Failed(message)) => {
@@ -362,11 +450,20 @@ pub(crate) async fn evaluate_approval_async(
         Ok(Outcome::Deny) => Decision::Deny,
         Ok(Outcome::Allow) if !spec.forbids_allow_always() => Decision::Allow,
         Ok(Outcome::Allow | Outcome::Ask) => {
-            let (timeout, unanswered) = match lua.permission_wait_for(wait_scope(&spec, folder)) {
-                Ok((wait, default_decision)) => (Some(wait), default_decision),
-                Err(_) => (Some(DEFAULT_APPROVAL_TTL), Decision::Deny),
-            };
-            hub.request_approval_async(spec, timeout, unanswered).await
+            if !spec.requires_human && !hub.ask_mode().asks(spec.kind) {
+                return Decision::Allow;
+            }
+            match wait {
+                ApprovalWait::Timed => {
+                    let (timeout, unanswered) =
+                        match lua.permission_wait_for(wait_scope(&spec, folder)) {
+                            Ok((lua_wait, default_decision)) => (Some(lua_wait), default_decision),
+                            Err(_) => (Some(DEFAULT_APPROVAL_TTL), Decision::Deny),
+                        };
+                    hub.request_approval_async(spec, timeout, unanswered).await
+                }
+                ApprovalWait::Unbounded => hub.request_approval_unbounded(spec).await,
+            }
         }
         Err(error) => {
             hub.send_event(ServerNotice::Error {
@@ -390,7 +487,10 @@ pub(crate) fn decide_permission(
         return Decision::Deny;
     }
     let spec = ApprovalSpec::from_acp(source, folder, &ask);
-    block_on_safe(handle, evaluate_approval_async(lua, hub, folder, spec))
+    block_on_safe(
+        handle,
+        evaluate_approval(lua, hub, folder, spec, ApprovalWait::Unbounded),
+    )
 }
 
 #[cfg(test)]

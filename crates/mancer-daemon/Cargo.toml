@@ -24,6 +24,7 @@ mancer-services.workspace = true
 porque = { path = "../../../porque", default-features = false, features = ["qdrant", "server", "local-docker"] }
 base64 = "0.22"
 portable-pty = "0.9"
+secrecy = "0.10"
 serde.workspace = true
 serde_json.workspace = true
 superglue = { path = "../../../superglue", default-features = false, features = ["mcp"] }

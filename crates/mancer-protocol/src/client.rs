@@ -14,25 +14,27 @@ use crate::codec::{ServerLine, decode_server_line, encode_request, read_frame, w
 use crate::error::ProtocolError;
 use crate::git::{GitBranchList, GitCommitMessage, GitDiff, GitGraph, GitRepoList, GitStatus};
 use crate::message::{
-    AgentConfig, AgentSection, ApprovalList, BotConfig, BotId, BotList, BotSummary, Decision,
-    DeletedThread, FeatureFlags, FsFile, FsListing, FsWritten, JobList, JobSave, LiveViewOpened,
-    LogRecord, METHOD_APPROVAL_LIST, METHOD_BOT_DELETE, METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW,
-    METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL,
-    METHOD_CLEAR, METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE,
-    METHOD_FEATURES_GET, METHOD_FEATURES_SET, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE,
-    METHOD_GIT_BRANCHES, METHOD_GIT_CHECKOUT, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
-    METHOD_GIT_DISCARD, METHOD_GIT_FETCH, METHOD_GIT_GENERATE_COMMIT_MESSAGE, METHOD_GIT_GRAPH,
-    METHOD_GIT_PULL, METHOD_GIT_PUSH, METHOD_GIT_REPOS, METHOD_GIT_STAGE, METHOD_GIT_STATUS,
-    METHOD_GIT_SYNC, METHOD_GIT_UNSTAGE, METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE,
-    METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
-    METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
-    METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
-    METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_SETUP_SAVE_KEY,
-    METHOD_SETUP_STATUS, METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN,
-    METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREAD_COMMENT,
-    METHOD_THREAD_LOG, METHOD_THREAD_MOUNT, METHOD_THREAD_REWIND, METHOD_THREADS,
-    METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, ModelList, OpenTarget, OpenedThread, PathList,
-    PermissionRequest, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList,
+    AgentConfig, AgentSection, ApprovalList, AskMode, BotConfig, BotId, BotList, BotSummary,
+    Decision, DeletedThread, FeatureFlags, FsFile, FsListing, FsWritten, JobList, JobSave,
+    LiveViewOpened, LogRecord, METHOD_APPROVAL_LIST, METHOD_BOT_DELETE, METHOD_BOT_LIST,
+    METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE,
+    METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CLEAR, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
+    METHOD_DECIDE, METHOD_DELETE, METHOD_FEATURES_GET, METHOD_FEATURES_SET, METHOD_FS_LIST,
+    METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_BRANCHES, METHOD_GIT_CHECKOUT, METHOD_GIT_COMMIT,
+    METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_FETCH, METHOD_GIT_GENERATE_COMMIT_MESSAGE,
+    METHOD_GIT_GRAPH, METHOD_GIT_PULL, METHOD_GIT_PUSH, METHOD_GIT_REPOS, METHOD_GIT_STAGE,
+    METHOD_GIT_STATUS, METHOD_GIT_SYNC, METHOD_GIT_UNSTAGE, METHOD_JOB_LIST, METHOD_JOB_PAUSE,
+    METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL,
+    METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PERMISSIONS_GET, METHOD_PERMISSIONS_SET,
+    METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
+    METHOD_REVIEW_TOSS, METHOD_RULES_DELETE, METHOD_RULES_LIST, METHOD_RULES_PUT,
+    METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART,
+    METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_SETUP_SAVE_KEY, METHOD_SETUP_STATUS,
+    METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE,
+    METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG,
+    METHOD_THREAD_MOUNT, METHOD_THREAD_REWIND, METHOD_THREADS, METHOD_WORKTREE_CLEANUP,
+    METHOD_WORKTREE_GET, ModelList, OpenTarget, OpenedThread, PathList, PermissionRequest,
+    PromptRule, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList,
     ServiceLogs, ServiceStatus, SessionId, SessionStarted, SetupKey, SetupStatus, TerminalOpened,
     ThreadList, ThreadLogPage, ThreadMount, ThreadRewind, ThreadRow, TurnSource, WorkspacePlan,
     WorktreeConfig,
@@ -51,6 +53,22 @@ struct Shared {
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
     reader: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn mode_from_value(value: Value) -> Result<AskMode, ProtocolError> {
+    let mode = value
+        .get("mode")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ProtocolError::Json("missing mode".to_string()))?;
+    AskMode::parse(mode).ok_or_else(|| ProtocolError::Json("unknown permission mode".to_string()))
+}
+
+fn rules_from_value(value: Value) -> Result<Vec<PromptRule>, ProtocolError> {
+    let rules = value
+        .get("rules")
+        .cloned()
+        .ok_or_else(|| ProtocolError::Json("missing rules".to_string()))?;
+    serde_json::from_value(rules).map_err(|source| ProtocolError::Json(source.to_string()))
 }
 
 pub struct Client {
@@ -317,6 +335,70 @@ impl Client {
             }),
         )?;
         serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
+    pub fn permissions_get(&self, session: &SessionId) -> Result<AskMode, ProtocolError> {
+        let value = self.call(
+            METHOD_PERMISSIONS_GET,
+            json!({ "session_id": session.as_str() }),
+        )?;
+        mode_from_value(value)
+    }
+
+    pub fn permissions_set(
+        &self,
+        session: &SessionId,
+        mode: AskMode,
+    ) -> Result<AskMode, ProtocolError> {
+        let value = self.call(
+            METHOD_PERMISSIONS_SET,
+            json!({
+                "session_id": session.as_str(),
+                "mode": mode.as_str(),
+            }),
+        )?;
+        mode_from_value(value)
+    }
+
+    pub fn rules_list(&self, session: &SessionId) -> Result<Vec<PromptRule>, ProtocolError> {
+        let value = self.call(METHOD_RULES_LIST, json!({ "session_id": session.as_str() }))?;
+        rules_from_value(value)
+    }
+
+    pub fn rules_put(
+        &self,
+        session: &SessionId,
+        rule: &PromptRule,
+        previous_id: Option<&str>,
+    ) -> Result<Vec<PromptRule>, ProtocolError> {
+        let value = self.call(
+            METHOD_RULES_PUT,
+            json!({
+                "session_id": session.as_str(),
+                "id": rule.id,
+                "previous_id": previous_id,
+                "mode": rule.mode.as_str(),
+                "description": rule.description,
+                "paths": rule.paths,
+                "body": rule.body,
+            }),
+        )?;
+        rules_from_value(value)
+    }
+
+    pub fn rules_delete(
+        &self,
+        session: &SessionId,
+        id: &str,
+    ) -> Result<Vec<PromptRule>, ProtocolError> {
+        let value = self.call(
+            METHOD_RULES_DELETE,
+            json!({
+                "session_id": session.as_str(),
+                "id": id,
+            }),
+        )?;
+        rules_from_value(value)
     }
 
     pub fn setup_status(&self, session: &SessionId) -> Result<SetupStatus, ProtocolError> {
@@ -1427,6 +1509,11 @@ mod tests {
             | ClientFrame::ConfigSet { id, .. }
             | ClientFrame::FeaturesGet { id, .. }
             | ClientFrame::FeaturesSet { id, .. }
+            | ClientFrame::PermissionsGet { id, .. }
+            | ClientFrame::PermissionsSet { id, .. }
+            | ClientFrame::RulesList { id, .. }
+            | ClientFrame::RulesPut { id, .. }
+            | ClientFrame::RulesDelete { id, .. }
             | ClientFrame::SetupStatus { id, .. }
             | ClientFrame::SetupSaveKey { id, .. }
             | ClientFrame::FsList { id, .. }

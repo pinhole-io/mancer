@@ -10,8 +10,8 @@ use gpui_kit::component::input::{InlineToken, InputEvent, InputState, TextareaSt
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::searchable_list::SearchableVec;
 use mancer_protocol::{
-    AgentConfig, BotId, BotSummary, Decision, JobList, JobSave, JobStatus, OpenTarget, RequestId,
-    ThreadRow, TurnSource, valid_host_folder, valid_job_target,
+    AgentConfig, BotId, BotSummary, Decision, JobList, JobSave, JobStatus, OpenTarget, PromptRule,
+    RequestId, RuleApply, ThreadRow, TurnSource, valid_host_folder, valid_job_target,
 };
 
 use crate::mention::{active_mention, active_slash, command_matches, step_index};
@@ -21,6 +21,7 @@ use crate::workspace::{CodeEditor, FileTree, TerminalView};
 use super::bot_builder::{BotBuilderFields, BotBuilderPane};
 use super::schedule::{clock_from, open_job_dialog, open_runs_dialog, when_text};
 use super::settings::Pane;
+use super::settings::RulePane;
 use super::settings::Section;
 use super::transcript::{ToolFace, clip_preview, has_conversation};
 use super::*;
@@ -249,6 +250,8 @@ impl Desk {
                 Section::Appearance
             },
             features: mancer_protocol::FeatureFlags::default(),
+            ask_mode: mancer_protocol::AskMode::Everything,
+            rule_pane: RulePane::new(window, cx),
             thread_start: None,
             workspace_error: String::new(),
             workspace_mode: "folder".to_string(),
@@ -1913,6 +1916,101 @@ pub(super) fn capped_lines(lines: &[Entry]) -> Vec<Entry> {
         start = index;
     }
     lines[start.min(lines.len())..].to_vec()
+}
+
+impl Desk {
+    pub(super) fn open_rule(
+        &mut self,
+        rule: &PromptRule,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rule_pane.open = true;
+        self.rule_pane.mode = rule.mode;
+        self.rule_pane.origin = rule.id.clone();
+        self.rule_pane.editable = rule.editable;
+        let extra = match rule.mode {
+            RuleApply::Choice => rule.description.clone(),
+            RuleApply::Paths => rule.paths.join(", "),
+            RuleApply::Always => String::new(),
+        };
+        self.rule_pane
+            .id
+            .update(cx, |state, cx| state.set_value(rule.id.clone(), window, cx));
+        self.rule_pane
+            .extra
+            .update(cx, |state, cx| state.set_value(extra, window, cx));
+        self.rule_pane.body.update(cx, |state, cx| {
+            state.set_value(rule.body.clone(), window, cx)
+        });
+    }
+
+    pub(super) fn add_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rule_pane.open = true;
+        self.rule_pane.mode = RuleApply::Always;
+        self.rule_pane.origin.clear();
+        self.rule_pane.editable = true;
+        self.rule_pane
+            .id
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.rule_pane
+            .extra
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.rule_pane
+            .body
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+    }
+
+    pub(super) fn save_rule(&mut self, cx: &mut Context<Self>) {
+        if !self.rule_pane.editable {
+            return;
+        }
+        let id = self.rule_pane.id.read(cx).value().trim().to_string();
+        let extra = self.rule_pane.extra.read(cx).value().trim().to_string();
+        let body = self.rule_pane.body.read(cx).value().trim().to_string();
+        let mode = self.rule_pane.mode;
+        let (description, paths) = match mode {
+            RuleApply::Choice => (extra, Vec::new()),
+            RuleApply::Paths => (
+                String::new(),
+                extra
+                    .split(',')
+                    .map(|path| path.trim().to_string())
+                    .filter(|path| !path.is_empty())
+                    .collect(),
+            ),
+            RuleApply::Always => (String::new(), Vec::new()),
+        };
+        let previous = {
+            let origin = self.rule_pane.origin.clone();
+            if origin.is_empty() || origin == id {
+                None
+            } else {
+                Some(origin)
+            }
+        };
+        self.link.rules_put(
+            PromptRule {
+                id,
+                mode,
+                description,
+                paths,
+                body,
+                editable: true,
+            },
+            previous,
+        );
+    }
+
+    pub(super) fn remove_rule(&mut self) {
+        if !self.rule_pane.editable || self.rule_pane.origin.is_empty() {
+            return;
+        }
+        let id = self.rule_pane.origin.clone();
+        self.rule_pane.open = false;
+        self.rule_pane.origin.clear();
+        self.link.rules_delete(id);
+    }
 }
 
 fn entry_bytes(line: &Entry) -> usize {

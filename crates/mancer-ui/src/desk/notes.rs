@@ -169,6 +169,24 @@ impl Desk {
                 Note::FeaturesFailed(message) => {
                     cx.emit(DeskEvent::NotifyError(message.into()));
                 }
+                Note::AskMode(mode) => {
+                    self.ask_mode = mode;
+                    cx.notify();
+                }
+                Note::AskModeFailed(message) => {
+                    cx.emit(DeskEvent::NotifyError(message.into()));
+                }
+                Note::Rules(rules) => {
+                    self.rule_pane.rules = rules;
+                    self.rule_pane.loaded = true;
+                    self.rule_pane.error.clear();
+                    cx.notify();
+                }
+                Note::RulesFailed(message) => {
+                    self.rule_pane.loaded = true;
+                    self.rule_pane.error = message;
+                    cx.notify();
+                }
                 Note::SetupStatus { key_present } => {
                     self.key_present = key_present;
                     self.setup_checked = true;

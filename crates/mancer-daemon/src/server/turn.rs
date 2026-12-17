@@ -25,7 +25,7 @@ use crate::bots::BotHost;
 use crate::chief::ChiefHost;
 use crate::jobs::JobHost;
 
-use super::approvals::{ApprovalSpec, DEFAULT_APPROVAL_TTL, block_on_safe, decide_permission};
+use super::approvals::{ApprovalSpec, block_on_safe, decide_permission};
 use super::hub::{ConnId, Hub, TurnReply, clip, clip_bytes, lock};
 
 pub(super) const DYNAMIC_PROMPT_BYTES: usize = 64 * 1024;
@@ -977,17 +977,12 @@ pub(super) fn tool_decision(
         return ToolAnswer::Allow;
     }
     let Some(kind) = kind_for(&ask.tool, ask.command.as_deref()) else {
+        if !hub.ask_mode().asks(ToolKind::Execute) {
+            return ToolAnswer::Allow;
+        }
         let permission = permission_from_tool(&ask, ToolKind::Execute);
         let spec = ApprovalSpec::from_acp(source, project, &permission);
-        let (timeout, unanswered) =
-            match lua.permission_wait_for(super::approvals::wait_scope(&spec, project)) {
-                Ok((wait, default_decision)) => (Some(wait), default_decision),
-                Err(_) => (Some(DEFAULT_APPROVAL_TTL), Decision::Deny),
-            };
-        return match block_on_safe(
-            handle,
-            hub.request_approval_async(spec, timeout, unanswered),
-        ) {
+        return match block_on_safe(handle, hub.request_approval_unbounded(spec)) {
             Decision::Allow | Decision::AllowAlways => ToolAnswer::Allow,
             Decision::Deny => ToolAnswer::Deny,
         };

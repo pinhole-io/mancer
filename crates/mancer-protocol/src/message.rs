@@ -49,6 +49,11 @@ pub const METHOD_CONFIG_GET: &str = "config/get";
 pub const METHOD_CONFIG_SET: &str = "config/set";
 pub const METHOD_FEATURES_GET: &str = "features/get";
 pub const METHOD_FEATURES_SET: &str = "features/set";
+pub const METHOD_PERMISSIONS_GET: &str = "permissions/get";
+pub const METHOD_PERMISSIONS_SET: &str = "permissions/set";
+pub const METHOD_RULES_LIST: &str = "rules/list";
+pub const METHOD_RULES_PUT: &str = "rules/put";
+pub const METHOD_RULES_DELETE: &str = "rules/delete";
 pub const METHOD_SETUP_STATUS: &str = "setup/status";
 pub const METHOD_SETUP_SAVE_KEY: &str = "setup/save_key";
 pub const MAX_API_KEY_BYTES: usize = 512;
@@ -725,6 +730,104 @@ impl Default for FeatureFlags {
             bots: true,
         }
     }
+}
+
+/// Which tool kinds still open a permission card.
+///
+/// `Everything` keeps the Lua ask. A missing value is `Everything`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AskMode {
+    #[default]
+    Everything,
+    Files,
+    Network,
+    FilesAndNetwork,
+    AllowAll,
+}
+
+impl AskMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Everything => "everything",
+            Self::Files => "files",
+            Self::Network => "network",
+            Self::FilesAndNetwork => "files_and_network",
+            Self::AllowAll => "allow_all",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "everything" => Some(Self::Everything),
+            "files" => Some(Self::Files),
+            "network" => Some(Self::Network),
+            "files_and_network" => Some(Self::FilesAndNetwork),
+            "allow_all" => Some(Self::AllowAll),
+            _ => None,
+        }
+    }
+
+    /// Whether this mode still asks for `kind`.
+    pub fn asks(self, kind: ToolKind) -> bool {
+        match self {
+            Self::Everything => true,
+            Self::Files => kind == ToolKind::Edit,
+            Self::Network => kind == ToolKind::Fetch,
+            Self::FilesAndNetwork => matches!(kind, ToolKind::Edit | ToolKind::Fetch),
+            Self::AllowAll => false,
+        }
+    }
+}
+
+/// How a prompt rule joins the model prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleApply {
+    /// The body joins every prompt.
+    Always,
+    /// The model follows the rule when the description fits.
+    Choice,
+    /// The body joins when an `@path` matches.
+    Paths,
+}
+
+impl RuleApply {
+    /// Wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Choice => "choice",
+            Self::Paths => "paths",
+        }
+    }
+
+    /// Parse a wire name.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "always" => Some(Self::Always),
+            "choice" => Some(Self::Choice),
+            "paths" => Some(Self::Paths),
+            _ => None,
+        }
+    }
+}
+
+/// One prompt rule on the desk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptRule {
+    /// File id.
+    pub id: String,
+    /// How the rule joins the prompt.
+    pub mode: RuleApply,
+    /// When a choice rule fits.
+    pub description: String,
+    /// Globs for a path rule.
+    pub paths: Vec<String>,
+    /// Rule text.
+    pub body: String,
+    /// `true` when the desk can save this file.
+    pub editable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

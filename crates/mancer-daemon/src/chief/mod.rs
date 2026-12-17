@@ -4,6 +4,7 @@
 //! Zero phrase-list routing (`0-c-no-phrase-routing.mdc`): uses a single unified
 //! `StaticDriver` (`sole_decision` in `jig`).
 
+mod research;
 mod tools;
 
 use std::collections::BTreeMap;
@@ -27,6 +28,7 @@ use serde_json::{Value, json};
 use superglue::http::{ClientConfig, HttpClient};
 use superglue::openai::{ChatMessage, MessageContent};
 use superglue::tools::ToolRegistry;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::Settings;
@@ -42,6 +44,7 @@ use crate::server::Hub;
 use crate::services::ServiceHost;
 use crate::titles::state_dir;
 
+use research::ResearchSession;
 use tools::{CHIEF_TOOL_NAMES, ChiefToolContext, register_chief_tools};
 
 const CHIEF_LANE_ID: &str = "chief_desk";
@@ -51,7 +54,7 @@ const CHIEF_DRIVERS: &[&str] = &[CHIEF_LANE_ID];
 
 static CHIEF_SPEC: AgentSpec = AgentSpec {
     id: "mancer-chief",
-    prompt: "You are the resident Mancer Chief coordinating threads, autonomous microVM bots, supervised services, scheduled automations, and git review worktrees across the desk. Reply directly to greetings and conversational messages without calling tools. Inspect state with read actions before mutating, delegate focused coding or browser tasks to bots or agent sessions when helpful, and report concise status. When you delegate, write the prompt as the user and include the context they gave you. The receiver sees only that prompt. Do not mention a handoff or that someone else is asking. Use plans_save to publish a plan on this thread. A plan has a title, a markdown body, and steps. plans_read returns the saved plan. An empty sessions_list means the desk has no threads. That result is complete. Do not call the same read tool again. sessions_list returns titles only. sessions_read returns the conversation for one thread.",
+    prompt: "You are the resident Mancer Chief coordinating threads, autonomous microVM bots, supervised services, scheduled automations, and git review worktrees across the desk. Reply directly to greetings and conversational messages without calling tools. Inspect state with read actions before mutating, delegate focused coding or browser tasks to bots or agent sessions when helpful, and report concise status. When you delegate, write the prompt as the user and include the context they gave you. The receiver sees only that prompt. Do not mention a handoff or that someone else is asking. Use research for a current public-web question, pass the user's question plus the context they gave you, and set level to brief, standard, or deep. Use plans_save to publish a plan on this thread. A plan has a title, a markdown body, and steps. plans_read returns the saved plan. An empty sessions_list means the desk has no threads. That result is complete. Do not call the same read tool again. sessions_list returns titles only. sessions_read returns the conversation for one thread.",
     instructions: "",
     tools: ToolPolicy {
         single_attended: ToolSet::Only(CHIEF_TOOL_NAMES),
@@ -144,6 +147,7 @@ pub(crate) struct ChiefHost {
     services: Arc<ServiceHost>,
     sessions: Arc<dyn SessionDesk>,
     porque: Option<Arc<porque::AppState>>,
+    research_gate: Arc<AsyncMutex<()>>,
 }
 
 pub(crate) struct ChiefDeps {
@@ -181,6 +185,7 @@ impl ChiefHost {
             services: deps.services,
             sessions: deps.sessions,
             porque: deps.porque,
+            research_gate: Arc::new(AsyncMutex::new(())),
         }))
     }
 
@@ -452,6 +457,12 @@ impl ChiefHost {
                 sessions: Arc::clone(&self.sessions),
                 state: Arc::clone(&self.state),
                 state_path: self.state_path.clone(),
+                research: ResearchSession::open(
+                    &self.settings,
+                    &model,
+                    cancel.clone(),
+                    Arc::clone(&self.research_gate),
+                ),
             },
         )
         .await?;

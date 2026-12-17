@@ -8,27 +8,28 @@ use crate::git::{
     MAX_COMMIT_MESSAGE, MAX_GIT_PATHS, valid_commit_message, valid_git_ref, valid_git_sha,
 };
 use crate::message::{
-    AgentConfig, BotConfig, BotId, Decision, FeatureFlags, JobSave, MAX_AGENT_ARGS, MAX_AGENTS,
-    MAX_FS_BYTES, MAX_HOST_FOLDER, MAX_LOG_TEXT, MAX_TERMINAL_WRITE, METHOD_APPROVAL_LIST,
-    METHOD_BOT_DELETE, METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE,
-    METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CLEAR,
-    METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT,
+    AgentConfig, AskMode, BotConfig, BotId, Decision, FeatureFlags, JobSave, MAX_AGENT_ARGS,
+    MAX_AGENTS, MAX_FS_BYTES, MAX_HOST_FOLDER, MAX_LOG_TEXT, MAX_TERMINAL_WRITE,
+    METHOD_APPROVAL_LIST, METHOD_BOT_DELETE, METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW,
+    METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL,
+    METHOD_CLEAR, METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT,
     METHOD_FEATURES_GET, METHOD_FEATURES_SET, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE,
     METHOD_GIT_BRANCHES, METHOD_GIT_CHECKOUT, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
     METHOD_GIT_DISCARD, METHOD_GIT_FETCH, METHOD_GIT_GENERATE_COMMIT_MESSAGE, METHOD_GIT_GRAPH,
     METHOD_GIT_PULL, METHOD_GIT_PUSH, METHOD_GIT_REPOS, METHOD_GIT_STAGE, METHOD_GIT_STATUS,
     METHOD_GIT_SYNC, METHOD_GIT_UNSTAGE, METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE,
     METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
-    METHOD_PATHS, METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
-    METHOD_REVIEW_TOSS, METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST,
-    METHOD_SERVICE_RESTART, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_SETUP_SAVE_KEY,
-    METHOD_SETUP_STATUS, METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN,
-    METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREAD_COMMENT,
-    METHOD_THREAD_LOG, METHOD_THREAD_MOUNT, METHOD_THREAD_REWIND, METHOD_THREADS,
-    METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, OpenTarget, RequestId, ServerNotice, SessionId,
-    SetupKey, TurnSource, WorkspacePlan, parse_setup_key, valid_agent_name, valid_agent_word,
-    valid_host_folder, valid_job_target, valid_terminal_grid, valid_terminal_id, valid_thread_id,
-    valid_workspace_path,
+    METHOD_PATHS, METHOD_PERMISSIONS_GET, METHOD_PERMISSIONS_SET, METHOD_PROMPT,
+    METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS,
+    METHOD_RULES_DELETE, METHOD_RULES_LIST, METHOD_RULES_PUT, METHOD_SERVICE_LIST,
+    METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
+    METHOD_SERVICE_STOP, METHOD_SETUP_SAVE_KEY, METHOD_SETUP_STATUS, METHOD_START,
+    METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE,
+    METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG, METHOD_THREAD_MOUNT,
+    METHOD_THREAD_REWIND, METHOD_THREADS, METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, OpenTarget,
+    RequestId, RuleApply, ServerNotice, SessionId, SetupKey, TurnSource, WorkspacePlan,
+    parse_setup_key, valid_agent_name, valid_agent_word, valid_host_folder, valid_job_target,
+    valid_terminal_grid, valid_terminal_id, valid_thread_id, valid_workspace_path,
 };
 use crate::socket::{MAX_FRAME_BYTES, set_mode};
 
@@ -240,6 +241,34 @@ pub enum ClientFrame {
         id: u64,
         session_id: SessionId,
         flags: FeatureFlags,
+    },
+    PermissionsGet {
+        id: u64,
+        session_id: SessionId,
+    },
+    PermissionsSet {
+        id: u64,
+        session_id: SessionId,
+        mode: AskMode,
+    },
+    RulesList {
+        id: u64,
+        session_id: SessionId,
+    },
+    RulesPut {
+        id: u64,
+        session_id: SessionId,
+        rule_id: String,
+        previous_id: Option<String>,
+        mode: RuleApply,
+        description: String,
+        paths: Vec<String>,
+        body: String,
+    },
+    RulesDelete {
+        id: u64,
+        session_id: SessionId,
+        rule_id: String,
     },
     SetupStatus {
         id: u64,
@@ -922,6 +951,45 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
             },
             Err(message) => reject_params(id, message),
         },
+        METHOD_PERMISSIONS_GET => match session_params(&params) {
+            Ok(session_id) => ClientFrame::PermissionsGet { id, session_id },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_PERMISSIONS_SET => match permissions_params(&params) {
+            Ok((session_id, mode)) => ClientFrame::PermissionsSet {
+                id,
+                session_id,
+                mode,
+            },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_RULES_LIST => match session_params(&params) {
+            Ok(session_id) => ClientFrame::RulesList { id, session_id },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_RULES_PUT => match rules_put_params(&params) {
+            Ok((session_id, rule_id, previous_id, mode, description, paths, body)) => {
+                ClientFrame::RulesPut {
+                    id,
+                    session_id,
+                    rule_id,
+                    previous_id,
+                    mode,
+                    description,
+                    paths,
+                    body,
+                }
+            }
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_RULES_DELETE => match rules_delete_params(&params) {
+            Ok((session_id, rule_id)) => ClientFrame::RulesDelete {
+                id,
+                session_id,
+                rule_id,
+            },
+            Err(message) => reject_params(id, message),
+        },
         METHOD_SETUP_STATUS => match session_params(&params) {
             Ok(session_id) => ClientFrame::SetupStatus { id, session_id },
             Err(message) => reject_params(id, message),
@@ -1379,6 +1447,113 @@ fn thinking_params(params: &Value) -> Result<(SessionId, TurnSource, String), St
         return Err("invalid thinking level".to_string());
     }
     Ok((session_id, target, level))
+}
+
+const MAX_RULE_BODY: usize = 64 * 1024;
+const MAX_RULE_DESCRIPTION: usize = 512;
+const MAX_RULE_PATHS: usize = 32;
+const MAX_RULE_PATH: usize = 256;
+
+fn rules_put_params(
+    params: &Value,
+) -> Result<
+    (
+        SessionId,
+        String,
+        Option<String>,
+        RuleApply,
+        String,
+        Vec<String>,
+        String,
+    ),
+    String,
+> {
+    let session_id = session_params(params)?;
+    let rule_id = rule_id_param(params, "id")?;
+    let previous_id = optional_rule_id(params, "previous_id")?;
+    let mode = required_str(params, "mode")?;
+    let mode = RuleApply::parse(&mode).ok_or_else(|| "unknown rule mode".to_string())?;
+    let description = required_str(params, "description")?;
+    if description.len() > MAX_RULE_DESCRIPTION || description.chars().any(char::is_control) {
+        return Err("invalid rule description".to_string());
+    }
+    let paths = rule_paths(params)?;
+    let body = required_str(params, "body")?;
+    if body.trim().is_empty() || body.len() > MAX_RULE_BODY || body.contains('\0') {
+        return Err("invalid rule text".to_string());
+    }
+    Ok((
+        session_id,
+        rule_id,
+        previous_id,
+        mode,
+        description,
+        paths,
+        body,
+    ))
+}
+
+fn rules_delete_params(params: &Value) -> Result<(SessionId, String), String> {
+    let session_id = session_params(params)?;
+    let rule_id = rule_id_param(params, "id")?;
+    Ok((session_id, rule_id))
+}
+
+fn rule_id_param(params: &Value, key: &str) -> Result<String, String> {
+    let id = required_str(params, key)?;
+    if !valid_rule_id(&id) {
+        return Err("invalid rule id".to_string());
+    }
+    Ok(id)
+}
+
+fn optional_rule_id(params: &Value, key: &str) -> Result<Option<String>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.is_empty() => Ok(None),
+        Some(Value::String(value)) if valid_rule_id(value) => Ok(Some(value.clone())),
+        Some(_) => Err("invalid rule id".to_string()),
+    }
+}
+
+fn valid_rule_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+fn rule_paths(params: &Value) -> Result<Vec<String>, String> {
+    let Some(value) = params.get("paths") else {
+        return Ok(Vec::new());
+    };
+    let Value::Array(items) = value else {
+        return Err("invalid rule paths".to_string());
+    };
+    if items.len() > MAX_RULE_PATHS {
+        return Err("invalid rule paths".to_string());
+    }
+    let mut paths = Vec::new();
+    for item in items {
+        let Some(path) = item.as_str() else {
+            return Err("invalid rule paths".to_string());
+        };
+        if path.is_empty() || path.len() > MAX_RULE_PATH || path.chars().any(char::is_control) {
+            return Err("invalid rule paths".to_string());
+        }
+        paths.push(path.to_string());
+    }
+    Ok(paths)
+}
+
+fn permissions_params(params: &Value) -> Result<(SessionId, AskMode), String> {
+    let session_id = session_params(params)?;
+    let mode = required_str(params, "mode")?;
+    let mode = AskMode::parse(&mode).ok_or_else(|| "unknown permission mode".to_string())?;
+    Ok((session_id, mode))
 }
 
 fn features_params(params: &Value) -> Result<(SessionId, FeatureFlags), String> {
