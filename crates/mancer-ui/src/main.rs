@@ -6,6 +6,7 @@ mod clipboard;
 mod control;
 mod desk;
 mod guide;
+mod image_http;
 mod instance;
 mod mention;
 mod prefs;

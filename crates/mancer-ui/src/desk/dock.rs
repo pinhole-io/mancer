@@ -37,8 +37,8 @@ use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Axis, Context, Div, Empty, Entity, EventEmitter,
     FocusHandle, Focusable, Global, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px, size,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _, Subscription,
+    Task, Window, div, prelude::FluentBuilder as _, px, size,
 };
 
 use super::pane::{BAR_HEIGHT, chip_trigger, manage_models_link, thread_actions};
@@ -472,8 +472,175 @@ impl MancerWorkspace {
         cx.notify();
     }
 
+    fn render_header_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (center_label, has_folder, surface_open, settings_on, choices, can_clear) = {
+            let desk = self.desk.read(cx);
+            let folder_name = desk.active_folder().and_then(|folder| {
+                Path::new(folder)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+                    .or_else(|| Some(folder.to_string()))
+            });
+            let label = match folder_name {
+                Some(name) if !desk.preview.is_empty() && desk.preview != "New thread" => {
+                    format!("{name} — {}", desk.preview)
+                }
+                Some(name) => name,
+                None if !desk.preview.is_empty() => desk.preview.clone(),
+                None => "Mancer".to_string(),
+            };
+            (
+                label,
+                desk.active_folder().is_some(),
+                desk.surface_open,
+                desk.pane == Pane::Settings,
+                desk.new_chat_choices(),
+                desk.thread.target.is_some() && !desk.opening && !desk.is_current_busy(),
+            )
+        };
+        let area = self.dock_area.read(cx);
+        let left_open = area.is_dock_open(DockPlacement::Left);
+        let bottom_open = has_folder && area.is_dock_open(DockPlacement::Bottom);
+
+        let area_for_left = self.dock_area.clone();
+        let desk_for_menu = self.desk.clone();
+        let desk_for_term = self.desk.clone();
+        let desk_for_surfaces = self.desk.clone();
+        let desk_for_settings = self.desk.clone();
+
+        h_flex()
+            .id("mancer-header-bar")
+            .w_full()
+            .h(px(BAR_HEIGHT))
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .bg(cx.theme().title_bar)
+            .border_b_1()
+            .border_color(cx.theme().title_bar_border)
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        icon_button("header-toggle-left")
+                            .icon(if left_open {
+                                IconName::PanelLeft
+                            } else {
+                                IconName::PanelLeftOpen
+                            })
+                            .xsmall()
+                            .ghost()
+                            .selected(left_open)
+                            .tooltip(if left_open {
+                                "Hide Sidebar"
+                            } else {
+                                "Show Sidebar"
+                            })
+                            .on_click(move |_, window, cx| {
+                                area_for_left.update(cx, |area, cx| {
+                                    area.toggle_dock(DockPlacement::Left, window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        div()
+                            .px_1()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child("Mancer"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .justify_center()
+                    .px_2()
+                    .child(
+                        div()
+                            .max_w(px(420.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(center_label),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(thread_actions(desk_for_menu, choices, can_clear))
+                    .child(
+                        icon_button("header-toggle-bottom")
+                            .icon(if bottom_open {
+                                IconName::PanelBottom
+                            } else {
+                                IconName::PanelBottomOpen
+                            })
+                            .xsmall()
+                            .ghost()
+                            .selected(bottom_open)
+                            .disabled(!has_folder)
+                            .tooltip("Toggle Terminal")
+                            .on_click(move |_, window, cx| {
+                                desk_for_term.update(cx, |desk, cx| {
+                                    desk.toggle_terminal(&ToggleTerminal, window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        icon_button("open-surface")
+                            .icon(if surface_open {
+                                IconName::PanelRight
+                            } else {
+                                IconName::PanelRightOpen
+                            })
+                            .xsmall()
+                            .ghost()
+                            .selected(surface_open)
+                            .tooltip("Panels")
+                            .on_click(move |_, _, cx| {
+                                desk_for_surfaces.update(cx, |desk, cx| {
+                                    desk.surface_open = !desk.surface_open;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        icon_button("settings")
+                            .icon(IconName::Settings)
+                            .xsmall()
+                            .ghost()
+                            .selected(settings_on)
+                            .tooltip(if settings_on {
+                                "Close Settings"
+                            } else {
+                                "Settings"
+                            })
+                            .on_click(move |_, window, cx| {
+                                desk_for_settings.update(cx, |desk, cx| {
+                                    if settings_on {
+                                        desk.pane = Pane::Chat;
+                                        cx.emit(DeskEvent::CloseSettings);
+                                    } else {
+                                        desk.open_settings(window, cx);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            )
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (target_label, folder_label, has_folder, code_on, git_on) = {
+        let (target_label, folder_label) = {
             let desk = self.desk.read(cx);
             let target = desk
                 .thread
@@ -482,23 +649,9 @@ impl MancerWorkspace {
                 .map(target_short_label)
                 .unwrap_or_else(|| "new".to_string());
             let folder = desk.active_folder().map(str::to_owned);
-            let has_folder = desk.active_folder().is_some();
-            (
-                target,
-                folder,
-                has_folder,
-                has_folder && desk.code_open,
-                has_folder && desk.git_open,
-            )
+            (target, folder)
         };
-        let area = self.dock_area.read(cx);
-        let left_open = area.is_dock_open(DockPlacement::Left);
-        let right_open = has_folder && area.is_dock_open(DockPlacement::Right);
-        let bottom_open = has_folder && area.is_dock_open(DockPlacement::Bottom);
-
-        let dock_area = self.dock_area.clone();
-        let desk_handle = self.desk.clone();
-        let workspace = cx.entity();
+        let workspace_for_reset = cx.entity();
 
         let mut bar = StatusBar::new()
             .bg(cx.theme().status_bar)
@@ -522,64 +675,7 @@ impl MancerWorkspace {
             );
         }
 
-        let area_for_left = dock_area.clone();
-        let desk_for_code = desk_handle.clone();
-        let desk_for_git = desk_handle.clone();
-        let desk_for_term = desk_handle.clone();
-        let workspace_for_reset = workspace.clone();
-
         bar.right(
-            button("status-toggle-left")
-                .label("Sidebar")
-                .xsmall()
-                .ghost()
-                .selected(left_open)
-                .on_click(move |_, window, cx| {
-                    area_for_left.update(cx, |area, cx| {
-                        area.toggle_dock(DockPlacement::Left, window, cx);
-                    });
-                }),
-        )
-        .right(
-            button("status-toggle-code")
-                .label("Code")
-                .xsmall()
-                .ghost()
-                .selected(code_on && right_open)
-                .disabled(!has_folder)
-                .on_click(move |_, window, cx| {
-                    desk_for_code.update(cx, |desk, cx| {
-                        desk.toggle_code(&ToggleCode, window, cx);
-                    });
-                }),
-        )
-        .right(
-            button("status-toggle-git")
-                .label("Git")
-                .xsmall()
-                .ghost()
-                .selected(git_on && right_open)
-                .disabled(!has_folder)
-                .on_click(move |_, window, cx| {
-                    desk_for_git.update(cx, |desk, cx| {
-                        desk.toggle_git(&ToggleGit, window, cx);
-                    });
-                }),
-        )
-        .right(
-            button("status-toggle-term")
-                .label("Terminal")
-                .xsmall()
-                .ghost()
-                .selected(bottom_open)
-                .disabled(!has_folder)
-                .on_click(move |_, window, cx| {
-                    desk_for_term.update(cx, |desk, cx| {
-                        desk.toggle_terminal(&ToggleTerminal, window, cx);
-                    });
-                }),
-        )
-        .right(
             button("status-reset-layout")
                 .label("Reset Layout")
                 .icon(IconName::LayoutDashboard)
@@ -623,6 +719,7 @@ impl Render for MancerWorkspace {
         let surface_open = self.desk.read(cx).surface_open;
         let surface = surface_open.then(|| self.surface.clone());
         let setup = self.setup_layer(window, cx);
+        let lightbox = self.lightbox_layer(window, cx);
 
         div()
             .relative()
@@ -649,23 +746,30 @@ impl Render for MancerWorkspace {
                             crate::clipboard::copy_primary_from(&state, cx);
                         }
                     })
+                    .child(self.render_header_bar(cx))
                     .child(
-                        div()
-                            .relative()
+                        h_flex()
                             .flex_1()
                             .min_h(px(0.))
                             .w_full()
                             // A row hover dirties this view. Reuse the dock frame so the
                             // chat does not rebuild before the highlight paints.
                             .child(
-                                AnyView::from(self.dock_area.clone())
-                                    .cached(StyleRefinement::default().size_full()),
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .h_full()
+                                    .child(
+                                        AnyView::from(self.dock_area.clone())
+                                            .cached(StyleRefinement::default().size_full()),
+                                    ),
                             )
                             .children(surface),
                     )
                     .child(self.render_status_bar(cx)),
             )
             .children(setup)
+            .children(lightbox)
     }
 }
 
@@ -781,51 +885,43 @@ impl Render for SurfaceList {
             this.hover_row(SurfaceRow::Browser, *on, cx);
         }));
 
-        let head_offset = if self.dock_area.read(cx).is_zoomed() {
-            px(0.)
-        } else {
-            px(BAR_HEIGHT)
-        };
+        let heading = desk
+            .read(cx)
+            .active_folder()
+            .and_then(|folder| {
+                Path::new(folder)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| format!("On {name}"))
+            })
+            .unwrap_or_else(|| "Panels".to_string());
         div()
-            .absolute()
-            .top(head_offset)
-            .right(px(0.))
-            .bottom(px(0.))
-            .w(px(360.))
-            .occlude()
-            .bg(cx.theme().background)
+            .w(px(240.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(cx.theme().sidebar)
             .border_l_1()
             .border_color(cx.theme().border)
             .flex()
             .flex_col()
-            .justify_center()
-            .px_6()
-            .on_mouse_down_out(move |_, _, cx| {
-                desk.update(cx, |desk, cx| {
-                    desk.surface_open = false;
-                    cx.notify();
-                });
-            })
+            .pt_3()
+            .px_2()
+            .gap_1()
             .child(
                 div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        h_flex().w_full().justify_end().pb_2().child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Open a surface"),
-                        ),
-                    )
-                    .child(code)
-                    .child(terminal)
-                    .child(git)
-                    .child(diff)
-                    .child(browser),
+                    .px_2()
+                    .pb_1()
+                    .truncate()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(heading),
             )
+            .child(code)
+            .child(terminal)
+            .child(git)
+            .child(diff)
+            .child(browser)
     }
 }
 
@@ -927,6 +1023,130 @@ impl MancerWorkspace {
             super::setup::layer(desk, cx).into_any_element()
         }))
     }
+
+    /// Full-window image preview over the workspace. Click backdrop or press Escape to close.
+    fn lightbox_layer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (url, focus) = {
+            let desk = self.desk.read(cx);
+            let url = desk.lightbox_image.clone()?;
+            (url, desk.lightbox_focus.clone())
+        };
+        window.defer(cx, move |window, cx| {
+            if !focus.contains_focused(window, cx) {
+                focus.focus(window, cx);
+            }
+        });
+        let source = lightbox_image_source(&url);
+        let browser_url = crate::session::safe_browser_url(&url);
+        let desk_close_bg = self.desk.clone();
+        let desk_close_key = self.desk.clone();
+        let desk_close_btn = self.desk.clone();
+
+        let mut toolbar = h_flex()
+            .absolute()
+            .top_4()
+            .right_4()
+            .items_center()
+            .gap_2()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        if let Some(open_url) = browser_url {
+            toolbar = toolbar.child(
+                button("lightbox-open")
+                    .label("Open")
+                    .small()
+                    .secondary()
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&open_url);
+                    }),
+            );
+        }
+
+        toolbar = toolbar.child(
+            icon_button("lightbox-close")
+                .icon(IconName::Close)
+                .secondary()
+                .tooltip("Close (Esc)")
+                .on_click(move |_, _, cx| {
+                    desk_close_btn.update(cx, |desk, cx| {
+                        desk.close_image_lightbox(cx);
+                    });
+                }),
+        );
+
+        Some(
+            div()
+                .id("image-lightbox")
+                .track_focus(&self.desk.read(cx).lightbox_focus)
+                .absolute()
+                .inset_0()
+                .size_full()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .bg(gpui_kit::black().opacity(0.88))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    desk_close_bg.update(cx, |desk, cx| {
+                        desk.close_image_lightbox(cx);
+                    });
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                .on_key_down(move |event, _, cx| {
+                    cx.stop_propagation();
+                    if event.keystroke.key == "escape" {
+                        desk_close_key.update(cx, |desk, cx| {
+                            desk.close_image_lightbox(cx);
+                        });
+                    }
+                })
+                .child(
+                    gpui_kit::img(source)
+                        .id("image-lightbox-img")
+                        .w(gpui_kit::relative(0.92))
+                        .h(gpui_kit::relative(0.88))
+                        .object_fit(gpui_kit::ObjectFit::Contain),
+                )
+                .child(toolbar)
+                .into_any_element(),
+        )
+    }
+}
+
+fn lightbox_image_source(url: &str) -> gpui_kit::ImageSource {
+    if let Some(decoded) = decode_data_image_url(url) {
+        return gpui_kit::ImageSource::Image(decoded);
+    }
+    gpui_kit::ImageSource::from(gpui_kit::SharedUri::from(url.to_string()))
+}
+
+fn decode_data_image_url(url: &str) -> Option<Arc<gpui_kit::Image>> {
+    use base64::Engine as _;
+
+    let rest = url.strip_prefix("data:").or_else(|| url.strip_prefix("DATA:"))?;
+    let (meta, payload) = rest.split_once(',')?;
+    let (mime, is_base64) = match meta.strip_suffix(";base64") {
+        Some(mime) => (mime, true),
+        None => (meta, false),
+    };
+    let format = gpui_kit::ImageFormat::from_mime_type(mime)?;
+    let bytes = if is_base64 {
+        base64::engine::general_purpose::STANDARD.decode(payload).ok()?
+    } else {
+        return None;
+    };
+    Some(Arc::new(gpui_kit::Image::from_bytes(format, bytes)))
+}
+
+impl MancerWorkspace {
 
     fn open_code_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.desk.update(cx, |desk, cx| {
@@ -1834,24 +2054,7 @@ impl MancerTabGroupRenderer {
                     }),
             );
 
-        let chat = group
-            .panels()
-            .iter()
-            .any(|panel| panel.panel_name(cx) == ChatPanel::NAME);
-        let actions = chat.then(|| {
-            let desk = cx.global::<DeskGlobal>().0.clone();
-            let (pane, choices, surface_open, can_clear) = {
-                let snap = desk.read(cx);
-                (
-                    snap.pane,
-                    snap.new_chat_choices(),
-                    snap.surface_open,
-                    snap.thread.target.is_some() && !snap.opening && !snap.is_current_busy(),
-                )
-            };
-            thread_actions(desk, pane, choices, surface_open, can_clear)
-        });
-        let show_end = suffix.is_some() || actions.is_some();
+        let show_end = suffix.is_some();
 
         h_flex()
             .relative()
@@ -1870,8 +2073,7 @@ impl MancerTabGroupRenderer {
                         .flex_shrink_0()
                         .px_2()
                         .gap_1()
-                        .children(suffix)
-                        .children(actions),
+                        .children(suffix),
                 )
             })
             .child(
@@ -1921,13 +2123,9 @@ impl TabGroupRenderer for MancerTabGroupRenderer {
             .map(|(ix, _)| ix)
             .collect();
 
-        let chat = group
-            .panels()
-            .iter()
-            .any(|panel| panel.panel_name(cx) == ChatPanel::NAME);
         match visible.as_slice() {
             [] => Empty.into_any_element(),
-            [ix] if !chat && self.dock_skin.panel_style() == PanelStyle::Auto => {
+            [ix] if self.dock_skin.panel_style() == PanelStyle::Auto => {
                 let panel = &group.panels()[*ix];
                 if PanelHandle::of(panel).is_some_and(|handle| !handle.title_bar(cx)) {
                     return Empty.into_any_element();

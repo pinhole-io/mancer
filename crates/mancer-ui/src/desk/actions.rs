@@ -268,6 +268,8 @@ impl Desk {
             },
             setup_open: false,
             setup_focus: cx.focus_handle(),
+            lightbox_image: None,
+            lightbox_focus: cx.focus_handle(),
             setup_checked: crate::prefs::current().setup_done,
             setup_saving: false,
             setup_advance_agents: false,
@@ -291,6 +293,19 @@ impl Desk {
             guide: None,
         };
         desk
+    }
+
+    pub(super) fn open_image_lightbox(&mut self, url: String, cx: &mut Context<Self>) {
+        if let Some(clean) = super::transcript::safe_image_lightbox_url(&url) {
+            self.lightbox_image = Some(clean);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_image_lightbox(&mut self, cx: &mut Context<Self>) {
+        if self.lightbox_image.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub(super) fn sync_ui_states(&mut self, window: &mut Window, cx: &mut Context<Self>) {

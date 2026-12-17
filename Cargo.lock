@@ -5992,8 +5992,10 @@ dependencies = [
  "mancer-protocol",
  "png 0.18.1",
  "raw-window-handle",
+ "reqwest",
  "serde",
  "serde_json",
+ "tokio",
  "toml 0.8.23",
 ]
 

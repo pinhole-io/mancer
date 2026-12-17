@@ -25,124 +25,67 @@ use gpui_kit::component::{
 };
 use mancer_protocol::{OpenTarget, SlashCommand, TurnSource};
 
-use super::settings::Pane;
 use super::*;
 
 pub(super) const THREAD_COLUMN_WIDTH: f32 = 560.;
 pub(super) const BAR_HEIGHT: f32 = 36.;
 
-/// New, Clear, Open, and Settings. They sit on the right of the tab strip.
+/// Thread menu in the top header bar.
 pub(super) fn thread_actions(
     desk_handle: Entity<Desk>,
-    pane: Pane,
     choices: Vec<NewChatChoice>,
-    surface_open: bool,
     can_clear: bool,
 ) -> Div {
-    let settings_on = pane == Pane::Settings;
-
-    let new_chat_btn = button("new-chat")
-        .icon(IconName::Plus)
-        .label("New")
-        .dropdown_caret(true)
+    let thread_menu_btn = icon_button("thread-menu")
+        .icon(IconName::Ellipsis)
         .xsmall()
-        .outline()
-        .tooltip("Start a new thread")
+        .ghost()
+        .tooltip("Thread actions")
         .dropdown_menu_with_anchor(Anchor::TopRight, {
             let desk_handle = desk_handle.clone();
-            move |mut menu, _, _| {
-                if choices.is_empty() {
-                    menu = menu.item(PopupMenuItem::new("No targets saved").disabled(true));
-                } else {
-                    for choice in choices.clone() {
-                        let desk = desk_handle.clone();
-                        let label: SharedString = choice.menu_label().into();
-                        menu =
-                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                desk.update(cx, |desk, cx| {
-                                    desk.choose_new_chat(choice.clone(), window, cx);
-                                    desk.composer.focus_handle(cx).focus(window, cx);
-                                    cx.notify();
-                                });
-                            }));
+            move |menu, window, cx| {
+                let choices = choices.clone();
+                let desk_for_new = desk_handle.clone();
+                let desk_for_clear = desk_handle.clone();
+                menu.submenu("New thread", window, cx, move |mut sub, _, _| {
+                    if choices.is_empty() {
+                        sub = sub.item(PopupMenuItem::new("No targets saved").disabled(true));
+                    } else {
+                        for choice in choices.clone() {
+                            let desk = desk_for_new.clone();
+                            let label: SharedString = choice.menu_label().into();
+                            sub = sub.item(PopupMenuItem::new(label).on_click(
+                                move |_, window, cx| {
+                                    desk.update(cx, |desk, cx| {
+                                        desk.choose_new_chat(choice.clone(), window, cx);
+                                        desk.composer.focus_handle(cx).focus(window, cx);
+                                        cx.notify();
+                                    });
+                                },
+                            ));
+                        }
                     }
-                }
-                menu
+                    sub
+                })
+                .separator()
+                .item(
+                    PopupMenuItem::new("Clear chat")
+                        .disabled(!can_clear)
+                        .on_click(move |_, _, cx| {
+                            desk_for_clear.update(cx, |desk, cx| {
+                                desk.clear_chat();
+                                cx.notify();
+                            });
+                        }),
+                )
             }
         });
 
-    let actions = h_flex()
+    h_flex()
         .flex_none()
         .items_center()
         .gap_1()
-        .child(new_chat_btn)
-        .child(
-            button("clear-chat")
-                .label("Clear")
-                .xsmall()
-                .ghost()
-                .disabled(!can_clear)
-                .tooltip("Clear this chat")
-                .on_click({
-                    let desk = desk_handle.clone();
-                    move |_, _, cx| {
-                        desk.update(cx, |desk, cx| {
-                            desk.clear_chat();
-                            cx.notify();
-                        });
-                    }
-                }),
-        )
-        .child(
-            button("open-surface")
-                .label("Open")
-                .xsmall()
-                .ghost()
-                .selected(surface_open)
-                .tooltip("Open a surface")
-                .on_click({
-                    let desk = desk_handle.clone();
-                    move |_, _, cx| {
-                        desk.update(cx, |desk, cx| {
-                            // A click outside closes the list first. Skip the toggle
-                            // when that click landed on this button.
-                            if desk.surface_open == surface_open {
-                                desk.surface_open = !desk.surface_open;
-                                cx.notify();
-                            }
-                        });
-                    }
-                }),
-        )
-        .child(
-            button("settings")
-                .icon(IconName::Settings)
-                .label("Settings")
-                .xsmall()
-                .ghost()
-                .selected(settings_on)
-                .tooltip(if settings_on {
-                    "Close Settings"
-                } else {
-                    "Open Settings"
-                })
-                .on_click({
-                    let desk = desk_handle.clone();
-                    move |_, window, cx| {
-                        desk.update(cx, |desk, cx| {
-                            if settings_on {
-                                desk.pane = Pane::Chat;
-                                cx.emit(DeskEvent::CloseSettings);
-                            } else {
-                                desk.open_settings(window, cx);
-                            }
-                            cx.notify();
-                        });
-                    }
-                }),
-        );
-
-    actions
+        .child(thread_menu_btn)
 }
 
 /// Row that centers the thread column in the pane.

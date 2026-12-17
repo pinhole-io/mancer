@@ -570,14 +570,15 @@ impl Desk {
                         });
                     }
                     Some(Entry::Reply(source)) => {
+                        let rendered = link_bare_markdown_images(source);
                         let state = match self.reply_views.entry(index) {
                             std::collections::hash_map::Entry::Occupied(entry) => {
                                 let entity = entry.get().clone();
-                                entity.update(cx, |tv, cx| tv.set_text(source, cx));
+                                entity.update(cx, |tv, cx| tv.set_text(&rendered, cx));
                                 entity
                             }
                             std::collections::hash_map::Entry::Vacant(entry) => {
-                                let entity = cx.new(|cx| TextViewState::markdown(source, cx));
+                                let entity = cx.new(|cx| TextViewState::markdown(&rendered, cx));
                                 entry.insert(entity.clone());
                                 entity
                             }
@@ -735,13 +736,209 @@ impl Desk {
     }
 }
 
-/// Filter a Markdown link destination through `safe_browser_url`.
+const IMAGE_LIGHTBOX_PREFIX: &str = "mancer-lightbox:";
+const MAX_DATA_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Accept public `http://` / `https://` URLs and inline `data:image/...` URLs for the lightbox.
+pub(crate) fn safe_image_lightbox_url(raw: &str) -> Option<String> {
+    if let Some(clean) = safe_browser_url(raw) {
+        return Some(clean);
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_DATA_IMAGE_BYTES
+        || trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let prefix = trimmed.get(..11)?;
+    if prefix.eq_ignore_ascii_case("data:image/") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract a validated image target from a `mancer-lightbox:` link destination.
+pub(crate) fn lightbox_target(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix(IMAGE_LIGHTBOX_PREFIX)?;
+    safe_image_lightbox_url(inner)
+}
+
+/// Filter a Markdown link destination through `safe_browser_url`, or validate an internal
+/// `mancer-lightbox:` image preview link.
 pub(crate) fn safe_text_view_link(link: &TextLink) -> Option<TextLink> {
+    if let Some(target) = lightbox_target(link.url.as_ref()) {
+        let mut next = link.clone();
+        next.url = format!("{IMAGE_LIGHTBOX_PREFIX}{target}").into();
+        return Some(next);
+    }
     safe_browser_url(link.url.as_ref()).map(|clean| {
         let mut next = link.clone();
         next.url = clean.into();
         next
     })
+}
+
+/// Wrap bare Markdown images (`![alt](url)`) in an internal lightbox link so GPUI's `TextView`
+/// makes them clickable without altering already-linked images or code blocks.
+pub(super) fn link_bare_markdown_images(source: &str) -> String {
+    if !source.contains("![") {
+        return source.to_string();
+    }
+    let mut out = String::with_capacity(source.len() + 64);
+    let mut fence: Option<(char, usize)> = None;
+    for line in source.split_inclusive('\n') {
+        if let Some((marker, count)) = fence {
+            out.push_str(line);
+            if is_closing_fence(line, marker, count) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = opening_fence(line) {
+            fence = Some(opened);
+            out.push_str(line);
+            continue;
+        }
+        link_bare_images_in_line(line, &mut out);
+    }
+    out
+}
+
+fn opening_fence(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.strip_prefix("   ")
+        .or_else(|| line.strip_prefix("  "))
+        .or_else(|| line.strip_prefix(' '))
+        .unwrap_or(line);
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&ch| ch == first).count();
+    if count >= 3 {
+        Some((first, count))
+    } else {
+        None
+    }
+}
+
+fn is_closing_fence(line: &str, marker: char, min_count: usize) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= min_count && trimmed.chars().all(|ch| ch == marker)
+}
+
+fn link_bare_images_in_line(line: &str, out: &mut String) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut inline_code: Option<usize> = None;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            out.push_str(&line[i..i + run]);
+            match inline_code {
+                Some(open) if open == run => inline_code = None,
+                None => inline_code = Some(run),
+                _ => {}
+            }
+            i += run;
+            continue;
+        }
+        if inline_code.is_some() {
+            let ch = line[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = line[i + 1..].chars().next().unwrap_or('\0');
+            out.push('\\');
+            out.push(next);
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'!'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'['
+            && !out.ends_with('[')
+            && let Some((end, dest)) = parse_inline_image(&line[i..])
+            && let Some(clean) = safe_image_lightbox_url(&dest)
+        {
+            let raw_img = &line[i..i + end];
+            out.push('[');
+            out.push_str(raw_img);
+            out.push_str("](<");
+            out.push_str(IMAGE_LIGHTBOX_PREFIX);
+            out.push_str(&clean);
+            out.push_str(">)");
+            i += end;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+/// Parse `![alt](dest ...)` starting at `slice[0] == '!'`, returning `(byte_len, destination)`.
+fn parse_inline_image(slice: &str) -> Option<(usize, String)> {
+    let bytes = slice.as_bytes();
+    if bytes.len() < 5 || bytes[0] != b'!' || bytes[1] != b'[' {
+        return None;
+    }
+    let mut i = 2;
+    let mut bracket_depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth -= 1;
+                i += 1;
+                if bracket_depth == 0 {
+                    break;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if bracket_depth != 0 || i >= bytes.len() || bytes[i] != b'(' {
+        return None;
+    }
+    let dest_start = i + 1;
+    i = dest_start;
+    if i < bytes.len() && bytes[i] == b'<' {
+        let close_angle = slice[i + 1..].find('>')?;
+        let dest = slice[i + 1..i + 1 + close_angle].trim().to_string();
+        let after = i + 1 + close_angle + 1;
+        let close_paren = slice[after..].find(')')?;
+        return Some((after + close_paren + 1, dest));
+    }
+    let mut paren_depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    let inner = slice[dest_start..i].trim();
+                    let dest = inner.split_whitespace().next().unwrap_or("").to_string();
+                    return Some((i + 1, dest));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 pub(super) fn render_transcript_row(
@@ -785,42 +982,51 @@ pub(super) fn render_transcript_row(
             text,
             state,
             can_retry,
-        } => Message::new()
-            .id(("msg-reply", *index))
-            .role(Role::ListItem)
-            .alignment(MessageAlignment::Start)
-            .content(
-                MessageContent::new()
-                    .child(
-                        // A list measures at its text width. Cap the view at the
-                        // column so the list wraps instead of painting past the window.
-                        div()
-                            .debug_selector(|| "reply-body".to_string())
-                            .w_full()
-                            .min_w_0()
-                            .max_w_full()
-                            .child(
-                                TextView::new(state)
-                                    .selectable(true)
-                                    .stream_fade(true)
-                                    .link(|link, _| safe_text_view_link(link))
-                                    .on_link_click(|url, _, _, cx| {
-                                        if let Some(clean) = safe_browser_url(url.as_ref()) {
-                                            cx.open_url(&clean);
-                                        }
-                                    }),
-                            ),
-                    )
-                    .child(message_actions(
-                        ("copy-reply", *index),
-                        ("retry-reply", *index),
-                        text,
-                        *index,
-                        *can_retry,
-                        desk,
-                    )),
-            )
-            .into_any_element(),
+        } => {
+            let desk_for_link = desk.clone();
+            Message::new()
+                .id(("msg-reply", *index))
+                .role(Role::ListItem)
+                .alignment(MessageAlignment::Start)
+                .content(
+                    MessageContent::new()
+                        .child(
+                            // A list measures at its text width. Cap the view at the
+                            // column so the list wraps instead of painting past the window.
+                            div()
+                                .debug_selector(|| "reply-body".to_string())
+                                .w_full()
+                                .min_w_0()
+                                .max_w_full()
+                                .child(
+                                    TextView::new(state)
+                                        .selectable(true)
+                                        .stream_fade(true)
+                                        .link(|link, _| safe_text_view_link(link))
+                                        .on_link_click(move |url, _, _, cx| {
+                                            if let Some(target) = lightbox_target(url.as_ref()) {
+                                                desk_for_link.update(cx, |desk, cx| {
+                                                    desk.open_image_lightbox(target, cx);
+                                                });
+                                            } else if let Some(clean) =
+                                                safe_browser_url(url.as_ref())
+                                            {
+                                                cx.open_url(&clean);
+                                            }
+                                        }),
+                                ),
+                        )
+                        .child(message_actions(
+                            ("copy-reply", *index),
+                            ("retry-reply", *index),
+                            text,
+                            *index,
+                            *can_retry,
+                            desk,
+                        )),
+                )
+                .into_any_element()
+        }
         TranscriptRow::Note { index, text } => Marker::new()
             .id(("msg-note", *index))
             .alignment(MarkerAlignment::Start)
@@ -2277,10 +2483,53 @@ mod tests {
     use super::{
         Block, Entry, ToolCard, ToolFace, agent_rows, append_reply, append_thinking,
         awaiting_model, clip_preview, describe, has_conversation, live_feed_lines, memory_mark,
-        ResearchSummary, clean_phase_note, plain_message_html, plain_tool, safe_text_view_link,
-        sub_agent_card, tool_body_lines, tool_card_label, tool_text_lines, transcript_blocks,
-        visible_tool_line,
+        ResearchSummary, clean_phase_note, lightbox_target, link_bare_markdown_images,
+        plain_message_html, plain_tool, safe_text_view_link, sub_agent_card, tool_body_lines,
+        tool_card_label, tool_text_lines, transcript_blocks, visible_tool_line,
     };
+
+    #[test]
+    fn bare_markdown_images_wrap_in_lightbox_links_and_keep_code_and_linked_images() {
+        let cat = "![Cat](https://images.unsplash.com/photo-1?w=900)";
+        assert_eq!(
+            link_bare_markdown_images(cat),
+            "[![Cat](https://images.unsplash.com/photo-1?w=900)](<mancer-lightbox:https://images.unsplash.com/photo-1?w=900>)"
+        );
+
+        let with_parens = "![Fresno](https://en.wikipedia.org/wiki/File:Fresno_(CA).jpg \"City\")";
+        assert_eq!(
+            link_bare_markdown_images(with_parens),
+            "[![Fresno](https://en.wikipedia.org/wiki/File:Fresno_(CA).jpg \"City\")](<mancer-lightbox:https://en.wikipedia.org/wiki/File:Fresno_(CA).jpg>)"
+        );
+
+        let linked = "[![Badge](https://img.example.com/a.svg)](https://example.com)";
+        assert_eq!(link_bare_markdown_images(linked), linked);
+
+        let fenced = "```md\n![Code](https://example.com/a.png)\n```\n`![Inline](https://example.com/b.png)`";
+        assert_eq!(link_bare_markdown_images(fenced), fenced);
+
+        let unsafe_img = "![Bad](file:///etc/passwd)";
+        assert_eq!(link_bare_markdown_images(unsafe_img), unsafe_img);
+
+        assert_eq!(
+            lightbox_target("mancer-lightbox:https://images.unsplash.com/photo-1"),
+            Some("https://images.unsplash.com/photo-1".to_string())
+        );
+        assert!(lightbox_target("mancer-lightbox:file:///etc/passwd").is_none());
+        assert!(lightbox_target("mancer-lightbox:javascript:alert(1)").is_none());
+        assert!(
+            safe_text_view_link(&gpui_kit::base::text::Link::new(
+                "mancer-lightbox:https://images.unsplash.com/photo-1"
+            ))
+            .is_some()
+        );
+        assert!(
+            safe_text_view_link(&gpui_kit::base::text::Link::new(
+                "mancer-lightbox:file:///etc/passwd"
+            ))
+            .is_none()
+        );
+    }
 
     #[test]
     fn a_user_message_stays_literal_html() {

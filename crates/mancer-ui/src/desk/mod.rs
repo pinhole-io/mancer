@@ -436,6 +436,9 @@ pub(super) struct Desk {
     pane: Pane,
     setup_open: bool,
     setup_focus: FocusHandle,
+    /// Full-window image preview target when the user clicks an image in a reply.
+    lightbox_image: Option<String>,
+    lightbox_focus: FocusHandle,
     setup_checked: bool,
     setup_saving: bool,
     setup_advance_agents: bool,
@@ -485,9 +488,12 @@ pub(crate) fn launch() {
     // WebKit looks for its helper under /usr. Expose the local build there
     // before GPUI starts threads.
     page_host::expose_page_helpers();
-    gpui_kit::application()
-        .with_assets(MancerAssets)
-        .run(|cx: &mut App| {
+    let mut app = gpui_kit::application().with_assets(MancerAssets);
+    match crate::image_http::ImageHttpClient::new() {
+        Ok(http) => app = app.with_http_client(std::sync::Arc::new(http)),
+        Err(error) => eprintln!("mancer: image http client disabled: {error}"),
+    }
+    app.run(|cx: &mut App| {
             gpui_kit::init(cx);
             crate::theme::apply_mancer_theme(cx);
             dock::register_all_panels(cx);
