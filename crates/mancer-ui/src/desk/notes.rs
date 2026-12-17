@@ -84,7 +84,13 @@ impl Desk {
                     }
                     self.link.refresh();
                 }
-                Note::Loaded(loaded) => self.load(loaded),
+                Note::Loaded(loaded) => {
+                    self.load(loaded);
+                    if self.terminal_open && self.terminal_folder().is_some() {
+                        self.terminal
+                            .update(cx, |terminal, cx| terminal.open_if_needed(cx));
+                    }
+                }
                 Note::Threads(rows) => {
                     self.thread.threads = keep_titles(&self.thread.threads, rows);
                     self.align_open_title();

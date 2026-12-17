@@ -170,14 +170,20 @@ impl MancerWorkspace {
             });
         }
 
-        // Enforce active_folder guard on startup and sync initial Desk flags.
-        let (has_folder, start_settings) = {
+        // Enforce folder guards on startup and sync initial Desk flags.
+        let (has_folder, has_terminal_folder, start_settings) = {
             let read = desk.read(cx);
-            (read.active_folder().is_some(), read.pane == Pane::Settings)
+            (
+                read.active_folder().is_some(),
+                read.terminal_folder().is_some(),
+                read.pane == Pane::Settings,
+            )
         };
         dock_area.update(cx, |area, cx| {
             if !has_folder {
                 set_dock_open(area, DockPlacement::Right, false, window, cx);
+            }
+            if !has_terminal_folder {
                 set_dock_open(area, DockPlacement::Bottom, false, window, cx);
             }
             if start_settings {
@@ -188,7 +194,8 @@ impl MancerWorkspace {
             let area = dock_area.read(cx);
             desk.code_open = has_folder && panel_is_showing(&area, FilesPanel::NAME, cx);
             desk.git_open = has_folder && panel_is_showing(&area, GitPanel::NAME, cx);
-            desk.terminal_open = has_folder && panel_is_showing(&area, TerminalPanel::NAME, cx);
+            desk.terminal_open =
+                has_terminal_folder && panel_is_showing(&area, TerminalPanel::NAME, cx);
             if desk.code_open {
                 desk.sync_code_folder();
             }
@@ -339,10 +346,11 @@ impl MancerWorkspace {
     ) {
         let placement = event.placement();
         let open = event.is_open();
-        let (has_folder, code_open, git_open, terminal_open) = {
+        let (has_folder, has_terminal_folder, code_open, git_open, terminal_open) = {
             let desk = self.desk.read(cx);
             (
                 desk.active_folder().is_some(),
+                desk.terminal_folder().is_some(),
                 desk.code_open,
                 desk.git_open,
                 desk.terminal_open,
@@ -378,14 +386,14 @@ impl MancerWorkspace {
                 });
             }
             DockPlacement::Bottom => {
-                if open && !has_folder && !terminal_open {
+                if open && !has_terminal_folder && !terminal_open {
                     area.update(cx, |area, cx| {
                         set_dock_open(area, DockPlacement::Bottom, false, window, cx);
                     });
                     return;
                 }
                 self.desk.update(cx, |desk, cx| {
-                    if desk.active_folder().is_some() {
+                    if desk.terminal_folder().is_some() {
                         desk.terminal_open = open;
                         if open {
                             desk.terminal.update(cx, |term, cx| term.open_if_needed(cx));
@@ -473,7 +481,7 @@ impl MancerWorkspace {
     }
 
     fn render_header_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (center_label, has_folder, surface_open, settings_on, choices, can_clear) = {
+        let (center_label, has_terminal_folder, surface_open, settings_on, choices, can_clear) = {
             let desk = self.desk.read(cx);
             let folder_name = desk.active_folder().and_then(|folder| {
                 Path::new(folder)
@@ -492,7 +500,7 @@ impl MancerWorkspace {
             };
             (
                 label,
-                desk.active_folder().is_some(),
+                desk.terminal_folder().is_some(),
                 desk.surface_open,
                 desk.pane == Pane::Settings,
                 desk.new_chat_choices(),
@@ -501,7 +509,7 @@ impl MancerWorkspace {
         };
         let area = self.dock_area.read(cx);
         let left_open = area.is_dock_open(DockPlacement::Left);
-        let bottom_open = has_folder && area.is_dock_open(DockPlacement::Bottom);
+        let bottom_open = has_terminal_folder && area.is_dock_open(DockPlacement::Bottom);
 
         let area_for_left = self.dock_area.clone();
         let desk_for_menu = self.desk.clone();
@@ -587,7 +595,7 @@ impl MancerWorkspace {
                             .xsmall()
                             .ghost()
                             .selected(bottom_open)
-                            .disabled(!has_folder)
+                            .disabled(!has_terminal_folder)
                             .tooltip("Toggle Terminal")
                             .on_click(move |_, window, cx| {
                                 desk_for_term.update(cx, |desk, cx| {
@@ -1163,7 +1171,7 @@ impl MancerWorkspace {
     fn open_terminal_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.desk.update(cx, |desk, cx| {
             desk.terminal_open = true;
-            if desk.active_folder().is_some() {
+            if desk.terminal_folder().is_some() {
                 desk.terminal.update(cx, |term, cx| term.open_if_needed(cx));
             }
             cx.notify();
@@ -3285,7 +3293,7 @@ impl Render for TerminalPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (has_folder, terminal) = {
             let desk = self.desk.read(cx);
-            (desk.active_folder().is_some(), desk.terminal.clone())
+            (desk.terminal_folder().is_some(), desk.terminal.clone())
         };
         if !has_folder {
             return div()
@@ -3530,7 +3538,8 @@ mod tests {
             assert!(!area.read(cx).is_dock_open(DockPlacement::Bottom));
         });
 
-        // Without a folder, ToggleCode / ToggleTerminal do not open the docks.
+        // Without a thread folder (e.g. Chief), ToggleCode stays closed while
+        // ToggleTerminal falls back to a host folder and opens the Bottom dock.
         cx.update(|window, cx| {
             desk.update(cx, |desk, cx| {
                 desk.toggle_code(&ToggleCode, window, cx);
@@ -3540,15 +3549,14 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert!(!area.read(cx).is_dock_open(DockPlacement::Right));
-            assert!(!area.read(cx).is_dock_open(DockPlacement::Bottom));
+            assert!(area.read(cx).is_dock_open(DockPlacement::Bottom));
         });
 
-        // With an active folder, ToggleCode and ToggleTerminal open Right and Bottom docks.
+        // With an active folder, ToggleCode also opens the Right dock.
         cx.update(|window, cx| {
             desk.update(cx, |desk, cx| {
                 desk.thread.folder = Some("/tmp/mancer-test".to_string());
                 desk.toggle_code(&ToggleCode, window, cx);
-                desk.toggle_terminal(&ToggleTerminal, window, cx);
             });
         });
         cx.run_until_parked();

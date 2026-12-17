@@ -24,6 +24,7 @@ use crate::theme::{ansi16, ansi256};
 actions!(mancer_terminal, [SendInterrupt]);
 
 const CELL_FLOOR: f32 = 1.;
+const TERMINAL_LINE_HEIGHT: f32 = 1.4;
 
 pub(crate) enum TerminalEvent {
     Open { cols: u16, rows: u16 },
@@ -386,6 +387,8 @@ impl Render for TerminalView {
                     .id("terminal-grid")
                     .flex_1()
                     .min_h(px(0.))
+                    .px_3()
+                    .py_2()
                     .context_menu(move |menu, _, cx| {
                         let has_selection = view_for_menu.read(cx).selected_text().is_some();
                         let can_paste = {
@@ -464,14 +467,14 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let font_size = window.text_style().font_size.to_pixels(window.rem_size());
+        let font_size = cx.theme().mono_font_size;
         let palette = TermPalette {
             bg: cx.theme().background.into(),
             fg: cx.theme().foreground.into(),
             selection: cx.theme().selection.into(),
             cursor: cx.theme().foreground.into(),
         };
-        let cell_h = window.line_height();
+        let cell_h = px((f32::from(font_size) * TERMINAL_LINE_HEIGHT).round()).max(px(CELL_FLOOR));
         let sample_font = mono(window, false);
         let sample = shape_run(window, "M", sample_font, font_size, palette.fg);
         let cell_w = sample.width.max(px(CELL_FLOOR));

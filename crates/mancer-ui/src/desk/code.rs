@@ -30,7 +30,7 @@ impl Desk {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_folder().is_none() {
+        if self.terminal_folder().is_none() {
             self.terminal_open = false;
             cx.emit(DeskEvent::SyncDocks);
             cx.notify();
@@ -57,7 +57,9 @@ impl Desk {
             self.link.reviews(folder);
         } else {
             self.code_open = false;
-            self.terminal_open = false;
+            if self.terminal_folder().is_none() {
+                self.terminal_open = false;
+            }
             self.git_open = false;
             self.mention = None;
             self.path_query = None;
@@ -212,7 +214,7 @@ impl Desk {
     ) {
         match event {
             TerminalEvent::Open { cols, rows } => {
-                let Some(folder) = self.active_folder().map(str::to_owned) else {
+                let Some(folder) = self.terminal_folder() else {
                     self.terminal_open = false;
                     return;
                 };
@@ -222,7 +224,7 @@ impl Desk {
                 if let Some(id) = terminal.read(cx).session_id() {
                     self.link.terminal_close(id.to_string());
                 }
-                let Some(folder) = self.active_folder().map(str::to_owned) else {
+                let Some(folder) = self.terminal_folder() else {
                     self.terminal_open = false;
                     return;
                 };

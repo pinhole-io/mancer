@@ -968,6 +968,10 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             },
             Command::Open { ticket, .. } => Note::OpenFailed { ticket, message },
             Command::BotSave(_) | Command::BotDelete(_) => Note::BotFailed(message),
+            Command::TerminalOpen { .. }
+            | Command::TerminalWrite { .. }
+            | Command::TerminalResize { .. }
+            | Command::TerminalClose(_) => Note::TerminalFailed(message),
             _ => Note::CallFailed(message),
         };
         let _ = notes.send(note);
@@ -1555,5 +1559,24 @@ mod tests {
             safe_browser_url("  HTTPS://Example.com/a  ").as_deref(),
             Some("HTTPS://Example.com/a")
         );
+    }
+
+    #[test]
+    fn terminal_command_without_session_reports_terminal_failed() {
+        let slot = Slot {
+            client: Mutex::new(None),
+            session: Mutex::new(None),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_command(
+            &slot,
+            Command::TerminalOpen {
+                folder: "/tmp".to_string(),
+                cols: 80,
+                rows: 24,
+            },
+            &tx,
+        );
+        assert!(matches!(rx.recv(), Ok(Note::TerminalFailed(_))));
     }
 }

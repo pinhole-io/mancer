@@ -480,6 +480,23 @@ impl Desk {
         })
     }
 
+    /// Host folder for the terminal: the active thread folder, the default
+    /// project, `$HOME`, or the process working directory.
+    pub(super) fn terminal_folder(&self) -> Option<String> {
+        self.review_folder()
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .filter(|folder| valid_host_folder(folder))
+            })
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|path| path.to_str().map(str::to_owned))
+                    .filter(|folder| valid_host_folder(folder))
+            })
+    }
+
     pub(super) fn pulse(&mut self) {
         self.phase = self.phase.wrapping_add(1) % 3;
     }
