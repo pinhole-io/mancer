@@ -118,14 +118,25 @@ impl Client {
         target: &TurnSource,
         text: &str,
     ) -> Result<(), ProtocolError> {
-        self.call(
-            METHOD_PROMPT,
-            json!({
-                "session_id": session.as_str(),
-                "target": target,
-                "text": text,
-            }),
-        )?;
+        self.prompt_from(session, target, text, None)
+    }
+
+    pub fn prompt_from(
+        &self,
+        session: &SessionId,
+        target: &TurnSource,
+        text: &str,
+        resume_user: Option<u32>,
+    ) -> Result<(), ProtocolError> {
+        let mut params = json!({
+            "session_id": session.as_str(),
+            "target": target,
+            "text": text,
+        });
+        if let Some(index) = resume_user {
+            params["resume_user"] = json!(index);
+        }
+        self.call(METHOD_PROMPT, params)?;
         Ok(())
     }
 

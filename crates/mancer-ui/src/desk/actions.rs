@@ -568,6 +568,39 @@ impl Desk {
         self.link.prompt(target, text);
     }
 
+    pub(super) fn retry_from(&mut self, line_index: usize, cx: &mut Context<Self>) {
+        if self.is_current_busy() {
+            return;
+        }
+        let Some(target) = self.thread.target.clone() else {
+            return;
+        };
+        if !matches!(target, TurnSource::Chief { .. } | TurnSource::Bot { .. }) {
+            return;
+        }
+        let Some((user_line_index, text, resume_user)) = retry_target(&self.lines, line_index)
+        else {
+            return;
+        };
+        self.lines.truncate(user_line_index);
+        self.reply_views.retain(|idx, _| *idx < user_line_index);
+        self.thinking_open.retain(|idx| *idx < user_line_index);
+        self.tools.clear();
+        self.tool_open = self.tool_open.filter(|idx| *idx < user_line_index);
+        self.agent_open = self
+            .agent_open
+            .take()
+            .filter(|(idx, _)| *idx < user_line_index);
+        self.open_tool = None;
+        self.start_error.clear();
+        self.lines.push(Entry::User(text.clone()));
+        self.thread.chosen = true;
+        self.trim_lines();
+        self.start_run(&target);
+        self.link.prompt_from(target, text, Some(resume_user));
+        cx.notify();
+    }
+
     fn start_run(&mut self, target: &TurnSource) {
         if self.runs.len() < MAX_CONCURRENT_RUNS || self.runs.contains_key(target) {
             self.runs.insert(
@@ -2021,6 +2054,23 @@ fn entry_bytes(line: &Entry) -> usize {
     }
 }
 
+pub(super) fn retry_target(lines: &[Entry], line_index: usize) -> Option<(usize, String, u32)> {
+    let (user_line_index, user_text) = match lines.get(line_index)? {
+        Entry::User(text) => (line_index, text.clone()),
+        Entry::Reply(_) => (0..line_index).rev().find_map(|idx| match lines.get(idx) {
+            Some(Entry::User(text)) => Some((idx, text.clone())),
+            _ => None,
+        })?,
+        _ => return None,
+    };
+    let ordinal = lines[..user_line_index]
+        .iter()
+        .filter(|entry| matches!(entry, Entry::User(_)))
+        .count();
+    let ordinal = u32::try_from(ordinal).ok()?;
+    Some((user_line_index, user_text, ordinal))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2164,5 +2214,41 @@ mod tests {
             TargetChoice::Fresh
         );
         Ok(())
+    }
+
+    #[test]
+    fn retry_target_counts_user_rows_and_skips_notes() {
+        let lines = vec![
+            Entry::User("first ask".to_string()),
+            Entry::Note("missing API key".into()),
+            Entry::Note("the turn failed".into()),
+            Entry::Reply("missing API key".to_string()),
+            Entry::User("try again".to_string()),
+            Entry::Reply("What would you like me to try again?".to_string()),
+            Entry::User("second ask".to_string()),
+        ];
+
+        assert_eq!(
+            retry_target(&lines, 0),
+            Some((0, "first ask".to_string(), 0))
+        );
+        assert_eq!(retry_target(&lines, 1), None);
+        assert_eq!(retry_target(&lines, 2), None);
+        assert_eq!(
+            retry_target(&lines, 3),
+            Some((0, "first ask".to_string(), 0))
+        );
+        assert_eq!(
+            retry_target(&lines, 4),
+            Some((4, "try again".to_string(), 1))
+        );
+        assert_eq!(
+            retry_target(&lines, 5),
+            Some((4, "try again".to_string(), 1))
+        );
+        assert_eq!(
+            retry_target(&lines, 6),
+            Some((6, "second ask".to_string(), 2))
+        );
     }
 }

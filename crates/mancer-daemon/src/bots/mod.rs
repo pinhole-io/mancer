@@ -378,6 +378,7 @@ impl BotHost {
                     unattended: false,
                     approval: Some(approval),
                     callbacks: Some(callbacks),
+                    resume_user: None,
                 })
                 .await;
             if let Err(err) = outcome {
@@ -666,6 +667,7 @@ impl BotHost {
         prompt: &str,
         folder: Option<&Path>,
         unattended: bool,
+        resume_user: Option<u32>,
     ) -> Result<String, String> {
         let coven_id = to_coven_id(bot_id)?;
         let summary = self
@@ -695,6 +697,7 @@ impl BotHost {
                 unattended,
                 approval: Some(approval),
                 callbacks: Some(callbacks),
+                resume_user,
             })
             .await
             .map_err(|err| err.to_string())?;

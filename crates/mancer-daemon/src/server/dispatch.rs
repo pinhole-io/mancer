@@ -126,6 +126,7 @@ async fn launch_queued_job_async(parts: SharedParts, ask: crate::jobs::JobAsk) {
                     thread_id,
                     folder: Some(folder),
                     unattended: true,
+                    resume_user: None,
                 },
             },
         );
@@ -185,6 +186,7 @@ async fn launch_queued_job_async(parts: SharedParts, ask: crate::jobs::JobAsk) {
                     thread_id,
                     folder: (ask.worktree || ask.project.is_some()).then_some(folder),
                     unattended: true,
+                    resume_user: None,
                 },
             },
         );
@@ -353,7 +355,8 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
             session_id,
             target,
             text,
-        } => dispatch_prompt(conn_id, id, &session_id, target, text, parts),
+            resume_user,
+        } => dispatch_prompt(conn_id, id, &session_id, target, text, resume_user, parts),
         ClientFrame::Cancel {
             id,
             session_id,
@@ -1344,10 +1347,20 @@ fn dispatch_prompt(
     session_id: &SessionId,
     target: TurnSource,
     text: String,
+    resume_user: Option<u32>,
     parts: &SharedParts,
 ) {
     if let Err((code, message)) = parts.hub.check_session(conn_id, session_id) {
         parts.hub.send_error(conn_id, Some(id), code, message);
+        return;
+    }
+    if resume_user.is_some() && matches!(target, TurnSource::Agent { .. }) {
+        parts.hub.send_error(
+            conn_id,
+            Some(id),
+            CODE_PARAMS,
+            "resume_user is only supported on chief and bot threads",
+        );
         return;
     }
     let shared = parts.clone();
@@ -1401,12 +1414,14 @@ fn dispatch_prompt(
                 thread_id: thread_id.clone(),
                 folder: None,
                 unattended: false,
+                resume_user,
             },
             TurnSource::Chief { thread_id } => TurnExec::Chief {
                 chief: Arc::clone(&shared.chief),
                 thread_id: thread_id.clone(),
                 folder: None,
                 unattended: false,
+                resume_user,
             },
         };
 

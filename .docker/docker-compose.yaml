@@ -1,0 +1,21 @@
+# Local SearXNG for Charlotte research. Bind the host port to loopback only.
+# Settings stay in ~/.config/searxng. Do not copy that directory into git.
+
+name: mancer
+
+services:
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: mancer-searxng
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18088:8080"
+    environment:
+      SEARXNG_BASE_URL: http://127.0.0.1:18088/
+      FORCE_OWNERSHIP: "false"
+    volumes:
+      - ${HOME}/.config/searxng:/etc/searxng:rw
+      - searxng-cache:/var/cache/searxng
+
+volumes:
+  searxng-cache:

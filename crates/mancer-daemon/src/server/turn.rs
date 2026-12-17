@@ -44,12 +44,14 @@ pub(super) enum TurnExec {
         thread_id: String,
         folder: Option<PathBuf>,
         unattended: bool,
+        resume_user: Option<u32>,
     },
     Chief {
         chief: Arc<ChiefHost>,
         thread_id: String,
         folder: Option<PathBuf>,
         unattended: bool,
+        resume_user: Option<u32>,
     },
 }
 
@@ -336,6 +338,7 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
             thread_id,
             folder,
             unattended,
+            resume_user,
         } => {
             let (done_tx, done_rx) = oneshot::channel::<()>();
             let cancel_bots = Arc::clone(&bots);
@@ -356,6 +359,7 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
                     &effect.text,
                     folder.as_deref(),
                     unattended,
+                    resume_user,
                 )
                 .await;
             let _ = done_tx.send(());
@@ -366,6 +370,7 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
             thread_id,
             folder,
             unattended,
+            resume_user,
         } => {
             chief
                 .run_prompt(
@@ -373,6 +378,7 @@ async fn run_turn_async(hub: Arc<Hub>, job: TurnJob) {
                     &effect.text,
                     folder.as_deref(),
                     unattended,
+                    resume_user,
                     cancel,
                 )
                 .await
@@ -1274,6 +1280,16 @@ fn fail_turn(
             source: source.clone(),
         });
         note_turn(hub, source, false, message);
+        return;
+    }
+    if message == "the turn was cancelled" {
+        hub.send_event(ServerNotice::TurnEnded {
+            source: source.clone(),
+        });
+        note_turn(hub, source, false, message);
+        if let Some(cid) = conn_id {
+            hub.send_result(cid, id, &serde_json::json!({}));
+        }
         return;
     }
     hub.send_event(ServerNotice::Error {

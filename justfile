@@ -1,7 +1,10 @@
+compose := justfile_directory() + "/.docker/docker-compose.yaml"
+
 # Open the window. Start mancerd only when the socket is down.
-default *args:
+default *args: searxng
     #!/usr/bin/env bash
     set -euo pipefail
+    export CHARLOTTE_SEARXNG_URL="${CHARLOTTE_SEARXNG_URL:-http://127.0.0.1:18088}"
     export MANCER_CONFIG="${MANCER_CONFIG:-${HOME:-.}/.mancer/config}"
     umask 077
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
@@ -97,10 +100,45 @@ default *args:
     echo "opening the window" >&2
     "${bin_dir}/mancer"
 
-# Start the daemon. An empty agent argv runs the Harn turn loop.
-daemon *args:
+# Start SearXNG on 127.0.0.1:18088 when it is down. The container stays up.
+searxng:
     #!/usr/bin/env bash
     set -euo pipefail
+    url="http://127.0.0.1:18088/healthz"
+    ready() {
+        curl -fsS -m 2 -o /dev/null "$url" \
+            || curl -fsS -m 2 -o /dev/null "http://127.0.0.1:18088/"
+    }
+    if ready; then
+        echo "searxng is already listening on 127.0.0.1:18088" >&2
+        exit 0
+    fi
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "docker is required to start SearXNG" >&2
+        exit 1
+    fi
+    settings="${HOME:?}/.config/searxng/settings.yml"
+    if [[ ! -f "$settings" ]]; then
+        echo "missing SearXNG settings: $settings" >&2
+        exit 1
+    fi
+    echo "starting searxng on 127.0.0.1:18088" >&2
+    docker compose -f "{{compose}}" up -d
+    for _ in $(seq 1 60); do
+        if ready; then
+            exit 0
+        fi
+        sleep 0.5
+    done
+    echo "searxng did not answer on 127.0.0.1:18088" >&2
+    docker compose -f "{{compose}}" logs --tail 50 >&2 || true
+    exit 1
+
+# Start the daemon. An empty agent argv runs the Harn turn loop.
+daemon *args: searxng
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export CHARLOTTE_SEARXNG_URL="${CHARLOTTE_SEARXNG_URL:-http://127.0.0.1:18088}"
     export MANCER_CONFIG="${MANCER_CONFIG:-examples/config}"
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
         bin_dir="${CARGO_TARGET_DIR}/debug"

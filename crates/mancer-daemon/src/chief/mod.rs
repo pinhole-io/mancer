@@ -44,7 +44,7 @@ use crate::server::Hub;
 use crate::services::ServiceHost;
 use crate::titles::state_dir;
 
-use research::ResearchSession;
+use research::{ResearchFeed, ResearchSession};
 use tools::{CHIEF_TOOL_NAMES, ChiefToolContext, register_chief_tools};
 
 const CHIEF_LANE_ID: &str = "chief_desk";
@@ -54,7 +54,7 @@ const CHIEF_DRIVERS: &[&str] = &[CHIEF_LANE_ID];
 
 static CHIEF_SPEC: AgentSpec = AgentSpec {
     id: "mancer-chief",
-    prompt: "You are the resident Mancer Chief coordinating threads, autonomous microVM bots, supervised services, scheduled automations, and git review worktrees across the desk. Reply directly to greetings and conversational messages without calling tools. Inspect state with read actions before mutating, delegate focused coding or browser tasks to bots or agent sessions when helpful, and report concise status. When you delegate, write the prompt as the user and include the context they gave you. The receiver sees only that prompt. Do not mention a handoff or that someone else is asking. Use research for a current public-web question, pass the user's question plus the context they gave you, and set level to brief, standard, or deep. Use plans_save to publish a plan on this thread. A plan has a title, a markdown body, and steps. plans_read returns the saved plan. An empty sessions_list means the desk has no threads. That result is complete. Do not call the same read tool again. sessions_list returns titles only. sessions_read returns the conversation for one thread.",
+    prompt: "You are the resident Mancer Chief coordinating threads, autonomous microVM bots, supervised services, scheduled automations, and git review worktrees across the desk. Reply directly to greetings and conversational messages without calling tools. Inspect state with read actions before mutating, delegate focused coding or browser tasks to bots or agent sessions when helpful, and report concise status. When you delegate, write the prompt as the user and include the context they gave you. The receiver sees only that prompt. Do not mention a handoff or that someone else is asking. Use research for a current public-web question, pass the user's question plus the context they gave you, and set level to brief, standard, deep, or max. max does not cap turns or the report. Use plans_save to publish a plan on this thread. A plan has a title, a markdown body, and steps. plans_read returns the saved plan. An empty sessions_list means the desk has no threads. That result is complete. Do not call the same read tool again. sessions_list returns titles only. sessions_read returns the conversation for one thread.",
     instructions: "",
     tools: ToolPolicy {
         single_attended: ToolSet::Only(CHIEF_TOOL_NAMES),
@@ -373,25 +373,38 @@ impl ChiefHost {
         user_text: &str,
         folder_override: Option<&Path>,
         unattended: bool,
+        resume_user: Option<u32>,
         cancel: CancellationToken,
     ) -> Result<String, String> {
         let (prior_transcript, saved_model, saved_thinking, resolved_folder) = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let entry = guard
-                .threads
-                .entry(thread_id.to_string())
-                .or_insert_with(|| {
-                    new_chief_thread(
-                        thread_id.to_string(),
-                        Some(self.project.display().to_string()),
-                    )
-                });
-            let folder = folder_override
-                .map(Path::to_path_buf)
-                .or_else(|| entry.folder.as_deref().map(PathBuf::from))
-                .unwrap_or_else(|| self.project.clone());
+            let (prior_transcript, folder, truncated) = {
+                let entry = guard
+                    .threads
+                    .entry(thread_id.to_string())
+                    .or_insert_with(|| {
+                        new_chief_thread(
+                            thread_id.to_string(),
+                            Some(self.project.display().to_string()),
+                        )
+                    });
+                let truncated = if let Some(user_index) = resume_user {
+                    truncate_chief_entry_before_user(entry, user_index);
+                    true
+                } else {
+                    false
+                };
+                let folder = folder_override
+                    .map(Path::to_path_buf)
+                    .or_else(|| entry.folder.as_deref().map(PathBuf::from))
+                    .unwrap_or_else(|| self.project.clone());
+                (entry.transcript.clone(), folder, truncated)
+            };
+            if truncated {
+                save_state(&self.state_path, &guard);
+            }
             (
-                entry.transcript.clone(),
+                prior_transcript,
                 guard.model.clone(),
                 guard.thinking.clone(),
                 folder,
@@ -443,6 +456,7 @@ impl ChiefHost {
         }
 
         let tools = ToolRegistry::new();
+        let research_feed = ResearchFeed::open(Arc::clone(&self.hub), source.clone());
         register_chief_tools(
             &tools,
             chief.tools.as_deref(),
@@ -463,6 +477,7 @@ impl ChiefHost {
                     cancel.clone(),
                     Arc::clone(&self.research_gate),
                 ),
+                research_feed: Arc::clone(&research_feed),
             },
         )
         .await?;
@@ -491,7 +506,7 @@ impl ChiefHost {
         crate::log_line(&format!(
             "chief turn started model={model} thinking={thinking}"
         ));
-        let outcome = AgentRunner::run(
+        let outcome = match AgentRunner::run(
             &self.completer,
             TurnInput {
                 spec: if chief.system_mode == SystemMode::Replace {
@@ -518,6 +533,7 @@ impl ChiefHost {
                 steering: None,
                 loop_state: None,
                 engineering: false,
+                resume_user,
             },
             |piece| match piece {
                 StreamPiece::Text(delta) => {
@@ -539,6 +555,8 @@ impl ChiefHost {
                 }
                 StreamPiece::Tool(tool_piece) => match tool_piece.point {
                     ToolPoint::Call => {
+                        let research_call =
+                            (tool_piece.name == "research").then(|| tool_piece.call_id.clone());
                         stream_hub.send_event(ServerNotice::Tool {
                             source: stream_source.clone(),
                             id: tool_piece.call_id,
@@ -547,6 +565,9 @@ impl ChiefHost {
                             output: String::new(),
                             changes: Vec::new(),
                         });
+                        if let Some(id) = research_call {
+                            research_feed.bind(&id);
+                        }
                     }
                     ToolPoint::Result | ToolPoint::Blocked => {
                         let ok = matches!(tool_piece.point, ToolPoint::Result) && tool_piece.ok;
@@ -572,11 +593,26 @@ impl ChiefHost {
             },
         )
         .await
-        .map_err(|err| match err {
-            TurnError::Cancelled => "the turn was cancelled".to_string(),
-            TurnError::Prompt(reason) => reason.to_string(),
-            TurnError::Failed(reason) => reason,
-        })?;
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let message = match err {
+                    TurnError::Cancelled => "the turn was cancelled".to_string(),
+                    TurnError::Prompt(reason) => reason.to_string(),
+                    TurnError::Failed(reason) => reason,
+                };
+                remember_failed_turn(
+                    &self.state,
+                    &self.state_path,
+                    thread_id,
+                    user_text,
+                    new_lines,
+                    prior_transcript,
+                    &message,
+                );
+                return Err(message);
+            }
+        };
         crate::log_line("chief turn finished");
         if !streamed_answer && !outcome.reply.is_empty() {
             self.hub.send_event(ServerNotice::Assistant {
@@ -622,6 +658,69 @@ impl ChiefHost {
 
         Ok(outcome.reply)
     }
+}
+
+fn truncate_chief_entry_before_user(entry: &mut ChiefThreadState, user_index: u32) {
+    let mut seen = 0u32;
+    let mut cut_lines = entry.lines.len();
+    for (idx, line) in entry.lines.iter().enumerate() {
+        if line.role == LineRole::User {
+            if seen == user_index {
+                cut_lines = idx;
+                break;
+            }
+            seen = seen.saturating_add(1);
+        }
+    }
+    entry.lines.truncate(cut_lines);
+
+    let mut seen_chat = 0u32;
+    let mut cut_transcript = entry.transcript.len();
+    for (idx, msg) in entry.transcript.iter().enumerate() {
+        if msg.role == "user" {
+            if seen_chat == user_index {
+                cut_transcript = idx;
+                break;
+            }
+            seen_chat = seen_chat.saturating_add(1);
+        }
+    }
+    entry.transcript.truncate(cut_transcript);
+    entry.loop_state = None;
+    entry.updated_at = utc_stamp();
+}
+
+/// Keeps the user message when the model turn fails.
+///
+/// A later prompt, including "try again", can see that message.
+fn remember_failed_turn(
+    state: &Mutex<PersistedChiefState>,
+    state_path: &Path,
+    thread_id: &str,
+    user_text: &str,
+    mut new_lines: Vec<TranscriptLine>,
+    mut transcript: Vec<ChatMessage>,
+    message: &str,
+) {
+    new_lines.push(TranscriptLine {
+        role: LineRole::Assistant,
+        text: message.to_string(),
+    });
+    transcript.push(ChatMessage::text("user", user_text.to_string()));
+    transcript.push(ChatMessage::text("assistant", message.to_string()));
+    let mut guard = state.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(entry) = guard.threads.get_mut(thread_id) {
+        entry.lines.extend(new_lines);
+        entry.transcript = transcript;
+        entry.updated_at = utc_stamp();
+        if thread_id != CHIEF_DEFAULT_THREAD
+            && entry.title == "Chief"
+            && let Some(first_line) = user_text.lines().find(|line| !line.trim().is_empty())
+        {
+            entry.title = first_line.trim().chars().take(72).collect();
+        }
+    }
+    save_state(state_path, &guard);
 }
 
 fn history_from_transcript(transcript: &[ChatMessage]) -> Vec<TurnMessage> {
@@ -955,7 +1054,7 @@ mod tests {
         )?;
 
         let reply = chief
-            .run_prompt("main", "Hey", None, false, CancellationToken::new())
+            .run_prompt("main", "Hey", None, false, None, CancellationToken::new())
             .await?;
 
         assert_eq!(reply, "Hey! What can I help you with?");
@@ -1105,6 +1204,178 @@ mod tests {
         let opened = again.open_thread(None, None);
         assert!(opened.lines.is_empty());
         assert_eq!(again.thread_rows().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_keeps_the_user_message() -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{ "id": "openai:gpt-6-luna" }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("rejected"))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir()?;
+        let lua = Arc::new(Runtime::open(None, Arc::new(InMemoryStore::default()))?);
+        let hub = Arc::new(Hub::new(
+            tmp.path().to_path_buf(),
+            Arc::new(Titles::open(None)),
+        ));
+        let mut settings = Settings::new(tmp.path().to_path_buf(), tmp.path().join("mancer.sock"))
+            .with_config_dir(Some(tmp.path().to_path_buf()));
+        settings.model_base_url = Some(server.uri());
+        settings.model_api_key = Some("test-key".to_string());
+
+        let bots = BotHost::open(
+            &settings,
+            Arc::clone(&lua),
+            Arc::clone(&hub),
+            None,
+            CancellationToken::new(),
+        )
+        .await?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let supervisor = open_services(&lua, true)?;
+        let services = ServiceHost::new(supervisor, None);
+        let chief = ChiefHost::open(
+            &settings,
+            ChiefDeps {
+                hub,
+                lua,
+                bots,
+                jobs,
+                services,
+                sessions: Arc::new(EmptyDesk),
+                porque: None,
+            },
+        )?;
+
+        let prompt = "Do a deep search on arxiv";
+        let err = chief
+            .run_prompt("main", prompt, None, false, None, CancellationToken::new())
+            .await
+            .expect_err("the model call must fail");
+        let opened = chief.open_thread(None, None);
+        assert_eq!(opened.lines.len(), 2);
+        assert_eq!(opened.lines[0].text, prompt);
+        assert_eq!(opened.lines[1].text, err);
+
+        let saved = std::fs::read_to_string(tmp.path().join("chief/state.json"))?;
+        assert!(saved.contains(prompt));
+        assert!(saved.contains(&err));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_user_saves_cut_transcript_before_the_model_call()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{ "id": "openai:gpt-6-luna" }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("rejected"))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir()?;
+        let lua = Arc::new(Runtime::open(None, Arc::new(InMemoryStore::default()))?);
+        let hub = Arc::new(Hub::new(
+            tmp.path().to_path_buf(),
+            Arc::new(Titles::open(None)),
+        ));
+        let mut settings = Settings::new(tmp.path().to_path_buf(), tmp.path().join("mancer.sock"))
+            .with_config_dir(Some(tmp.path().to_path_buf()));
+        settings.model_base_url = Some(server.uri());
+        settings.model_api_key = Some("test-key".to_string());
+        let bots = BotHost::open(
+            &settings,
+            Arc::clone(&lua),
+            Arc::clone(&hub),
+            None,
+            CancellationToken::new(),
+        )
+        .await?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let supervisor = open_services(&lua, true)?;
+        let services = ServiceHost::new(supervisor, None);
+        let chief = ChiefHost::open(
+            &settings,
+            ChiefDeps {
+                hub,
+                lua,
+                bots,
+                jobs,
+                services,
+                sessions: Arc::new(EmptyDesk),
+                porque: None,
+            },
+        )?;
+
+        assert!(
+            chief
+                .run_prompt(
+                    "main",
+                    "first ask",
+                    None,
+                    false,
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err(),
+            "turn 0 fails"
+        );
+        assert!(
+            chief
+                .run_prompt(
+                    "main",
+                    "try again",
+                    None,
+                    false,
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err(),
+            "turn 1 fails"
+        );
+        assert_eq!(chief.open_thread(None, None).lines.len(), 4);
+
+        assert!(
+            chief
+                .run_prompt(
+                    "main",
+                    "first ask",
+                    None,
+                    false,
+                    Some(0),
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err(),
+            "retry also fails at model"
+        );
+
+        let opened = chief.open_thread(None, None);
+        assert_eq!(opened.lines.len(), 2);
+        assert_eq!(opened.lines[0].text, "first ask");
+
+        let saved = std::fs::read_to_string(tmp.path().join("chief/state.json"))?;
+        assert!(!saved.contains("try again"));
         Ok(())
     }
 }

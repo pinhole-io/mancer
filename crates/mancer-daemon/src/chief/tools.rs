@@ -22,7 +22,7 @@ use crate::server::Hub;
 use crate::server::approvals::{ApprovalSpec, evaluate_approval_async};
 use crate::services::{self, ServiceHost, ServiceOp};
 
-use super::research::{self, ResearchSession};
+use super::research::{self, ResearchFeed, ResearchSession};
 
 const BOT_ID_DESC: &str = "Bot identifier slug (1-32 lowercase chars of a-z, 0-9, and '-'; cannot be 'chief', 'owner', or 'mine').";
 
@@ -65,6 +65,7 @@ pub(super) struct ChiefToolContext {
     pub(super) state: Arc<Mutex<super::PersistedChiefState>>,
     pub(super) state_path: PathBuf,
     pub(super) research: ResearchSession,
+    pub(super) research_feed: Arc<ResearchFeed>,
 }
 
 pub(super) async fn register_chief_tools(
@@ -567,8 +568,8 @@ impl Tool for ChiefTool {
                         (
                             "level",
                             prop_str_enum(
-                                &["brief", "standard", "deep"],
-                                "How far search and read may go. brief is a short check. standard is the default. deep reads more sources. Omit this for standard.",
+                                &["brief", "standard", "deep", "max"],
+                                "How far search and read may go. brief is a short check. standard is the default. deep reads more sources. max does not cap turns or the report. Omit this for standard.",
                             ),
                         ),
                     ],
@@ -576,7 +577,7 @@ impl Tool for ChiefTool {
                 ),
             )
             .with_description(
-                "Research a current public-web question. Pass the user's question and the context they gave you. Set level to brief, standard, or deep.",
+                "Research a current public-web question. Pass the user's question and the context they gave you. Set level to brief, standard, deep, or max.",
             ),
         }
     }
@@ -1277,6 +1278,12 @@ mod tests {
         let jobs = Arc::new(JobHost::open(&lua, None)?);
         let supervisor = open_services(&lua, true)?;
         let services = ServiceHost::new(supervisor, None);
+        let research_feed = ResearchFeed::open(
+            Arc::clone(&hub),
+            TurnSource::Chief {
+                thread_id: "main".to_owned(),
+            },
+        );
         Ok(ChiefToolContext {
             thread_id: "main".to_owned(),
             folder: dir.to_path_buf(),
@@ -1291,6 +1298,7 @@ mod tests {
             )),
             state_path: dir.join("chief-state.json"),
             research: ResearchSession::inert(),
+            research_feed,
         })
     }
 

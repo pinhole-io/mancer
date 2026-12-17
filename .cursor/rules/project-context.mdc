@@ -20,6 +20,7 @@ Chief-of-staff slice at `projects/mancer/`.
 - Each thread runs in its own agent process. Harn uses one session per thread.
 - That process starts when the thread opens. Switching threads does not call `session/load`.
 - The socket path is `$XDG_RUNTIME_DIR/mancer/mancerd.sock`, or `~/.mancer/mancerd.sock`.
+- `just` and `just daemon` start SearXNG on `127.0.0.1:18088` when that port is down. The container stays up after the window closes. Settings stay in `~/.config/searxng`.
 - A second `mancerd` exits when that socket is already listening. It does not remove the socket.
 - `just install` copies `mancerd`, `mancer-mcp`, and `mancer` to `~/.local/bin`.
 - The user service `mancerd.service` starts `mancerd` at login. Its config directory is `~/.mancer/config`.

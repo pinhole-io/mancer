@@ -162,6 +162,7 @@ pub(crate) enum Command {
     Prompt {
         target: TurnSource,
         text: String,
+        resume_user: Option<u32>,
     },
     Cancel {
         target: TurnSource,
@@ -379,7 +380,15 @@ impl Link {
     }
 
     pub(crate) fn prompt(&self, target: TurnSource, text: String) {
-        let _ = self.commands.send(Command::Prompt { target, text });
+        self.prompt_from(target, text, None);
+    }
+
+    pub(crate) fn prompt_from(&self, target: TurnSource, text: String, resume_user: Option<u32>) {
+        let _ = self.commands.send(Command::Prompt {
+            target,
+            text,
+            resume_user,
+        });
     }
 
     pub(crate) fn cancel(&self, target: TurnSource) {
@@ -965,7 +974,11 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
         return;
     };
     let note = match command {
-        Command::Prompt { target, text } => match client.prompt(&session, &target, &text) {
+        Command::Prompt {
+            target,
+            text,
+            resume_user,
+        } => match client.prompt_from(&session, &target, &text, resume_user) {
             Ok(()) => Note::PromptDone { target },
             Err(error) => Note::PromptFailed {
                 target,

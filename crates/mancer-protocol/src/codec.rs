@@ -43,6 +43,7 @@ pub enum ClientFrame {
         session_id: SessionId,
         target: TurnSource,
         text: String,
+        resume_user: Option<u32>,
     },
     Cancel {
         id: u64,
@@ -612,11 +613,12 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
     match method {
         METHOD_START => ClientFrame::Start { id },
         METHOD_PROMPT => match prompt_params(&params) {
-            Ok((session_id, target, text)) => ClientFrame::Prompt {
+            Ok((session_id, target, text, resume_user)) => ClientFrame::Prompt {
                 id,
                 session_id,
                 target,
                 text,
+                resume_user,
             },
             Err(message) => reject_params(id, message),
         },
@@ -1306,13 +1308,24 @@ fn thread_comment_params(params: &Value) -> Result<(SessionId, TurnSource, u64, 
     Ok((session_id, target, parent, text))
 }
 
-fn prompt_params(params: &Value) -> Result<(SessionId, TurnSource, String), String> {
+fn prompt_params(params: &Value) -> Result<(SessionId, TurnSource, String, Option<u32>), String> {
     let (session_id, target) = target_params(params)?;
     let text = required_str(params, "text")?;
     if text.len() > MAX_FRAME_BYTES || text.contains('\0') {
         return Err("the prompt is too large".to_string());
     }
-    Ok((session_id, target, text))
+    let resume_user = match params.get("resume_user") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => {
+            let value = number
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "invalid resume_user".to_string())?;
+            Some(value)
+        }
+        Some(_) => return Err("invalid resume_user".to_string()),
+    };
+    Ok((session_id, target, text, resume_user))
 }
 
 fn open_params(
@@ -2482,6 +2495,46 @@ mod tests {
                 )));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_frame_decodes_and_validates_resume_user() -> Result<(), ProtocolError> {
+        let normal = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":30,"method":"session/prompt","params":{"session_id":"s1","target":{"kind":"chief","thread_id":"main"},"text":"hi"}}"#,
+        );
+        assert!(matches!(
+            normal,
+            ClientFrame::Prompt {
+                id: 30,
+                resume_user: None,
+                ..
+            }
+        ));
+
+        let retried = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":31,"method":"session/prompt","params":{"session_id":"s1","target":{"kind":"chief","thread_id":"main"},"text":"hi","resume_user":0}}"#,
+        );
+        assert!(matches!(
+            retried,
+            ClientFrame::Prompt {
+                id: 31,
+                resume_user: Some(0),
+                ..
+            }
+        ));
+
+        let bad = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":32,"method":"session/prompt","params":{"session_id":"s1","target":{"kind":"chief","thread_id":"main"},"text":"hi","resume_user":-1}}"#,
+        );
+        assert!(matches!(
+            bad,
+            ClientFrame::Reject {
+                id: Some(32),
+                code: CODE_PARAMS,
+                ..
+            }
+        ));
         Ok(())
     }
 }

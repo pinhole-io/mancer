@@ -10,6 +10,7 @@ use gpui::{
 use gpui_kit::base::text::Link as TextLink;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::bubble::{Bubble, BubbleVariant};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::marker::{
@@ -19,13 +20,15 @@ use gpui_kit::component::message::{Message, MessageAlignment, MessageContent};
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
-use mancer_protocol::{FileChange, MemoryMarker, PermissionRequest};
+use mancer_protocol::{FileChange, MemoryMarker, PermissionRequest, TurnSource};
 
+use crate::control::icon_button;
 use crate::session::safe_browser_url;
 
 use super::Desk;
+use super::actions::retry_target;
 use super::rail::target_short_label;
 
 #[derive(Clone, Debug)]
@@ -438,6 +441,7 @@ pub(super) enum TranscriptRow {
     User {
         index: usize,
         text: String,
+        can_retry: bool,
     },
     Note {
         index: usize,
@@ -447,6 +451,7 @@ pub(super) enum TranscriptRow {
         index: usize,
         text: String,
         state: Entity<TextViewState>,
+        can_retry: bool,
     },
     Thinking {
         index: usize,
@@ -500,6 +505,11 @@ impl Desk {
             .retain(|idx, _| matches!(self.lines.get(*idx), Some(Entry::Reply(_))));
 
         let waiting = self.thinking();
+        let thread_can_retry = !self.is_current_busy()
+            && matches!(
+                self.thread.target,
+                Some(TurnSource::Chief { .. } | TurnSource::Bot { .. })
+            );
         let active_run_received_chunk = self
             .thread
             .target
@@ -522,10 +532,12 @@ impl Desk {
             match block {
                 Block::Line(index) => match self.lines.get(index) {
                     Some(Entry::User(text)) => {
-                        sigs.push(row_signature(&("user", index, text)));
+                        let can_retry = thread_can_retry;
+                        sigs.push(row_signature(&("user", index, text, can_retry)));
                         rows.push(TranscriptRow::User {
                             index,
                             text: text.clone(),
+                            can_retry,
                         });
                     }
                     Some(Entry::Note(text)) => {
@@ -570,11 +582,14 @@ impl Desk {
                                 entity
                             }
                         };
-                        sigs.push(row_signature(&("reply", index, source)));
+                        let can_retry =
+                            thread_can_retry && retry_target(&self.lines, index).is_some();
+                        sigs.push(row_signature(&("reply", index, source, can_retry)));
                         rows.push(TranscriptRow::Reply {
                             index,
                             text: source.clone(),
                             state,
+                            can_retry,
                         });
                     }
                     Some(Entry::Tool(_)) | None => {}
@@ -736,7 +751,11 @@ pub(super) fn render_transcript_row(
     cx: &App,
 ) -> AnyElement {
     match row {
-        TranscriptRow::User { index, text } => Message::new()
+        TranscriptRow::User {
+            index,
+            text,
+            can_retry,
+        } => Message::new()
             .id(("msg-user", *index))
             .role(Role::ListItem)
             .alignment(MessageAlignment::End)
@@ -751,10 +770,22 @@ pub(super) fn render_transcript_row(
                                     .selectable(true),
                             ),
                     )
-                    .child(message_copy(("copy-user", *index), text)),
+                    .child(message_actions(
+                        ("copy-user", *index),
+                        ("retry-user", *index),
+                        text,
+                        *index,
+                        *can_retry,
+                        desk,
+                    )),
             )
             .into_any_element(),
-        TranscriptRow::Reply { index, text, state } => Message::new()
+        TranscriptRow::Reply {
+            index,
+            text,
+            state,
+            can_retry,
+        } => Message::new()
             .id(("msg-reply", *index))
             .role(Role::ListItem)
             .alignment(MessageAlignment::Start)
@@ -780,7 +811,14 @@ pub(super) fn render_transcript_row(
                                     }),
                             ),
                     )
-                    .child(message_copy(("copy-reply", *index), text)),
+                    .child(message_actions(
+                        ("copy-reply", *index),
+                        ("retry-reply", *index),
+                        text,
+                        *index,
+                        *can_retry,
+                        desk,
+                    )),
             )
             .into_any_element(),
         TranscriptRow::Note { index, text } => Marker::new()
@@ -1242,6 +1280,19 @@ fn render_tool_card(
     let desk_handle = desk.clone();
     let input = visible_tool_line(&card.input);
     let output = visible_tool_line(&card.output);
+    if active {
+        if card.title == "research" {
+            let lines = tool_body_lines(&card.input);
+            if !lines.is_empty() {
+                return live_research_card(card, &lines, cx);
+            }
+        } else {
+            let lines = live_feed_lines(&card.input);
+            if !lines.is_empty() {
+                return live_tool_card(card, &lines, cx);
+            }
+        }
+    }
     if input.is_empty() && output.is_empty() {
         let mut column = v_flex().w_full().min_w_0().max_w_full().child(
             h_flex()
@@ -1307,11 +1358,31 @@ fn render_tool_card(
         .child(div().flex_1().min_w_0().truncate().child(label));
 
     let mut body = v_flex().w_full().min_w_0().max_w_full().gap_2();
-    if !input.is_empty() {
-        body = body.child(tool_section(&card.id, "input", "Input", &input, cx));
+    let input_body = tool_body_text(&card.input);
+    if !input_body.is_empty() {
+        let input_label = if card.title == "research" {
+            "Activity"
+        } else {
+            "Input"
+        };
+        body = body.child(tool_section(
+            &card.id,
+            "input",
+            input_label,
+            &input_body,
+            card.title == "research",
+            cx,
+        ));
     }
     if !output.is_empty() {
-        body = body.child(tool_section(&card.id, "output", "Output", &output, cx));
+        body = body.child(tool_section(
+            &card.id,
+            "output",
+            "Output",
+            &output,
+            false,
+            cx,
+        ));
     }
 
     let mut shell = Collapsible::new()
@@ -1403,16 +1474,54 @@ fn diff_line_color(line: &str, cx: &App) -> gpui::Hsla {
     }
 }
 
+const LIVE_FEED_LINES: usize = 12;
+
+fn live_tool_card(card: &ToolCard, lines: &[String], cx: &App) -> AnyElement {
+    let mut column = v_flex().w_full().min_w_0().max_w_full().gap_1().child(
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .max_w_full()
+            .py_0p5()
+            .gap_1p5()
+            .items_center()
+            .text_sm()
+            .text_color(cx.theme().foreground)
+            .child(Spinner::new().xsmall().color(cx.theme().ring))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(card.title.clone()),
+            ),
+    );
+    column = column.child(
+        div()
+            .w_full()
+            .min_w_0()
+            .pl_4()
+            .child(tool_text_block(&lines.join("\n"), cx)),
+    );
+    column.into_any_element()
+}
+
 fn tool_card_label(card: &ToolCard, open: bool) -> String {
     if open {
         return card.title.clone();
     }
-    let preview_source = if card.output.is_empty() {
-        card.input.as_str()
-    } else {
-        card.output.as_str()
-    };
-    let preview = visible_tool_line(preview_source);
+    if card.title == "research" {
+        let lines = tool_body_lines(&card.input);
+        let summary = ResearchSummary::from_lines(&lines);
+        let detail = summary.counts_label();
+        if !detail.is_empty() {
+            return format!("{}  {detail}", card.title);
+        }
+        if let Some(phase) = summary.phase {
+            return format!("{}  {phase}", card.title);
+        }
+    }
+    let preview = label_preview(card);
     if preview.is_empty() || preview == card.title {
         card.title.clone()
     } else {
@@ -1420,11 +1529,45 @@ fn tool_card_label(card: &ToolCard, open: bool) -> String {
     }
 }
 
+fn label_preview(card: &ToolCard) -> String {
+    let output = visible_tool_line(&card.output);
+    if !card.output.is_empty() && !output.is_empty() {
+        return output;
+    }
+    if card.output.is_empty() {
+        return visible_tool_line(&card.input);
+    }
+    tool_body_lines(&card.input)
+        .last()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn live_feed_lines(text: &str) -> Vec<String> {
+    let lines = tool_body_lines(text);
+    let skip = lines.len().saturating_sub(LIVE_FEED_LINES);
+    lines.into_iter().skip(skip).collect()
+}
+
+pub(super) fn tool_body_lines(text: &str) -> Vec<String> {
+    strip_code_groups(text)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub(super) fn tool_body_text(text: &str) -> String {
+    tool_body_lines(text).join("\n")
+}
+
 pub(super) fn tool_section(
     card_id: &str,
     kind: &str,
     label: &str,
     text: &str,
+    structured: bool,
     cx: &App,
 ) -> AnyElement {
     let lines = tool_text_lines(text);
@@ -1441,18 +1584,21 @@ pub(super) fn tool_section(
         .bg(cx.theme().secondary)
         .text_color(cx.theme().foreground)
         .text_xs();
-    for (index, line) in lines.iter().enumerate() {
-        body = body.child(
-            div()
-                .id(SharedString::from(format!(
-                    "tool-{kind}-line-{card_id}-{index}"
-                )))
-                .w_full()
-                .min_w_0()
-                .max_w_full()
-                .truncate()
-                .child(line.clone()),
-        );
+    if structured {
+        body = body.child(research_activity_view(&format!("{card_id}-{kind}"), &lines, cx));
+    } else {
+        for (index, line) in lines.iter().enumerate() {
+            body = body.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "tool-{kind}-line-{card_id}-{index}"
+                    )))
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .child(activity_line(line, cx.theme().foreground)),
+            );
+        }
     }
     let copy_value: SharedString = text.to_string().into();
     v_flex()
@@ -1482,10 +1628,45 @@ pub(super) fn tool_section(
         .into_any_element()
 }
 
+fn message_actions(
+    copy_id: impl Into<gpui::ElementId>,
+    retry_id: impl Into<gpui::ElementId>,
+    text: &str,
+    index: usize,
+    can_retry: bool,
+    desk: &Entity<Desk>,
+) -> impl gpui::IntoElement {
+    h_flex()
+        .gap_1()
+        .items_center()
+        .child(message_copy(copy_id, text))
+        .when(can_retry, |row| {
+            row.child(message_retry(retry_id, index, desk))
+        })
+}
+
 fn message_copy(id: impl Into<gpui::ElementId>, text: &str) -> impl gpui::IntoElement {
     Clipboard::new(id)
         .value(SharedString::from(text.to_string()))
         .tooltip("Copy message")
+}
+
+fn message_retry(
+    id: impl Into<gpui::ElementId>,
+    index: usize,
+    desk: &Entity<Desk>,
+) -> impl gpui::IntoElement {
+    let desk_handle = desk.clone();
+    icon_button(id)
+        .icon(IconName::RotateCw)
+        .ghost()
+        .xsmall()
+        .tooltip("Retry from here")
+        .accessibility_label("Retry from here")
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            desk_handle.update(cx, |desk, cx| desk.retry_from(index, cx));
+        })
 }
 
 /// Plain text as HTML so a user message stays literal and selectable.
@@ -1525,18 +1706,503 @@ fn push_html_text(out: &mut String, text: &str) {
 fn tool_text_block(text: &str, cx: &App) -> AnyElement {
     let mut block = v_flex().w_full().min_w_0().max_w_full();
     for line in tool_text_lines(text) {
-        block = block.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .max_w_full()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .truncate()
-                .child(line),
-        );
+        block = block.child(activity_line(&line, cx.theme().muted_foreground));
     }
     block.into_any_element()
+}
+
+const FEED_PHASES: &[&str] = &[
+    "Planning",
+    "Gathering",
+    "Context",
+    "Searching",
+    "Reading",
+    "Writing",
+];
+
+const LIVE_QUERY_CAP: usize = 4;
+const LIVE_READ_CAP: usize = 6;
+const LIVE_DOMAIN_CAP: usize = 8;
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResearchSource {
+    host: String,
+    url: String,
+    title: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ResearchSummary {
+    phase: Option<&'static str>,
+    latest_note: Option<(&'static str, String)>,
+    notes: Vec<(&'static str, String)>,
+    queries: Vec<String>,
+    reads: Vec<String>,
+    sources: Vec<ResearchSource>,
+    domains: Vec<String>,
+    empty_searches: usize,
+}
+
+impl ResearchSummary {
+    fn from_lines(lines: &[String]) -> Self {
+        let mut summary = Self::default();
+        for line in lines {
+            if let Some((label, body)) = phase_parts(line) {
+                summary.phase = Some(label);
+                let note = clean_phase_note(body);
+                if !note.is_empty() {
+                    let same_as_last = summary
+                        .notes
+                        .last()
+                        .is_some_and(|(_, prev)| prev == &note);
+                    if !same_as_last {
+                        summary.notes.push((label, note.clone()));
+                    }
+                    summary.latest_note = Some((label, note));
+                }
+                continue;
+            }
+            if let Some(body) = line.strip_prefix("search  ") {
+                let query = body.trim();
+                if !query.is_empty() && !summary.queries.iter().any(|item| item == query) {
+                    summary.queries.push(query.to_string());
+                }
+                continue;
+            }
+            if let Some(body) = line.strip_prefix("read  ") {
+                let page = compact_url_label(body.trim());
+                if !page.is_empty() && !summary.reads.iter().any(|item| item == &page) {
+                    summary.reads.push(page);
+                }
+                continue;
+            }
+            if line == "no sources" {
+                summary.empty_searches += 1;
+                continue;
+            }
+            if let Some((url, title)) = page_parts(line) {
+                let host = source_host(&url);
+                if !host.is_empty() && !summary.domains.iter().any(|item| item == &host) {
+                    summary.domains.push(host.clone());
+                }
+                if !summary.sources.iter().any(|item| item.url == url) {
+                    summary.sources.push(ResearchSource { host, url, title });
+                }
+            }
+        }
+        summary
+    }
+
+    fn counts_label(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.queries.is_empty() {
+            parts.push(plural(self.queries.len(), "search", "searches"));
+        }
+        if !self.reads.is_empty() {
+            parts.push(plural(self.reads.len(), "page read", "pages read"));
+        }
+        if !self.sources.is_empty() {
+            parts.push(plural(self.sources.len(), "source", "sources"));
+        }
+        parts.join(" · ")
+    }
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{count} {many}")
+    }
+}
+
+fn phase_parts(line: &str) -> Option<(&'static str, &str)> {
+    for name in FEED_PHASES {
+        let Some(rest) = line.strip_prefix(name) else {
+            continue;
+        };
+        if rest.is_empty() {
+            return Some((*name, ""));
+        }
+        if let Some(body) = rest.strip_prefix("  ") {
+            return Some((*name, body.trim()));
+        }
+    }
+    None
+}
+
+fn is_gate_token(text: &str) -> bool {
+    let text = text.trim();
+    matches!(
+        text,
+        "Approve the spec." | "Approve the plan." | "Approve the spec and the plan."
+    ) || (text.starts_with("Need: ") && !text.contains('\n'))
+}
+
+/// Restore Markdown line breaks for a phase note.
+///
+/// Old transcripts bundled earlier phases under `## Phase` headings; keep only the newest
+/// non-gate section so the card does not repeat earlier steps.
+fn clean_phase_note(text: &str) -> String {
+    let mut source = text.replace('\u{2028}', "\n");
+    if !source.contains('\n') && source.contains(" ## ") {
+        source = source.replace(" ## ", "\n\n## ");
+        source = source.replace(" - ", "\n- ");
+    }
+    let sections = phase_sections(&source);
+    for (_, body) in sections.into_iter().rev() {
+        let body = body.trim();
+        if !body.is_empty() && !is_gate_token(body) {
+            return body.to_string();
+        }
+    }
+    let fallback = strip_phase_heading(&source);
+    if is_gate_token(&fallback) {
+        String::new()
+    } else {
+        fallback
+    }
+}
+
+fn strip_phase_heading(text: &str) -> String {
+    let mut rest = text.trim();
+    if rest.starts_with('#') {
+        rest = rest.trim_start_matches('#').trim();
+    }
+    for name in FEED_PHASES {
+        if let Some(after) = rest.strip_prefix(name) {
+            let after = after.trim();
+            if !after.is_empty() {
+                return after.to_string();
+            }
+        }
+    }
+    rest.to_string()
+}
+
+fn page_parts(line: &str) -> Option<(String, String)> {
+    let (url, title) = line.split_once("  ")?;
+    if url.contains(' ') || !url.contains('.') {
+        return None;
+    }
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    Some((url.to_string(), title.to_string()))
+}
+
+fn source_host(url: &str) -> String {
+    let raw = url.trim().split('/').next().unwrap_or("");
+    raw.strip_prefix("www.").unwrap_or(raw).to_string()
+}
+
+fn compact_url_label(url: &str) -> String {
+    let trimmed = url.trim();
+    let clean = trimmed.strip_prefix("www.").unwrap_or(trimmed);
+    clip_visible(clean, 36)
+}
+
+/// Split bundled `## Phase` history into individual phase sections.
+fn phase_sections(text: &str) -> Vec<(&'static str, String)> {
+    let mut sections = Vec::new();
+    let mut label = "";
+    let mut body = String::new();
+    for line in text.split_inclusive('\n') {
+        if let Some((name, rest)) = phase_heading_line(line) {
+            if !label.is_empty() || !body.trim().is_empty() {
+                sections.push((label, std::mem::take(&mut body)));
+            }
+            label = name;
+            if !rest.is_empty() {
+                body.push_str(&rest);
+                body.push('\n');
+            }
+            continue;
+        }
+        body.push_str(line);
+    }
+    if !label.is_empty() || !body.trim().is_empty() {
+        sections.push((label, body));
+    }
+    sections
+}
+
+fn phase_heading_line(line: &str) -> Option<(&'static str, String)> {
+    let rest = line.trim().strip_prefix("## ")?;
+    for name in FEED_PHASES {
+        if let Some(after) = rest.strip_prefix(name)
+            && (after.is_empty() || after.starts_with(' '))
+        {
+            return Some((*name, after.trim().to_string()));
+        }
+    }
+    None
+}
+
+fn live_research_card(card: &ToolCard, lines: &[String], cx: &App) -> AnyElement {
+    let summary = ResearchSummary::from_lines(lines);
+    let title = match summary.phase {
+        Some(phase) => format!("Research · {phase}"),
+        None => "Research".to_string(),
+    };
+    let counts = summary.counts_label();
+
+    let mut header = h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .child(Spinner::new().xsmall().color(cx.theme().ring))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .text_color(cx.theme().foreground)
+                .child(title),
+        );
+    if !counts.is_empty() {
+        header = header.child(
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(counts),
+        );
+    }
+
+    let mut shell = v_flex()
+        .w_full()
+        .min_w_0()
+        .max_w_full()
+        .p_3()
+        .gap_2()
+        .rounded(cx.theme().radius_lg)
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().background)
+        .child(header);
+
+    if let Some((_, note)) = &summary.latest_note {
+        shell = shell.child(
+            div()
+                .id(SharedString::from(format!("research-note-{}", card.id)))
+                .w_full()
+                .min_w_0()
+                .max_h(px(160.))
+                .overflow_scroll()
+                .child(feed_markdown(&card.id, 0, 0, note, cx)),
+        );
+    }
+
+    if !summary.queries.is_empty() {
+        shell = shell.child(research_queries_group(&summary.queries, Some(LIVE_QUERY_CAP), cx));
+    }
+
+    if !summary.reads.is_empty() {
+        shell = shell.child(research_pill_group(
+            "Reading",
+            &summary.reads,
+            Some(LIVE_READ_CAP),
+            cx,
+        ));
+    }
+
+    if !summary.domains.is_empty() {
+        shell = shell.child(research_pill_group(
+            "Sources",
+            &summary.domains,
+            Some(LIVE_DOMAIN_CAP),
+            cx,
+        ));
+    } else if summary.empty_searches > 0 && !summary.queries.is_empty() {
+        shell = shell.child(feed_label("No sources yet", cx));
+    }
+
+    shell.into_any_element()
+}
+
+fn research_activity_view(feed_id: &str, lines: &[String], cx: &App) -> AnyElement {
+    let summary = ResearchSummary::from_lines(lines);
+    let mut block = v_flex().w_full().min_w_0().max_w_full().gap_2();
+
+    if !summary.queries.is_empty() {
+        block = block.child(research_queries_group(&summary.queries, None, cx));
+    }
+
+    if !summary.reads.is_empty() {
+        block = block.child(research_pill_group("Reading", &summary.reads, None, cx));
+    }
+
+    if !summary.sources.is_empty() {
+        let mut list = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .child(feed_label(&format!("Sources ({})", summary.sources.len()), cx));
+        for source in &summary.sources {
+            list = list.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(source.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(source.host.clone()),
+                    ),
+            );
+        }
+        block = block.child(list);
+    }
+
+    for (index, (label, note)) in summary.notes.iter().enumerate() {
+        block = block.child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .child(feed_label(label, cx))
+                .child(feed_markdown(feed_id, index, 0, note, cx)),
+        );
+    }
+
+    block.into_any_element()
+}
+
+fn research_queries_group(queries: &[String], limit: Option<usize>, cx: &App) -> AnyElement {
+    let total = queries.len();
+    let skip = limit.map_or(0, |cap| total.saturating_sub(cap));
+    let mut group = v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .child(feed_label("Searches", cx));
+
+    for query in queries.iter().skip(skip) {
+        group = group.child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_1()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().secondary)
+                .child(
+                    Icon::new(IconName::Search)
+                        .xsmall()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .child(query.clone()),
+                ),
+        );
+    }
+
+    if skip > 0 {
+        group = group.child(feed_label(&format!("+{skip} earlier"), cx));
+    }
+
+    group.into_any_element()
+}
+
+fn research_pill_group(
+    label: &str,
+    items: &[String],
+    limit: Option<usize>,
+    cx: &App,
+) -> AnyElement {
+    let cap = limit.unwrap_or(items.len());
+    let mut pills = h_flex().w_full().min_w_0().flex_wrap().gap_1p5();
+    for item in items.iter().take(cap) {
+        pills = pills.child(Tag::secondary().xsmall().child(item.clone()));
+    }
+    let extra = items.len().saturating_sub(cap);
+    if extra > 0 {
+        pills = pills.child(Tag::secondary().xsmall().child(format!("+{extra} more")));
+    }
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .child(feed_label(label, cx))
+        .child(pills)
+        .into_any_element()
+}
+
+fn feed_label(label: &str, cx: &App) -> AnyElement {
+    div()
+        .w_full()
+        .text_xs()
+        .line_height(px(16.))
+        .text_color(cx.theme().muted_foreground)
+        .child(label.to_string())
+        .into_any_element()
+}
+
+fn feed_markdown(feed_id: &str, index: usize, part: usize, markdown: &str, cx: &App) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .text_xs()
+        .text_color(cx.theme().foreground)
+        .child(
+            TextView::markdown(
+                SharedString::from(format!("{feed_id}-{index}-{part}")),
+                markdown,
+            )
+            .selectable(true)
+            .text_xs()
+            .text_color(cx.theme().foreground)
+            .style(TextViewStyle::default().paragraph_gap(gpui::rems(0.35)))
+            .link(|link, _| safe_text_view_link(link))
+            .on_link_click(|url, _, _, cx| {
+                if let Some(clean) = safe_browser_url(url.as_ref()) {
+                    cx.open_url(&clean);
+                }
+            }),
+        )
+        .into_any_element()
+}
+
+/// One feed line. The text wraps so a long message stays visible.
+///
+/// The row does not shrink. A fixed height clips the extra lines.
+fn activity_line(line: &str, color: gpui::Hsla) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .max_w_full()
+        .min_h(px(20.))
+        .line_height(px(20.))
+        .flex_shrink_0()
+        .whitespace_normal()
+        .text_xs()
+        .text_color(color)
+        .child(line.to_string())
+        .into_any_element()
 }
 
 /// One layout line per source line.
@@ -1610,9 +2276,10 @@ mod tests {
 
     use super::{
         Block, Entry, ToolCard, ToolFace, agent_rows, append_reply, append_thinking,
-        awaiting_model, clip_preview, describe, has_conversation, memory_mark, plain_message_html,
-        plain_tool, safe_text_view_link, sub_agent_card, tool_card_label, tool_text_lines,
-        transcript_blocks, visible_tool_line,
+        awaiting_model, clip_preview, describe, has_conversation, live_feed_lines, memory_mark,
+        ResearchSummary, clean_phase_note, plain_message_html, plain_tool, safe_text_view_link,
+        sub_agent_card, tool_body_lines, tool_card_label, tool_text_lines, transcript_blocks,
+        visible_tool_line,
     };
 
     #[test]
@@ -1641,6 +2308,74 @@ mod tests {
         };
         let closed = tool_card_label(&prose, false);
         assert!(closed.contains("three hearts"), "{closed}");
+    }
+
+    #[test]
+    fn a_research_summary_groups_queries_domains_and_skips_gate_tokens() {
+        let lines = vec![
+            "Planning  Find facts about Fresno.".to_string(),
+            "Gathering  Approve the spec.".to_string(),
+            "Context  Need: out_of_scope.".to_string(),
+            format!(
+                "Searching  ## Planning{b}Search city.{b}{b}## Context{b}- Official site.",
+                b = '\u{2028}'
+            ),
+            "search  Fresno California official city".to_string(),
+            "search  Fresno California official city".to_string(),
+            "www.visitfresnocounty.org/things-to-do  Visit Fresno County".to_string(),
+            "www.visitfresnocounty.org/about  About Fresno County".to_string(),
+            "en.wikipedia.org/wiki/Fresno,_California  Fresno".to_string(),
+            "read  www.fresno.gov/community".to_string(),
+        ];
+        let summary = ResearchSummary::from_lines(&lines);
+        assert_eq!(summary.phase, Some("Searching"));
+        assert_eq!(
+            summary.latest_note,
+            Some(("Searching", "- Official site.".to_string()))
+        );
+        assert_eq!(summary.notes.len(), 2);
+        assert_eq!(summary.queries, vec!["Fresno California official city"]);
+        assert_eq!(summary.reads, vec!["fresno.gov/community"]);
+        assert_eq!(summary.domains, vec!["visitfresnocounty.org", "en.wikipedia.org"]);
+        assert_eq!(summary.sources.len(), 3);
+        assert_eq!(summary.counts_label(), "1 search · 1 page read · 3 sources");
+        assert_eq!(clean_phase_note("Approve the plan."), "");
+        assert_eq!(
+            clean_phase_note("## Overview\nFresno is in California."),
+            "## Overview\nFresno is in California."
+        );
+    }
+
+    #[test]
+    fn a_research_card_keeps_the_summary_when_the_report_is_json() {
+        let card = ToolCard {
+            id: "call-1".to_string(),
+            title: "research".to_string(),
+            input: "Searching\nsearch  harness engineering\narxiv.org/abs/1  Paper".to_string(),
+            output: r#"{"report":"long"}"#.to_string(),
+            changes: Vec::new(),
+        };
+        assert_eq!(
+            tool_card_label(&card, false),
+            "research  1 search · 1 source"
+        );
+        assert_eq!(tool_body_lines(&card.input).len(), 3);
+    }
+
+    #[test]
+    fn a_live_feed_shows_the_latest_lines_and_hides_json() {
+        let mut input = String::new();
+        for index in 0..20 {
+            if index > 0 {
+                input.push('\n');
+            }
+            input.push_str(&format!("search  term {index}"));
+        }
+        let lines = live_feed_lines(&input);
+        assert_eq!(lines.len(), 12);
+        assert_eq!(lines[0], "search  term 8");
+        assert_eq!(lines[11], "search  term 19");
+        assert!(live_feed_lines(r#"{"query":"harness engineering"}"#).is_empty());
     }
 
     #[test]
@@ -2141,6 +2876,7 @@ mod tests {
                     index: 0,
                     text: String::new(),
                     state: self.state.clone(),
+                    can_retry: false,
                 };
                 div()
                     .w(px(THREAD_COLUMN_WIDTH))
@@ -2205,5 +2941,126 @@ mod tests {
             return Err(label);
         }
         Ok(())
+    }
+
+    #[gpui_kit::test]
+    fn retry_from_drops_tail_and_emits_resume_user_only_on_chief_or_bot(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use gpui_kit::{AppContext as _, Entity};
+        use mancer_protocol::TurnSource;
+
+        use super::{Entry, TranscriptRow};
+        use crate::desk::dock::{DeskGlobal, MancerWorkspace, register_all_panels};
+        use crate::session::{Command, Link};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_mancer_theme(cx);
+            register_all_panels(cx);
+        });
+
+        let (link, rx) = Link::pair();
+        let desk_holder: std::rc::Rc<std::cell::RefCell<Option<Entity<crate::desk::Desk>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let desk_slot = desk_holder.clone();
+        let link_cell = std::rc::Rc::new(std::cell::RefCell::new(Some(link)));
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let link = link_cell
+                .borrow_mut()
+                .take()
+                .unwrap_or_else(|| Link::pair().0);
+            let desk = cx.new(|cx| crate::desk::Desk::build_for_window(link, window, cx));
+            cx.set_global(DeskGlobal(desk.clone()));
+            let workspace =
+                cx.new(|cx| MancerWorkspace::new_with_layout(desk.clone(), false, window, cx));
+            *desk_slot.borrow_mut() = Some(desk);
+            Root::new(workspace, window, cx)
+        });
+        cx.run_until_parked();
+
+        let Some(desk) = desk_holder.borrow_mut().take() else {
+            panic!("desk was initialized");
+        };
+
+        // Agent threads hide retry and ignore retry_from.
+        cx.update(|_, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.thread.target = Some(TurnSource::Agent {
+                    agent: "harn".to_string(),
+                    thread_id: "t-1".to_string(),
+                });
+                desk.lines = vec![
+                    Entry::User("first".to_string()),
+                    Entry::Reply("answer".to_string()),
+                ];
+                let rows = desk.sync_transcript_states(cx);
+                assert!(matches!(
+                    rows[0],
+                    TranscriptRow::User {
+                        can_retry: false,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    rows[1],
+                    TranscriptRow::Reply {
+                        can_retry: false,
+                        ..
+                    }
+                ));
+                desk.retry_from(0, cx);
+                assert_eq!(desk.lines.len(), 2);
+            });
+        });
+        assert!(rx.try_recv().is_err());
+
+        // Chief threads expose retry, drop the tail, keep one user row, and send resume_user.
+        cx.update(|_, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.thread.target = Some(TurnSource::Chief {
+                    thread_id: "main".to_string(),
+                });
+                desk.lines = vec![
+                    Entry::User("first ask".to_string()),
+                    Entry::Note("missing API key".into()),
+                    Entry::User("try again".to_string()),
+                    Entry::Reply("What would you like me to try again?".to_string()),
+                ];
+                let rows = desk.sync_transcript_states(cx);
+                assert!(matches!(
+                    rows[0],
+                    TranscriptRow::User {
+                        can_retry: true,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    rows[3],
+                    TranscriptRow::Reply {
+                        can_retry: true,
+                        ..
+                    }
+                ));
+
+                desk.retry_from(0, cx);
+                assert_eq!(desk.lines.len(), 1);
+                assert!(matches!(&desk.lines[0], Entry::User(text) if text == "first ask"));
+            });
+        });
+
+        let cmd = match rx.try_recv() {
+            Ok(cmd) => cmd,
+            Err(err) => panic!("retry emitted Command::Prompt: {err}"),
+        };
+        assert!(matches!(
+            cmd,
+            Command::Prompt {
+                target: TurnSource::Chief { thread_id },
+                text,
+                resume_user: Some(0),
+            } if thread_id == "main" && text == "first ask"
+        ));
     }
 }

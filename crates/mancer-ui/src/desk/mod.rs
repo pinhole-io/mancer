@@ -462,7 +462,7 @@ pub(super) struct Desk {
 
 impl EventEmitter<DeskEvent> for Desk {}
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [Code, FileDiff, GitBranch, Pencil]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Clock, Code, FileDiff, GitBranch, Pencil]);
 
 struct MancerAssets;
 

@@ -3,11 +3,20 @@
 //! WPE exports an EGL image. This module binds that image and swaps it onto a
 //! `wl_egl_window` for GPUI's subsurface. The pixels are not copied into an `img`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::future::Future;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::ptr;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
+use std::task::{Context as TaskContext, Poll, Waker};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const EGL_NONE: i32 = 0x3038;
 const EGL_WINDOW_BIT: i32 = 0x0004;
@@ -21,6 +30,7 @@ const EGL_SURFACE_TYPE: i32 = 0x3033;
 const EGL_OPENGL_ES_API: u32 = 0x30A0;
 const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098;
 const EGL_PLATFORM_WAYLAND_KHR: u32 = 0x31D8;
+const EGL_DRAW: i32 = 0x3059;
 
 const GL_FLOAT: u32 = 0x1406;
 const GL_TEXTURE_2D: u32 = 0x0DE1;
@@ -41,10 +51,17 @@ const GL_LINK_STATUS: u32 = 0x8B82;
 
 const POINTER_MOTION: u32 = 1;
 const POINTER_BUTTON: u32 = 2;
-const AXIS_MOTION: u32 = 1;
+const AXIS_MOTION_SMOOTH: u32 = 2;
+const AXIS_MASK_2D: u32 = 1 << 16;
 const ACTIVITY_VISIBLE: u32 = 1 << 0;
 const ACTIVITY_FOCUSED: u32 = 1 << 1;
 const ACTIVITY_IN_WINDOW: u32 = 1 << 2;
+const G_SIGNAL_MATCH_DATA: u32 = 1 << 4;
+const WEBKIT_LOAD_COMMITTED: i32 = 2;
+const WEBKIT_LOAD_FINISHED: i32 = 3;
+const MAX_GLIB_TURNS: usize = 32;
+const MAX_POST_PRESENT_TURNS: usize = 8;
+const DEFAULT_REFRESH_MHZ: u32 = 60_000;
 
 const VERTEX_SHADER: &CStr = c"precision highp float; attribute vec2 a_pos; attribute vec2 a_uv; varying vec2 v_uv; void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }";
 const FRAGMENT_SHADER: &CStr = c"precision highp float; varying vec2 v_uv; uniform sampler2D u_tex; void main() { gl_FragColor = texture2D(u_tex, v_uv); }";
@@ -55,7 +72,10 @@ const QUAD: [f32; 16] = [
 ];
 
 /// Reports the CSS cursor under the pointer. This WebKit build drops that event.
-const CURSOR_SCRIPT: &CStr = c"(function(){var last='';function send(name){if(!name||name===last)return;last=name;try{window.webkit.messageHandlers.mancer_cursor.postMessage(name);}catch(e){}}function nameOf(event){var path=event.composedPath?event.composedPath():[];var el=path.length?path[0]:event.target;while(el&&el.nodeType===1){var view=el.ownerDocument&&el.ownerDocument.defaultView;if(!view)break;var cursor=view.getComputedStyle(el).cursor||'auto';if(cursor!=='auto'){var cut=cursor.indexOf(',');return (cut<0?cursor:cursor.slice(0,cut)).trim();}var root=el.getRootNode&&el.getRootNode();el=el.parentElement||(root&&root.host)||null;}return 'default';}function onEvent(event){send(nameOf(event));}addEventListener('mousemove',onEvent,true);addEventListener('mouseover',onEvent,true);}());";
+///
+/// Uses passive listeners and `requestAnimationFrame` coalescing so rapid
+/// pointer moves do not force synchronous style recalculation per event.
+const CURSOR_SCRIPT: &CStr = c"(function(){var last='';var target=null;var scheduled=false;function send(name){if(!name||name===last)return;last=name;try{window.webkit.messageHandlers.mancer_cursor.postMessage(name);}catch(e){}}function isTextInput(el){if(el.tagName==='TEXTAREA'||el.isContentEditable)return true;if(el.tagName!=='INPUT')return false;var t=(el.type||'text').toLowerCase();return t==='text'||t==='search'||t==='url'||t==='email'||t==='password'||t==='tel'||t==='number';}function resolve(event){var el=event.target;if(el&&el.shadowRoot&&event.composedPath){var path=event.composedPath();if(path.length)el=path[0];}while(el&&el.nodeType!==1)el=el.parentElement;return el;}function flush(){scheduled=false;var el=target;if(!el||!el.isConnected)return;var view=el.ownerDocument&&el.ownerDocument.defaultView;if(!view)return;var cursor=view.getComputedStyle(el).cursor||'auto';if(cursor==='auto'){send(isTextInput(el)?'text':'default');return;}var cut=cursor.indexOf(',');send((cut<0?cursor:cursor.slice(0,cut)).trim());}function onEvent(event){target=resolve(event);if(!scheduled){scheduled=true;requestAnimationFrame(flush);}}var opts={capture:true,passive:true};addEventListener('mousemove',onEvent,opts);addEventListener('mouseover',onEvent,opts);}());";
 
 /// The cursor the page wants. The desk maps this onto its own pointer.
 #[repr(u8)]
@@ -123,6 +143,336 @@ struct AxisEvent {
     modifiers: u32,
 }
 
+#[repr(C)]
+struct Axis2dEvent {
+    base: AxisEvent,
+    x_axis: f64,
+    y_axis: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GPollFD {
+    fd: i32,
+    events: u16,
+    revents: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PollArm {
+    Wait,
+    Yield,
+}
+
+#[derive(Default)]
+struct WakeState {
+    ready: bool,
+    waker: Option<Waker>,
+}
+
+/// Coalesces watcher-thread and input wakeups for one foreground driver task.
+#[derive(Clone, Default)]
+pub(super) struct WakeSignal(Arc<Mutex<WakeState>>);
+
+impl WakeSignal {
+    pub(super) fn wake(&self) {
+        let waker = {
+            let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+            state.ready = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    pub(super) fn wait(&self) -> WakeFuture {
+        WakeFuture {
+            signal: self.clone(),
+        }
+    }
+}
+
+pub(super) struct WakeFuture {
+    signal: WakeSignal,
+}
+
+impl Future for WakeFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        let mut state = self.signal.0.lock().unwrap_or_else(|err| err.into_inner());
+        if state.ready {
+            state.ready = false;
+            state.waker = None;
+            Poll::Ready(())
+        } else {
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+enum PollRequest {
+    Idle,
+    Poll { fds: Vec<GPollFD>, timeout_ms: i32 },
+    Polling,
+    Done { fds: Vec<GPollFD> },
+    Shutdown,
+}
+
+struct GlibPoller {
+    ctx: *mut c_void,
+    open_prepare: Option<i32>,
+    fd_buf: Vec<GPollFD>,
+    wake: WakeSignal,
+    shared: Arc<(Mutex<PollRequest>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl GlibPoller {
+    fn new() -> Result<Self, String> {
+        let ctx = unsafe {
+            // SAFETY: returns GLib's global default context, which is always valid.
+            g_main_context_default()
+        };
+        if ctx.is_null() {
+            return Err("The page surface failed to start.".into());
+        }
+        let wake = WakeSignal::default();
+        let shared = Arc::new((Mutex::new(PollRequest::Idle), Condvar::new()));
+        let worker_wake = wake.clone();
+        let worker_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("mancer-wpe-poll".into())
+            .spawn(move || poll_worker(worker_shared, worker_wake))
+            .map_err(|_| "The page surface failed to start.".to_string())?;
+        Ok(Self {
+            ctx,
+            open_prepare: None,
+            fd_buf: Vec::with_capacity(16),
+            wake,
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    fn wake_signal(&self) -> WakeSignal {
+        self.wake.clone()
+    }
+
+    fn finish_prepared(&mut self, dispatch: bool) {
+        let Some(max_priority) = self.open_prepare.take() else {
+            return;
+        };
+        let (lock, condvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        if matches!(*guard, PollRequest::Poll { .. } | PollRequest::Polling) {
+            unsafe {
+                // SAFETY: `ctx` is the default GMainContext; wakeup is thread-safe
+                // and unblocks `g_poll` via GLib's internal wakeup fd.
+                g_main_context_wakeup(self.ctx);
+            }
+        }
+        while matches!(*guard, PollRequest::Poll { .. } | PollRequest::Polling) {
+            guard = condvar.wait(guard).unwrap_or_else(|err| err.into_inner());
+        }
+        let state = std::mem::replace(&mut *guard, PollRequest::Idle);
+        drop(guard);
+        if let PollRequest::Done { fds } = state {
+            self.fd_buf = fds;
+        }
+        unsafe {
+            // SAFETY: this thread acquired `ctx` when `open_prepare` was set.
+            let ready = g_main_context_check(
+                self.ctx,
+                max_priority,
+                self.fd_buf.as_ptr(),
+                self.fd_buf.len() as i32,
+            ) != 0;
+            if dispatch && ready {
+                g_main_context_dispatch(self.ctx);
+            }
+            g_main_context_release(self.ctx);
+        }
+    }
+
+    fn arm_next(&mut self, has_pending: bool) -> PollArm {
+        if self.open_prepare.is_some() {
+            self.finish_prepared(true);
+        }
+        let acquired = unsafe {
+            // SAFETY: called on the GPUI main thread for the default context.
+            g_main_context_acquire(self.ctx) != 0
+        };
+        if !acquired {
+            return PollArm::Yield;
+        }
+        let mut max_priority = 0i32;
+        let ready = unsafe {
+            // SAFETY: `ctx` is acquired on this thread.
+            g_main_context_prepare(self.ctx, &mut max_priority) != 0
+        };
+        let mut timeout_ms = 0i32;
+        loop {
+            let cap = self.fd_buf.len().max(8);
+            if self.fd_buf.len() < cap {
+                self.fd_buf.resize(
+                    cap,
+                    GPollFD {
+                        fd: 0,
+                        events: 0,
+                        revents: 0,
+                    },
+                );
+            }
+            let needed = unsafe {
+                // SAFETY: `ctx` is acquired and `fd_buf` holds at least `cap` elements.
+                g_main_context_query(
+                    self.ctx,
+                    max_priority,
+                    &mut timeout_ms,
+                    self.fd_buf.as_mut_ptr(),
+                    self.fd_buf.len() as i32,
+                )
+            };
+            let needed = needed.max(0) as usize;
+            if needed <= self.fd_buf.len() {
+                self.fd_buf.truncate(needed);
+                break;
+            }
+            self.fd_buf.resize(
+                needed,
+                GPollFD {
+                    fd: 0,
+                    events: 0,
+                    revents: 0,
+                },
+            );
+        }
+        if ready || has_pending || timeout_ms == 0 {
+            for fd in &mut self.fd_buf {
+                fd.revents = 0;
+            }
+            unsafe {
+                // SAFETY: closes the open prepare cycle before yielding so
+                // `g_main_context_iteration` or shutdown can run cleanly.
+                let _ = g_main_context_check(
+                    self.ctx,
+                    max_priority,
+                    self.fd_buf.as_ptr(),
+                    self.fd_buf.len() as i32,
+                );
+                g_main_context_release(self.ctx);
+            }
+            return PollArm::Yield;
+        }
+        let fds = std::mem::take(&mut self.fd_buf);
+        self.open_prepare = Some(max_priority);
+        let (lock, condvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        *guard = PollRequest::Poll { fds, timeout_ms };
+        condvar.notify_one();
+        PollArm::Wait
+    }
+
+    fn pause(&mut self) {
+        self.finish_prepared(true);
+    }
+
+    fn shutdown(&mut self) {
+        self.finish_prepared(false);
+        let (lock, condvar) = &*self.shared;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+            *guard = PollRequest::Shutdown;
+            condvar.notify_one();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for GlibPoller {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn poll_worker(shared: Arc<(Mutex<PollRequest>, Condvar)>, wake: WakeSignal) {
+    let (lock, condvar) = &*shared;
+    loop {
+        let (mut fds, timeout_ms) = {
+            let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+            loop {
+                match &*guard {
+                    PollRequest::Idle | PollRequest::Done { .. } | PollRequest::Polling => {
+                        guard = condvar.wait(guard).unwrap_or_else(|err| err.into_inner());
+                    }
+                    PollRequest::Poll { .. } => {
+                        if let PollRequest::Poll { fds, timeout_ms } =
+                            std::mem::replace(&mut *guard, PollRequest::Polling)
+                        {
+                            break (fds, timeout_ms);
+                        }
+                    }
+                    PollRequest::Shutdown => return,
+                }
+            }
+        };
+        unsafe {
+            // SAFETY: `fds` is exclusively owned by this thread while polling;
+            // `g_poll` only reads/writes `fds[..nfds]` and never touches GLib state.
+            g_poll(fds.as_mut_ptr(), fds.len() as u32, timeout_ms);
+        }
+        {
+            let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+            if matches!(*guard, PollRequest::Shutdown) {
+                condvar.notify_all();
+                return;
+            }
+            *guard = PollRequest::Done { fds };
+            condvar.notify_all();
+        }
+        wake.wake();
+    }
+}
+
+thread_local! {
+    static SHARED_POLLER: RefCell<Weak<RefCell<GlibPoller>>> = const { RefCell::new(Weak::new()) };
+}
+
+fn shared_poller() -> Result<Rc<RefCell<GlibPoller>>, String> {
+    SHARED_POLLER.with(|slot| {
+        if let Some(existing) = slot.borrow().upgrade() {
+            return Ok(existing);
+        }
+        let created = Rc::new(RefCell::new(GlibPoller::new()?));
+        *slot.borrow_mut() = Rc::downgrade(&created);
+        Ok(created)
+    })
+}
+
+fn pause_shared_poller(dispatch: bool) {
+    SHARED_POLLER.with(|slot| {
+        if let Some(existing) = slot.borrow().upgrade()
+            && let Ok(mut poller) = existing.try_borrow_mut()
+        {
+            poller.finish_prepared(dispatch);
+        }
+    });
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub(super) struct NavSnapshot {
+    pub(super) uri: String,
+    pub(super) title: String,
+    pub(super) can_go_back: bool,
+    pub(super) can_go_forward: bool,
+    pub(super) record_visit: bool,
+}
+
 struct HostInner {
     client: EglClient,
     exportable: AtomicPtr<c_void>,
@@ -131,6 +481,7 @@ struct HostInner {
     displayed: AtomicPtr<c_void>,
     shutting_down: AtomicBool,
     view: *mut c_void,
+    user_content_manager: *mut c_void,
     backend: *mut c_void,
     display: *mut c_void,
     context: *mut c_void,
@@ -143,13 +494,21 @@ struct HostInner {
     logical: (u32, u32),
     device: (i32, i32),
     scale: f32,
+    refresh_mhz: u32,
     shown: bool,
+    inspector_view: bool,
     /// True after WebKit owns the exportable destroy notify.
     handed_off: bool,
     cursor: AtomicU8,
     cursor_dirty: AtomicBool,
+    nav: Mutex<NavSnapshot>,
+    nav_dirty: AtomicBool,
     /// Pumps to wait before sending the device scale again.
     scale_wait: Cell<u8>,
+    viewport_dirty: Cell<bool>,
+    started_at: Instant,
+    wake_signal: WakeSignal,
+    poller: RefCell<Option<Rc<RefCell<GlibPoller>>>>,
 }
 
 /// One page bound to one composition surface.
@@ -167,7 +526,53 @@ impl PageHost {
         logical: (u32, u32),
         device: (i32, i32),
         scale: f32,
+        refresh_mhz: u32,
         url: &str,
+    ) -> Result<Self, String> {
+        Self::open_with_kind(
+            display,
+            surface,
+            logical,
+            device,
+            scale,
+            refresh_mhz,
+            url,
+            false,
+        )
+    }
+
+    /// Open a DevTools inspector page bound to `surface`.
+    pub(super) fn open_inspector(
+        display: *mut c_void,
+        surface: *mut c_void,
+        logical: (u32, u32),
+        device: (i32, i32),
+        scale: f32,
+        refresh_mhz: u32,
+        url: &str,
+    ) -> Result<Self, String> {
+        Self::open_with_kind(
+            display,
+            surface,
+            logical,
+            device,
+            scale,
+            refresh_mhz,
+            url,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_kind(
+        display: *mut c_void,
+        surface: *mut c_void,
+        logical: (u32, u32),
+        device: (i32, i32),
+        scale: f32,
+        refresh_mhz: u32,
+        url: &str,
+        inspector_view: bool,
     ) -> Result<Self, String> {
         if display.is_null() || surface.is_null() || logical.0 == 0 || logical.1 == 0 {
             return Err("The window cannot host a page.".into());
@@ -176,7 +581,10 @@ impl PageHost {
             return Err("The page engine is not installed.".into());
         }
         prepare_runtime()?;
-        let mut inner = Box::new(HostInner::empty());
+        let poller = shared_poller()?;
+        pause_shared_poller(true);
+        let wake_signal = poller.borrow().wake_signal();
+        let mut inner = Box::new(HostInner::empty(wake_signal, poller, inspector_view));
         inner.connect_egl(display, surface, device)?;
         inner.init_fdo()?;
         let data = inner.as_mut() as *mut HostInner;
@@ -210,6 +618,7 @@ impl PageHost {
         // The web process resets the size when it starts, and it drops a scale
         // sent before that. Send both after the view exists.
         inner.apply_geometry();
+        inner.set_target_refresh_rate(refresh_mhz);
         inner.set_shown(true);
         Ok(Self { inner })
     }
@@ -231,6 +640,10 @@ impl PageHost {
         self.inner.apply_geometry();
     }
 
+    pub(super) fn set_target_refresh_rate(&mut self, refresh_mhz: u32) {
+        self.inner.set_target_refresh_rate(refresh_mhz);
+    }
+
     pub(super) fn cursor(&self) -> PageCursor {
         PageCursor::from_tag(self.inner.cursor.load(Ordering::Acquire))
     }
@@ -238,6 +651,19 @@ impl PageHost {
     /// True once, after the page asks for a different pointer.
     pub(super) fn cursor_changed(&self) -> bool {
         self.inner.cursor_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn take_nav_snapshot(&self) -> Option<NavSnapshot> {
+        if !self.inner.nav_dirty.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        Some(
+            self.inner
+                .nav
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone(),
+        )
     }
 
     pub(super) fn clear_cursor(&self) {
@@ -250,36 +676,99 @@ impl PageHost {
         }
     }
 
-    pub(super) fn pump(&self) {
-        unsafe {
-            // SAFETY: one non-blocking glib turn on the GPUI thread. WebKit
-            // created this context on that thread.
-            g_main_context_iteration(ptr::null_mut(), 0);
+    pub(super) fn wake_signal(&self) -> WakeSignal {
+        self.inner.wake_signal.clone()
+    }
+
+    pub(super) fn pump_hosts(hosts: &[&PageHost]) -> PollArm {
+        let Some(first) = hosts.first() else {
+            return PollArm::Wait;
+        };
+        let poller = first.inner.poller.borrow().clone();
+        if let Some(poller_rc) = poller.as_ref()
+            && let Ok(mut poller) = poller_rc.try_borrow_mut()
+        {
+            poller.finish_prepared(true);
         }
-        let image = self.inner.pending.swap(ptr::null_mut(), Ordering::AcqRel);
-        if !image.is_null() {
-            self.inner.present(image);
+        for _ in 0..MAX_GLIB_TURNS {
+            let dispatched = unsafe {
+                // SAFETY: non-blocking glib turn on the GPUI main thread.
+                g_main_context_iteration(ptr::null_mut(), 0)
+            };
+            if dispatched == 0 {
+                break;
+            }
+        }
+        let mut any_presented = false;
+        for host in hosts {
+            let image = host.inner.pending.swap(ptr::null_mut(), Ordering::AcqRel);
+            if !image.is_null() {
+                host.inner.present(image);
+                any_presented = true;
+            }
+        }
+        if any_presented {
+            // Flush `frame_complete` and buffer release messages immediately.
+            for _ in 0..MAX_POST_PRESENT_TURNS {
+                let dispatched = unsafe {
+                    // SAFETY: bounded non-blocking flush on the GPUI main thread.
+                    g_main_context_iteration(ptr::null_mut(), 0)
+                };
+                if dispatched == 0 {
+                    break;
+                }
+            }
+        }
+        let has_pending = hosts
+            .iter()
+            .any(|host| !host.inner.pending.load(Ordering::Acquire).is_null());
+        if let Some(poller_rc) = poller.as_ref()
+            && let Ok(mut poller) = poller_rc.try_borrow_mut()
+        {
+            return poller.arm_next(has_pending);
+        }
+        PollArm::Yield
+    }
+
+    pub(super) fn pause_pump(&self) {
+        if let Ok(slot) = self.inner.poller.try_borrow()
+            && let Some(poller_rc) = slot.as_ref()
+            && let Ok(mut poller) = poller_rc.try_borrow_mut()
+        {
+            poller.pause();
         }
     }
 
     pub(super) fn set_shown(&mut self, shown: bool) {
+        self.pause_pump();
         self.inner.set_shown(shown);
+        if shown {
+            self.inner.wake_signal.wake();
+        }
     }
 
     pub(super) fn load(&self, url: &str) {
+        self.pause_pump();
         self.inner.load(url);
+        self.inner.wake_signal.wake();
     }
 
     pub(super) fn go_back(&self) {
+        self.pause_pump();
         self.inner.view_call(webkit_web_view_go_back);
+        self.inner.wake_signal.wake();
     }
 
     pub(super) fn go_forward(&self) {
+        self.pause_pump();
         self.inner.view_call(webkit_web_view_go_forward);
+        self.inner.wake_signal.wake();
     }
 
     pub(super) fn reload(&self) {
+        self.pause_pump();
         self.inner.view_call(webkit_web_view_reload);
+        self.inner.wake_signal.wake();
     }
 
     pub(super) fn pointer(
@@ -302,7 +791,7 @@ impl PageHost {
             } else {
                 POINTER_BUTTON
             },
-            time: 0,
+            time: self.inner.event_time_ms(),
             x,
             y,
             button,
@@ -320,7 +809,7 @@ impl PageHost {
             return;
         }
         let event = KeyEvent {
-            time: 0,
+            time: self.inner.event_time_ms(),
             key_code: keysym,
             hardware_key_code: 0,
             pressed,
@@ -332,23 +821,30 @@ impl PageHost {
         }
     }
 
-    pub(super) fn scroll(&self, x: i32, y: i32, axis: u32, value: i32, modifiers: u32) {
-        if self.inner.backend.is_null() || value == 0 {
+    pub(super) fn scroll_2d(&self, x: i32, y: i32, dx: f64, dy: f64, modifiers: u32) {
+        if self.inner.backend.is_null() || (dx == 0.0 && dy == 0.0) {
             return;
         }
-        let (x, y) = device_px(x, y, self.inner.scale);
-        let event = AxisEvent {
-            kind: AXIS_MOTION,
-            time: 0,
-            x,
-            y,
-            axis,
-            value,
-            modifiers,
+        let (px_x, px_y) = device_px(x, y, self.inner.scale);
+        let scale = f64::from(self.inner.scale.max(0.05));
+        let event = Axis2dEvent {
+            base: AxisEvent {
+                kind: AXIS_MOTION_SMOOTH | AXIS_MASK_2D,
+                time: self.inner.event_time_ms(),
+                x: px_x,
+                y: px_y,
+                axis: 0,
+                value: 0,
+                modifiers,
+            },
+            x_axis: dx * scale,
+            y_axis: dy * scale,
         };
         unsafe {
             // SAFETY: `backend` belongs to the exportable, which outlives this call.
-            wpe_view_backend_dispatch_axis_event(self.inner.backend, &event);
+            // `Axis2dEvent` starts with `AxisEvent` (`#[repr(C)]`), and WPE reads
+            // `x_axis`/`y_axis` when `AXIS_MASK_2D` is set in `base.kind`.
+            wpe_view_backend_dispatch_axis_event(self.inner.backend, (&raw const event).cast());
         }
     }
 }
@@ -360,7 +856,11 @@ impl Drop for HostInner {
 }
 
 impl HostInner {
-    fn empty() -> Self {
+    fn empty(
+        wake_signal: WakeSignal,
+        poller: Rc<RefCell<GlibPoller>>,
+        inspector_view: bool,
+    ) -> Self {
         Self {
             client: EglClient {
                 export_egl_image: None,
@@ -374,6 +874,7 @@ impl HostInner {
             displayed: AtomicPtr::new(ptr::null_mut()),
             shutting_down: AtomicBool::new(false),
             view: ptr::null_mut(),
+            user_content_manager: ptr::null_mut(),
             backend: ptr::null_mut(),
             display: ptr::null_mut(),
             context: ptr::null_mut(),
@@ -386,11 +887,39 @@ impl HostInner {
             logical: (0, 0),
             device: (0, 0),
             scale: 1.0,
+            refresh_mhz: 0,
             shown: false,
+            inspector_view,
             handed_off: false,
             cursor: AtomicU8::new(PageCursor::Arrow as u8),
             cursor_dirty: AtomicBool::new(false),
+            nav: Mutex::new(NavSnapshot::default()),
+            nav_dirty: AtomicBool::new(false),
             scale_wait: Cell::new(0),
+            viewport_dirty: Cell::new(true),
+            started_at: Instant::now(),
+            wake_signal,
+            poller: RefCell::new(Some(poller)),
+        }
+    }
+
+    fn event_time_ms(&self) -> u32 {
+        timestamp_ms(self.started_at.elapsed())
+    }
+
+    fn set_target_refresh_rate(&mut self, refresh_mhz: u32) {
+        let rate = if refresh_mhz == 0 {
+            DEFAULT_REFRESH_MHZ
+        } else {
+            refresh_mhz
+        };
+        if self.backend.is_null() || self.refresh_mhz == rate {
+            return;
+        }
+        self.refresh_mhz = rate;
+        unsafe {
+            // SAFETY: `backend` is alive and `rate` is in millihertz.
+            wpe_view_backend_set_target_refresh_rate(self.backend, rate);
         }
     }
 
@@ -498,6 +1027,7 @@ impl HostInner {
         let mut buffer = 0;
         unsafe {
             // SAFETY: a GLES context is current. The ids are written by the driver.
+            glUseProgram(program);
             glGenTextures(1, &mut texture);
             glBindTexture(GL_TEXTURE_2D, texture);
             // The blit is 1:1. A linear filter softens text.
@@ -537,6 +1067,7 @@ impl HostInner {
     }
 
     fn open_view(&mut self, url: &str) -> Result<(), String> {
+        warm_gio_singletons();
         let (data_dir, cache_dir) = browser_dirs()?;
         let data = c_path(&data_dir)?;
         let cache = c_path(&cache_dir)?;
@@ -576,6 +1107,23 @@ impl HostInner {
             return Err("The page surface failed to start.".into());
         }
         self.view = view;
+        let settings = unsafe {
+            // SAFETY: `view` is a valid WebKitWebView created above.
+            webkit_web_view_get_settings(view)
+        };
+        if !settings.is_null() {
+            unsafe {
+                // SAFETY: `settings` belongs to `view` and is non-null.
+                webkit_settings_set_enable_smooth_scrolling(settings, 1);
+                webkit_settings_set_enable_dns_prefetching(settings, 1);
+                webkit_settings_set_enable_page_cache(settings, 1);
+                webkit_settings_set_enable_developer_extras(
+                    settings,
+                    i32::from(!self.inspector_view),
+                );
+            }
+        }
+        let data = self as *const HostInner as *mut c_void;
         unsafe {
             // SAFETY: `on_decide` matches the decide-policy signal. The view stays alive.
             g_signal_connect_data(
@@ -589,17 +1137,65 @@ impl HostInner {
                 None,
                 0,
             );
+            if !self.inspector_view {
+                g_signal_connect_data(
+                    view,
+                    c"notify::uri".as_ptr(),
+                    Some(std::mem::transmute::<
+                        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void),
+                        unsafe extern "C" fn(),
+                    >(on_nav_notify)),
+                    data,
+                    None,
+                    0,
+                );
+                g_signal_connect_data(
+                    view,
+                    c"notify::title".as_ptr(),
+                    Some(std::mem::transmute::<
+                        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void),
+                        unsafe extern "C" fn(),
+                    >(on_nav_notify)),
+                    data,
+                    None,
+                    0,
+                );
+                g_signal_connect_data(
+                    view,
+                    c"load-changed".as_ptr(),
+                    Some(std::mem::transmute::<
+                        unsafe extern "C" fn(*mut c_void, i32, *mut c_void),
+                        unsafe extern "C" fn(),
+                    >(on_load_changed)),
+                    data,
+                    None,
+                    0,
+                );
+            } else {
+                g_signal_connect_data(
+                    view,
+                    c"create".as_ptr(),
+                    Some(std::mem::transmute::<
+                        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void,
+                        unsafe extern "C" fn(),
+                    >(on_create)),
+                    ptr::null_mut(),
+                    None,
+                    0,
+                );
+            }
         }
         self.install_cursor();
         self.load(url);
         Ok(())
     }
 
-    fn install_cursor(&self) {
+    fn install_cursor(&mut self) {
         let manager = unsafe { webkit_web_view_get_user_content_manager(self.view) };
         if manager.is_null() {
             return;
         }
+        self.user_content_manager = manager;
         let data = self as *const HostInner as *mut c_void;
         unsafe {
             // SAFETY: the handler name matches the script. `data` is this host.
@@ -632,6 +1228,7 @@ impl HostInner {
         if self.egl_window.is_null() || self.backend.is_null() {
             return;
         }
+        self.viewport_dirty.set(true);
         unsafe {
             // SAFETY: the window and backend were created for this host and are still alive.
             wl_egl_window_resize(self.egl_window, self.device.0, self.device.1, 0, 0);
@@ -728,26 +1325,33 @@ impl HostInner {
         };
         unsafe {
             // SAFETY: the EGL context is the one created for this surface, on this thread.
-            if eglMakeCurrent(
-                self.display,
-                self.egl_surface,
-                self.egl_surface,
-                self.context,
-            ) == 0
-            {
-                self.release(image);
-                self.frame_complete();
-                return;
+            let already_current = eglGetCurrentContext() == self.context
+                && eglGetCurrentSurface(EGL_DRAW) == self.egl_surface;
+            if !already_current {
+                if eglMakeCurrent(
+                    self.display,
+                    self.egl_surface,
+                    self.egl_surface,
+                    self.context,
+                ) == 0
+                {
+                    self.release(image);
+                    self.frame_complete();
+                    return;
+                }
+                glUseProgram(self.program);
+                glBindBuffer(GL_ARRAY_BUFFER, self.buffer);
+                self.viewport_dirty.set(true);
             }
-            glViewport(0, 0, self.device.0, self.device.1);
-            glUseProgram(self.program);
+            if self.viewport_dirty.replace(false) {
+                glViewport(0, 0, self.device.0, self.device.1);
+            }
             glBindTexture(GL_TEXTURE_2D, self.texture);
             target(GL_TEXTURE_2D, egl_image);
             // The image bind can restore a linear filter. Set nearest after it.
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-            glBindBuffer(GL_ARRAY_BUFFER, self.buffer);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             eglSwapBuffers(self.display, self.egl_surface);
         }
@@ -783,6 +1387,42 @@ impl HostInner {
 
     fn shutdown(&mut self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        let self_ptr = self as *mut HostInner as *mut c_void;
+        let manager = self.user_content_manager;
+        self.user_content_manager = ptr::null_mut();
+        if !manager.is_null() {
+            unsafe {
+                // SAFETY: `manager` belongs to `view`, which is still alive here.
+                g_signal_handlers_disconnect_matched(
+                    manager,
+                    G_SIGNAL_MATCH_DATA,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    self_ptr,
+                );
+            }
+        }
+        let view = self.view;
+        if !view.is_null() {
+            unsafe {
+                // SAFETY: disconnect `HostInner` callbacks before releasing `view`.
+                g_signal_handlers_disconnect_matched(
+                    view,
+                    G_SIGNAL_MATCH_DATA,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    self_ptr,
+                );
+            }
+        }
+        pause_shared_poller(false);
+        if let Ok(mut poller) = self.poller.try_borrow_mut() {
+            poller.take();
+        }
         let pending = self.pending.swap(ptr::null_mut(), Ordering::AcqRel);
         if !pending.is_null() {
             self.release(pending);
@@ -791,7 +1431,6 @@ impl HostInner {
         if !displayed.is_null() {
             self.release(displayed);
         }
-        let view = self.view;
         self.view = ptr::null_mut();
         self.backend = ptr::null_mut();
         if !view.is_null() {
@@ -880,6 +1519,87 @@ unsafe extern "C" fn on_decide(
     1
 }
 
+unsafe extern "C" fn on_create(
+    view: *mut c_void,
+    navigation_action: *mut c_void,
+    _data: *mut c_void,
+) -> *mut c_void {
+    if view.is_null() || navigation_action.is_null() {
+        return ptr::null_mut();
+    }
+    let request = unsafe { webkit_navigation_action_get_request(navigation_action) };
+    if request.is_null() {
+        return ptr::null_mut();
+    }
+    let uri = unsafe { webkit_uri_request_get_uri(request) };
+    if uri.is_null() {
+        return ptr::null_mut();
+    }
+    let text = unsafe { CStr::from_ptr(uri).to_string_lossy() };
+    if let Some(clean) = crate::session::safe_browser_url(&text)
+        && let Ok(c_url) = CString::new(clean)
+    {
+        unsafe { webkit_web_view_load_uri(view, c_url.as_ptr()) };
+    }
+    ptr::null_mut()
+}
+
+unsafe extern "C" fn on_nav_notify(view: *mut c_void, _pspec: *mut c_void, data: *mut c_void) {
+    if view.is_null() || data.is_null() {
+        return;
+    }
+    let host = unsafe { &*(data as *const HostInner) };
+    if host.shutting_down.load(Ordering::Acquire) {
+        return;
+    }
+    let loading = unsafe { webkit_web_view_is_loading(view) != 0 };
+    sync_nav_state(host, view, !loading);
+}
+
+unsafe extern "C" fn on_load_changed(view: *mut c_void, load_event: i32, data: *mut c_void) {
+    if view.is_null() || data.is_null() {
+        return;
+    }
+    let host = unsafe { &*(data as *const HostInner) };
+    if host.shutting_down.load(Ordering::Acquire) {
+        return;
+    }
+    let record_visit = matches!(load_event, WEBKIT_LOAD_COMMITTED | WEBKIT_LOAD_FINISHED);
+    sync_nav_state(host, view, record_visit);
+}
+
+fn sync_nav_state(host: &HostInner, view: *mut c_void, record_visit: bool) {
+    let uri = unsafe { cstr_to_string(webkit_web_view_get_uri(view)) };
+    let title = unsafe { cstr_to_string(webkit_web_view_get_title(view)) };
+    let can_go_back = unsafe { webkit_web_view_can_go_back(view) != 0 };
+    let can_go_forward = unsafe { webkit_web_view_can_go_forward(view) != 0 };
+    {
+        let mut nav = host.nav.lock().unwrap_or_else(|err| err.into_inner());
+        let same_payload = nav.uri == uri
+            && nav.title == title
+            && nav.can_go_back == can_go_back
+            && nav.can_go_forward == can_go_forward
+            && (!record_visit || nav.record_visit);
+        if same_payload {
+            return;
+        }
+        nav.uri = uri;
+        nav.title = title;
+        nav.can_go_back = can_go_back;
+        nav.can_go_forward = can_go_forward;
+        nav.record_visit = nav.record_visit || record_visit;
+    }
+    host.nav_dirty.store(true, Ordering::Release);
+    host.wake_signal.wake();
+}
+
+unsafe fn cstr_to_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+}
+
 unsafe extern "C" fn on_cursor(_manager: *mut c_void, result: *mut c_void, data: *mut c_void) {
     if data.is_null() || result.is_null() {
         return;
@@ -922,11 +1642,40 @@ unsafe fn navigation_uri(decision: *mut c_void) -> String {
     unsafe { CStr::from_ptr(uri).to_string_lossy().into_owned() }
 }
 
+pub(super) fn refresh_rate_mhz(interval: Option<Duration>) -> u32 {
+    let Some(interval) = interval else {
+        return DEFAULT_REFRESH_MHZ;
+    };
+    let secs = interval.as_secs_f64();
+    if !secs.is_finite() || secs <= 0.0 {
+        return DEFAULT_REFRESH_MHZ;
+    }
+    (1000.0 / secs).round().clamp(1_000.0, 1_000_000.0) as u32
+}
+
+pub(super) fn unicode_to_keysym(codepoint: u32) -> u32 {
+    unsafe {
+        // SAFETY: pure conversion function in `libwpe-1.0`.
+        wpe_unicode_to_key_code(codepoint)
+    }
+}
+
+fn timestamp_ms(elapsed: Duration) -> u32 {
+    // WebKit treats `time == 0` as unset and substitutes its own clock.
+    (elapsed.as_millis().min(u128::from(u32::MAX - 1)) as u32) + 1
+}
+
 const SYSTEM_HELPER_DIR: &str = "/usr/lib/x86_64-linux-gnu/wpe-webkit-1.1";
 
 fn page_helpers_ready() -> bool {
     let dir = Path::new(SYSTEM_HELPER_DIR);
     dir.join("WPENetworkProcess").is_file() && dir.join("WPEWebProcess").is_file()
+}
+
+fn inspector_resources_ready() -> bool {
+    Path::new(SYSTEM_HELPER_DIR)
+        .join("libWPEWebInspectorResources.so")
+        .is_file()
 }
 
 /// Make the WPE helper binaries visible at the path compiled into this WebKit.
@@ -1272,6 +2021,268 @@ mod tests {
         assert!(!link_stays_in_dir(Path::new("../libfoo.so")));
         assert!(!link_stays_in_dir(Path::new("foo/../../libfoo.so")));
     }
+
+    #[test]
+    fn refresh_rate_mhz_converts_display_intervals() {
+        assert_eq!(super::refresh_rate_mhz(None), 60_000);
+        assert_eq!(
+            super::refresh_rate_mhz(Some(std::time::Duration::ZERO)),
+            60_000
+        );
+        assert_eq!(
+            super::refresh_rate_mhz(Some(std::time::Duration::from_micros(16_667))),
+            59_999
+        );
+        assert_eq!(
+            super::refresh_rate_mhz(Some(std::time::Duration::from_nanos(6_944_444))),
+            144_000
+        );
+    }
+
+    #[test]
+    fn timestamp_ms_is_nonzero_and_clamped() {
+        assert_eq!(super::timestamp_ms(std::time::Duration::ZERO), 1);
+        assert_eq!(
+            super::timestamp_ms(std::time::Duration::from_millis(25)),
+            26
+        );
+        assert_eq!(
+            super::timestamp_ms(std::time::Duration::from_millis(u64::from(u32::MAX) + 50)),
+            u32::MAX
+        );
+    }
+
+    #[test]
+    fn wake_signal_coalesces_multiple_wakes_into_one_ready_poll() {
+        use std::future::Future as _;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        let signal = super::WakeSignal::default();
+        let mut fut = signal.wait();
+        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+
+        signal.wake();
+        signal.wake();
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(()));
+        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+    }
+
+    #[test]
+    fn parse_inspector_target_url_prefers_matching_page_url() {
+        let html = concat!(
+            r#"<div class="targeturl">https://example.com/</div>"#,
+            r#"<input type="button" onclick="window.open('Main.html?ws=' + window.location.host + '/socket/1/2/WebPage', '_blank');">"#,
+            r#"<div class="targeturl">https://youtube.com/</div>"#,
+            r#"<input type="button" onclick="window.open('Main.html?ws=' + window.location.host + '/socket/1/5/WebPage', '_blank');">"#,
+        );
+        assert_eq!(
+            super::parse_inspector_target_url(
+                "http://127.0.0.1:43210",
+                html,
+                Some("https://youtube.com/")
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:43210/Main.html?ws=127.0.0.1:43210/socket/1/5/WebPage")
+        );
+        assert_eq!(
+            super::parse_inspector_target_url(
+                "http://127.0.0.1:43210",
+                html,
+                Some("https://other.invalid/")
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:43210/Main.html?ws=127.0.0.1:43210/socket/1/2/WebPage")
+        );
+        assert_eq!(
+            super::parse_inspector_target_url("http://127.0.0.1:43210", "empty", None),
+            None
+        );
+    }
+
+    #[test]
+    fn glib_poller_wakes_and_shuts_down_while_worker_polls() {
+        let mut poller = match super::GlibPoller::new() {
+            Ok(poller) => poller,
+            Err(err) => panic!("failed to start GlibPoller: {err}"),
+        };
+        let mut armed = false;
+        for _ in 0..16 {
+            if poller.arm_next(false) == super::PollArm::Wait {
+                armed = true;
+                break;
+            }
+            unsafe {
+                super::g_main_context_iteration(std::ptr::null_mut(), 0);
+            }
+        }
+        assert!(armed, "expected GlibPoller to enter Wait state");
+        // Let poll_worker transition from Poll -> Polling inside g_poll.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let started = std::time::Instant::now();
+        poller.shutdown();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "GlibPoller::shutdown blocked while worker was polling"
+        );
+    }
+
+    #[test]
+    fn warm_gio_singletons_completes_without_deadlock() {
+        let started = std::time::Instant::now();
+        super::warm_gio_singletons();
+        super::warm_gio_singletons();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "warm_gio_singletons blocked"
+        );
+    }
+}
+
+/// Pre-initialize GIO's proxy resolver, VFS, and DNS resolver outside GObject's
+/// `class_init_rec_mutex`.
+///
+/// With `WEBKIT_INSPECTOR_HTTP_SERVER` set, WPEWebKit starts its remote
+/// inspector server from `WebKitWebsiteDataManager`'s `class_init` while
+/// holding `class_init_rec_mutex`. That startup calls
+/// `g_socket_client_connect_to_host_async` -> `g_proxy_resolver_get_default` ->
+/// `libproxy`, which spawns `dconf worker` (`g_bus_get_sync` ->
+/// `g_type_class_ref`, waiting on `class_init_rec_mutex`) while the main thread
+/// calls `g_vfs_get_default` -> `g_bus_get_sync` (waiting on the `g_once` lock
+/// held by `dconf worker`), causing an AB-BA deadlock.
+fn warm_gio_singletons() {
+    static WARMED: Once = Once::new();
+    WARMED.call_once(|| unsafe {
+        // SAFETY: `g_proxy_resolver_get_default` and `g_vfs_get_default` return
+        // transfer-none process singletons; `g_resolver_get_default` returns a
+        // new reference that we release immediately.
+        let _ = g_proxy_resolver_get_default();
+        let _ = g_vfs_get_default();
+        let resolver = g_resolver_get_default();
+        if !resolver.is_null() {
+            g_object_unref(resolver);
+        }
+    });
+}
+
+static INSPECTOR_BASE_URL: OnceLock<Option<String>> = OnceLock::new();
+
+fn ensure_inspector_server() -> Option<String> {
+    INSPECTOR_BASE_URL
+        .get_or_init(|| {
+            if !inspector_resources_ready() {
+                return None;
+            }
+            if let Ok(existing) = std::env::var("WEBKIT_INSPECTOR_HTTP_SERVER") {
+                let trimmed = existing.trim();
+                if !trimmed.is_empty() {
+                    return Some(format!("http://{trimmed}"));
+                }
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+            let port = listener.local_addr().ok()?.port();
+            drop(listener);
+            let addr = format!("127.0.0.1:{port}");
+            unsafe {
+                // SAFETY: called on the GPUI thread before WebKit initializes its
+                // remote inspector server (`InitializeWebKit2`).
+                std::env::set_var("WEBKIT_INSPECTOR_HTTP_SERVER", &addr);
+            }
+            Some(format!("http://{addr}"))
+        })
+        .clone()
+}
+
+pub(super) fn inspector_base_url() -> Option<String> {
+    let _ = prepare_runtime();
+    ensure_inspector_server()
+}
+
+pub(super) fn resolve_inspector_target_url(base_url: &str, page_url: Option<&str>) -> String {
+    let fallback = base_url.to_string();
+    let Some(host) = base_url
+        .strip_prefix("http://")
+        .map(|rest| rest.trim_end_matches('/'))
+    else {
+        return fallback;
+    };
+    let Ok(addr) = host.parse::<std::net::SocketAddr>() else {
+        return fallback;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return fallback;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return fallback;
+    }
+    let mut bytes = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    while bytes.len() < 65_536 {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+        }
+    }
+    let html = String::from_utf8_lossy(&bytes);
+    parse_inspector_target_url(base_url, &html, page_url).unwrap_or(fallback)
+}
+
+fn parse_inspector_target_url(
+    base_url: &str,
+    html: &str,
+    page_url: Option<&str>,
+) -> Option<String> {
+    let base = base_url.trim_end_matches('/');
+    let host = base.strip_prefix("http://")?;
+    let mut first_socket: Option<&str> = None;
+    let mut matched_socket: Option<&str> = None;
+    let mut search_from = 0usize;
+    while let Some(rel) = html[search_from..].find("'/socket/") {
+        let start = search_from + rel + 1;
+        let Some(end_rel) = html[start..].find('\'') else {
+            break;
+        };
+        let socket = &html[start..start + end_rel];
+        if first_socket.is_none() {
+            first_socket = Some(socket);
+        }
+        if let Some(target) = page_url
+            && !target.is_empty()
+            && let Some(prev) = html[..start].rsplit("class=\"targeturl\">").next()
+            && let Some((row_url, _)) = prev.split_once("</div>")
+            && row_url == target
+        {
+            matched_socket = Some(socket);
+            break;
+        }
+        search_from = start + end_rel;
+    }
+    let socket = matched_socket.or(first_socket)?;
+    let url = format!("{base}/Main.html?ws={host}{socket}");
+    crate::session::safe_browser_url(&url)
+}
+
+pub(super) fn history_file_path() -> Option<PathBuf> {
+    browser_dirs()
+        .ok()
+        .map(|(data, _)| data.join("history.json"))
 }
 
 fn prepare_runtime() -> Result<(), String> {
@@ -1296,6 +2307,8 @@ fn prepare_runtime() -> Result<(), String> {
             Err(_) => std::env::set_var("LD_LIBRARY_PATH", dir.as_ref()),
         }
     }
+    warm_gio_singletons();
+    let _ = ensure_inspector_server();
     Ok(())
 }
 
@@ -1451,6 +2464,8 @@ unsafe extern "C" {
         read: *mut c_void,
         context: *mut c_void,
     ) -> u32;
+    fn eglGetCurrentContext() -> *mut c_void;
+    fn eglGetCurrentSurface(readdraw: i32) -> *mut c_void;
     fn eglSwapBuffers(display: *mut c_void, surface: *mut c_void) -> u32;
     fn eglSwapInterval(display: *mut c_void, interval: i32) -> u32;
     fn eglDestroySurface(display: *mut c_void, surface: *mut c_void) -> u32;
@@ -1505,11 +2520,13 @@ unsafe extern "C" {
     fn wpe_fdo_egl_exported_image_get_height(image: *mut c_void) -> u32;
     fn wpe_view_backend_dispatch_set_size(backend: *mut c_void, width: u32, height: u32);
     fn wpe_view_backend_dispatch_set_device_scale_factor(backend: *mut c_void, scale: f32);
+    fn wpe_view_backend_set_target_refresh_rate(backend: *mut c_void, rate: u32);
     fn wpe_view_backend_add_activity_state(backend: *mut c_void, flags: u32);
     fn wpe_view_backend_remove_activity_state(backend: *mut c_void, flags: u32);
     fn wpe_view_backend_dispatch_pointer_event(backend: *mut c_void, event: *const PointerEvent);
     fn wpe_view_backend_dispatch_keyboard_event(backend: *mut c_void, event: *const KeyEvent);
     fn wpe_view_backend_dispatch_axis_event(backend: *mut c_void, event: *const AxisEvent);
+    fn wpe_unicode_to_key_code(unicode: u32) -> u32;
     fn webkit_web_context_new_with_website_data_manager(manager: *mut c_void) -> *mut c_void;
     fn webkit_web_context_set_sandbox_enabled(context: *mut c_void, enabled: i32);
     fn webkit_web_context_add_path_to_sandbox(
@@ -1523,6 +2540,11 @@ unsafe extern "C" {
         data: *mut c_void,
     ) -> *mut c_void;
     fn webkit_web_view_new_with_context(backend: *mut c_void, context: *mut c_void) -> *mut c_void;
+    fn webkit_web_view_get_settings(view: *mut c_void) -> *mut c_void;
+    fn webkit_settings_set_enable_smooth_scrolling(settings: *mut c_void, enabled: i32);
+    fn webkit_settings_set_enable_dns_prefetching(settings: *mut c_void, enabled: i32);
+    fn webkit_settings_set_enable_page_cache(settings: *mut c_void, enabled: i32);
+    fn webkit_settings_set_enable_developer_extras(settings: *mut c_void, enabled: i32);
     fn webkit_web_view_get_user_content_manager(view: *mut c_void) -> *mut c_void;
     fn webkit_user_content_manager_register_script_message_handler(
         manager: *mut c_void,
@@ -1544,6 +2566,11 @@ unsafe extern "C" {
     fn webkit_web_view_go_back(view: *mut c_void);
     fn webkit_web_view_go_forward(view: *mut c_void);
     fn webkit_web_view_reload(view: *mut c_void);
+    fn webkit_web_view_get_uri(view: *mut c_void) -> *const c_char;
+    fn webkit_web_view_get_title(view: *mut c_void) -> *const c_char;
+    fn webkit_web_view_can_go_back(view: *mut c_void) -> i32;
+    fn webkit_web_view_can_go_forward(view: *mut c_void) -> i32;
+    fn webkit_web_view_is_loading(view: *mut c_void) -> i32;
     fn webkit_navigation_policy_decision_get_navigation_action(
         decision: *mut c_void,
     ) -> *mut c_void;
@@ -1552,6 +2579,9 @@ unsafe extern "C" {
     fn webkit_policy_decision_use(decision: *mut c_void);
     fn webkit_policy_decision_ignore(decision: *mut c_void);
     fn g_object_unref(object: *mut c_void);
+    fn g_proxy_resolver_get_default() -> *mut c_void;
+    fn g_vfs_get_default() -> *mut c_void;
+    fn g_resolver_get_default() -> *mut c_void;
     fn g_signal_connect_data(
         instance: *mut c_void,
         signal: *const c_char,
@@ -1560,5 +2590,34 @@ unsafe extern "C" {
         destroy: Option<unsafe extern "C" fn(*mut c_void)>,
         flags: u32,
     ) -> u64;
+    fn g_signal_handlers_disconnect_matched(
+        instance: *mut c_void,
+        mask: u32,
+        signal_id: u32,
+        detail: u32,
+        closure: *mut c_void,
+        func: *mut c_void,
+        data: *mut c_void,
+    ) -> u32;
+    fn g_main_context_default() -> *mut c_void;
+    fn g_main_context_acquire(context: *mut c_void) -> i32;
+    fn g_main_context_release(context: *mut c_void);
+    fn g_main_context_prepare(context: *mut c_void, priority: *mut i32) -> i32;
+    fn g_main_context_query(
+        context: *mut c_void,
+        max_priority: i32,
+        timeout: *mut i32,
+        fds: *mut GPollFD,
+        n_fds: i32,
+    ) -> i32;
+    fn g_main_context_check(
+        context: *mut c_void,
+        max_priority: i32,
+        fds: *const GPollFD,
+        n_fds: i32,
+    ) -> i32;
+    fn g_main_context_dispatch(context: *mut c_void);
+    fn g_main_context_wakeup(context: *mut c_void);
     fn g_main_context_iteration(context: *mut c_void, may_block: i32) -> i32;
+    fn g_poll(fds: *mut GPollFD, nfds: u32, timeout: i32) -> i32;
 }
