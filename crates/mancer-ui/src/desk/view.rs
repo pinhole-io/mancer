@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, Context, Focusable as _, KeyDownEvent, SharedString, StyleRefinement, Window, div,
-    prelude::*, px,
+    linear_color_stop, linear_gradient, prelude::*, px, rems,
 };
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::alert::Alert;
@@ -120,13 +120,29 @@ impl Desk {
             .with_row_style(StyleRefinement::default().pb_4())
             .with_bottom_fade(cx.theme().background);
 
+            // `MessageScroller` fades only its bottom edge. This overlay adds
+            // the matching top fade while rows are scrolled out of view above.
+            let top = self.scroller.read(cx).logical_scroll_top();
+            let content_above = top.item_ix > 0 || top.offset_in_item > px(0.);
+            let background = cx.theme().background;
+
             main = main.child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
                     .min_w(px(0.))
                     .w_full()
-                    .child(scroller),
+                    .child(scroller)
+                    .when(content_above, |this| {
+                        this.child(div().absolute().top_0().left_0().right_0().h(rems(3.)).bg(
+                            linear_gradient(
+                                180.,
+                                linear_color_stop(background, 0.),
+                                linear_color_stop(background.opacity(0.), 1.),
+                            ),
+                        ))
+                    }),
             );
         }
 
