@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement as _, MouseButton, Role, SharedString,
-    StatefulInteractiveElement as _, div, prelude::*, px,
+    AnyElement, App, Context, Div, Entity, InteractiveElement as _, MouseButton, Role,
+    SharedString, StatefulInteractiveElement as _, div, prelude::*, px,
 };
 use gpui_kit::base::text::Link as TextLink;
 use gpui_kit::component::alert::Alert;
@@ -17,6 +17,7 @@ use gpui_kit::component::marker::{
     Marker, MarkerAlignment, MarkerContent, MarkerIcon, MarkerLoadingStyle,
 };
 use gpui_kit::component::message::{Message, MessageAlignment, MessageContent};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
@@ -53,12 +54,21 @@ pub(super) fn plain_tool(title: &str) -> Entry {
 /// The model has not written a reply, a thought, or a tool yet.
 ///
 /// Memory marks and notes sit after the answer. They do not bring the wait label back.
+/// While any non-coordination tool in the active run still lacks output, keep waiting
+/// hidden so concurrent tool steps do not strobe the indicator on and off.
 pub(super) fn awaiting_model(lines: &[Entry]) -> bool {
+    let mut saw_finished_tool = false;
     for entry in lines.iter().rev() {
         match entry {
             Entry::Memory(_) | Entry::Note(_) => continue,
-            Entry::Reply(_) | Entry::Thinking(_) => return false,
-            Entry::Tool(card) => return !card.output.is_empty(),
+            Entry::Reply(_) | Entry::Thinking(_) => return saw_finished_tool,
+            Entry::Tool(card) if is_coordination_card(&card.title) => continue,
+            Entry::Tool(card) => {
+                if card.output.is_empty() {
+                    return false;
+                }
+                saw_finished_tool = true;
+            }
             Entry::User(_) => return true,
         }
     }
@@ -85,9 +95,23 @@ pub(super) enum Entry {
 }
 
 pub(super) fn append_reply(lines: &mut Vec<Entry>, sending: bool, text: &str) {
-    if sending && let Some(Entry::Reply(current)) = lines.last_mut() {
-        current.push_str(text);
-        return;
+    if sending {
+        for entry in lines.iter_mut().rev() {
+            match entry {
+                Entry::Reply(current) => {
+                    current.push_str(text);
+                    return;
+                }
+                Entry::Tool(card)
+                    if sub_agent_summary_card(card).is_some()
+                        || sub_agent_card(card).is_some()
+                        || is_coordination_card(&card.title) =>
+                {
+                    continue;
+                }
+                _ => break,
+            }
+        }
     }
     lines.push(Entry::Reply(text.to_string()));
 }
@@ -169,6 +193,7 @@ pub(super) enum Block {
         start: usize,
         agent_id: String,
         name: String,
+        summary: Option<usize>,
         cards: Vec<usize>,
     },
 }
@@ -237,6 +262,17 @@ pub(super) fn sub_agent_card(card: &ToolCard) -> Option<(&str, &str, &str)> {
     Some((agent_id, name, action))
 }
 
+/// A sub-agent status card uses `agent-<agent_id>` with no call suffix.
+pub(super) fn sub_agent_summary_card(card: &ToolCard) -> Option<(&str, &str)> {
+    let agent_id = card.id.strip_prefix("agent-")?;
+    if agent_id.is_empty() || agent_id.contains('-') {
+        return None;
+    }
+    let name = card.title.trim();
+    let name = if name.is_empty() { "Agent" } else { name };
+    Some((agent_id, name))
+}
+
 fn fold_tool_run(lines: &[Entry], start: usize, end: usize) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut slots: HashMap<String, usize> = HashMap::new();
@@ -245,31 +281,60 @@ fn fold_tool_run(lines: &[Entry], start: usize, end: usize) -> Vec<Block> {
         let Entry::Tool(card) = entry else {
             continue;
         };
-        let Some((agent_id, name, _)) = sub_agent_card(card) else {
-            blocks.push(Block::Card(index));
-            continue;
-        };
-        if let Some(&slot) = slots.get(agent_id) {
-            if let Some(Block::SubAgent {
-                name: stored,
-                cards,
-                ..
-            }) = blocks.get_mut(slot)
-            {
-                cards.push(index);
-                if stored == "Agent" && name != "Agent" {
-                    *stored = name.to_string();
+        if let Some((agent_id, name)) = sub_agent_summary_card(card) {
+            if let Some(&slot) = slots.get(agent_id) {
+                if let Some(Block::SubAgent {
+                    name: stored,
+                    summary,
+                    ..
+                }) = blocks.get_mut(slot)
+                {
+                    *summary = Some(index);
+                    if stored == "Agent" && name != "Agent" {
+                        *stored = name.to_string();
+                    }
                 }
+                continue;
             }
+            slots.insert(agent_id.to_string(), blocks.len());
+            blocks.push(Block::SubAgent {
+                start: index,
+                agent_id: agent_id.to_string(),
+                name: name.to_string(),
+                summary: Some(index),
+                cards: Vec::new(),
+            });
             continue;
         }
-        slots.insert(agent_id.to_string(), blocks.len());
-        blocks.push(Block::SubAgent {
-            start: index,
-            agent_id: agent_id.to_string(),
-            name: name.to_string(),
-            cards: vec![index],
-        });
+        if let Some((agent_id, name, _)) = sub_agent_card(card) {
+            if let Some(&slot) = slots.get(agent_id) {
+                if let Some(Block::SubAgent {
+                    name: stored,
+                    cards,
+                    ..
+                }) = blocks.get_mut(slot)
+                {
+                    cards.push(index);
+                    if stored == "Agent" && name != "Agent" {
+                        *stored = name.to_string();
+                    }
+                }
+                continue;
+            }
+            slots.insert(agent_id.to_string(), blocks.len());
+            blocks.push(Block::SubAgent {
+                start: index,
+                agent_id: agent_id.to_string(),
+                name: name.to_string(),
+                summary: None,
+                cards: vec![index],
+            });
+            continue;
+        }
+        if is_coordination_card(&card.title) {
+            continue;
+        }
+        blocks.push(Block::Card(index));
     }
     blocks
 }
@@ -280,6 +345,86 @@ fn agent_tool_card(card: &ToolCard) -> ToolCard {
         shown.title = action.to_string();
     }
     shown
+}
+
+/// Turn slug-like labels (`review-core`) into readable titles (`Review core`).
+pub(super) fn humanize_agent_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(char::is_whitespace)
+        || trimmed.contains('.')
+        || trimmed.contains('/')
+        || (!trimmed.contains('-') && !trimmed.contains('_'))
+        || trimmed.chars().any(char::is_uppercase)
+    {
+        return trimmed.to_string();
+    }
+    let spaced: String = trimmed
+        .split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = spaced.chars();
+    let Some(first) = chars.next() else {
+        return trimmed.to_string();
+    };
+    let mut out = first.to_uppercase().to_string();
+    out.push_str(chars.as_str());
+    out
+}
+
+/// Phrase a running tool title naturally (`Read state.rs` -> `Reading state.rs`).
+pub(super) fn active_action_label(title: &str) -> String {
+    const VERBS: &[(&str, &str)] = &[
+        ("Read ", "Reading "),
+        ("Write ", "Writing "),
+        ("Edit ", "Editing "),
+        ("Delete ", "Deleting "),
+        ("List ", "Listing "),
+        ("Search ", "Searching "),
+        ("Run ", "Running "),
+        ("Fetch ", "Fetching "),
+        ("Update ", "Updating "),
+    ];
+    for (prefix, active) in VERBS {
+        if let Some(rest) = title.strip_prefix(prefix) {
+            return format!("{active}{rest}");
+        }
+    }
+    title.to_string()
+}
+
+fn is_sub_agent_fault(text: &str) -> bool {
+    text.starts_with("Failed") || text.starts_with("Cancelled") || text.starts_with("Interrupted")
+}
+
+/// One short human status line for a sub-agent row.
+pub(super) fn sub_agent_status_label(
+    active: bool,
+    finished: bool,
+    summary_output: &str,
+    cards: &[ToolCard],
+) -> String {
+    if active {
+        return cards
+            .last()
+            .map(|card| clip_preview(&active_action_label(&card.title)))
+            .unwrap_or_else(|| "Starting...".to_string());
+    }
+    if finished {
+        if let Some(fault) = summary_output
+            .lines()
+            .map(str::trim)
+            .find(|line| is_sub_agent_fault(line))
+        {
+            return clip_preview(fault);
+        }
+        return "Done".to_string();
+    }
+    cards
+        .last()
+        .map(|card| clip_preview(&card.title))
+        .unwrap_or_else(|| "Working...".to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -296,7 +441,10 @@ pub(super) fn agent_rows(items: &[String], fallback: &str) -> Vec<AgentRow> {
         if shown.is_empty() {
             continue;
         }
-        if let Some(names) = shown.strip_prefix("Spawn: ") {
+        if let Some(names) = shown
+            .strip_prefix("Spawn: ")
+            .or_else(|| shown.strip_prefix("Started "))
+        {
             note_agent(&mut rows, fallback, &shown, &shown);
             for name in names.split(", ") {
                 let name = name.trim();
@@ -399,6 +547,11 @@ fn code_group_end(chars: &[char], open: usize, end: char) -> Option<usize> {
     None
 }
 
+pub(super) fn is_coordination_card(title: &str) -> bool {
+    let shown = visible_tool_line(title);
+    parent_tool(&shown) || shown.starts_with("Spawn: ") || shown.starts_with("Started ")
+}
+
 pub(super) fn parent_tool(text: &str) -> bool {
     matches!(
         text,
@@ -409,6 +562,13 @@ pub(super) fn parent_tool(text: &str) -> bool {
             | "Cancel agent"
             | "Agents"
             | "Spawn agents"
+            | "Starting agents"
+            | "Waiting for agents"
+            | "Checking agents"
+            | "Checking agent"
+            | "Cancelling agent"
+            | "Reading agent log"
+            | "Agent plan"
     )
 }
 
@@ -483,10 +643,12 @@ pub(super) enum TranscriptRow {
         start: usize,
         agent_id: String,
         name: String,
+        status: String,
         cards: Vec<ToolCard>,
         open: bool,
         open_card: Option<String>,
         active: bool,
+        finished: bool,
     },
     Error(String),
     Waiting,
@@ -646,14 +808,19 @@ impl Desk {
                     start,
                     agent_id,
                     name,
+                    summary,
                     cards,
                 } => {
                     let open = self
                         .agent_open
                         .as_ref()
                         .is_some_and(|(at, id)| *at == start && id == &agent_id);
+                    let summary_card = summary.and_then(|idx| match self.lines.get(idx) {
+                        Some(Entry::Tool(card)) => Some(card),
+                        _ => None,
+                    });
                     let mut nested = Vec::with_capacity(cards.len());
-                    let mut active = false;
+                    let mut card_active = false;
                     let mut card_parts = Vec::with_capacity(cards.len());
                     for index in cards {
                         let Some(Entry::Tool(card)) = self.lines.get(index) else {
@@ -661,7 +828,7 @@ impl Desk {
                         };
                         let shown = agent_tool_card(card);
                         if waiting && shown.output.is_empty() {
-                            active = true;
+                            card_active = true;
                         }
                         card_parts.push((
                             shown.id.clone(),
@@ -672,6 +839,14 @@ impl Desk {
                         ));
                         nested.push(shown);
                     }
+                    let summary_output = summary_card
+                        .map(|card| card.output.as_str())
+                        .unwrap_or_default();
+                    let active = waiting
+                        && (card_active || summary_card.is_some_and(|card| card.output.is_empty()));
+                    let finished = !active
+                        && (!waiting || summary_card.is_some_and(|card| !card.output.is_empty()));
+                    let status = sub_agent_status_label(active, finished, summary_output, &nested);
                     let open_card = self
                         .open_tool
                         .clone()
@@ -681,8 +856,10 @@ impl Desk {
                         start,
                         &agent_id,
                         &name,
+                        &status,
                         open,
                         active,
+                        finished,
                         &open_card,
                         &card_parts,
                     )));
@@ -690,10 +867,12 @@ impl Desk {
                         start,
                         agent_id,
                         name,
+                        status,
                         cards: nested,
                         open,
                         open_card,
                         active,
+                        finished,
                     });
                 }
             }
@@ -712,21 +891,38 @@ impl Desk {
         let old_len = self.scroller_sigs.len();
         let new_len = sigs.len();
 
-        if target_changed || new_len < old_len || new_len == 0 {
-            self.scroller.update(cx, |s, cx| s.reset(new_len, cx));
-        } else {
-            if new_len > old_len {
-                let added = new_len - old_len;
-                self.scroller.update(cx, |s, cx| {
-                    s.append(added, cx);
-                });
+        if target_changed || old_len == 0 || new_len == 0 {
+            if target_changed || old_len != new_len || self.scroller_sigs != sigs {
+                self.scroller.update(cx, |s, cx| s.reset(new_len, cx));
             }
-            for (idx, (old, new)) in self.scroller_sigs.iter().zip(sigs.iter()).enumerate() {
-                if old != new {
-                    self.scroller.update(cx, |s, cx| {
-                        s.remeasure_items(idx..idx + 1, cx);
-                    });
+        } else {
+            let common_len = old_len.min(new_len);
+            let mut changed_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+            let mut run_start: Option<usize> = None;
+            for idx in 0..common_len {
+                if self.scroller_sigs[idx] != sigs[idx] {
+                    if run_start.is_none() {
+                        run_start = Some(idx);
+                    }
+                } else if let Some(start) = run_start.take() {
+                    changed_ranges.push(start..idx);
                 }
+            }
+            if let Some(start) = run_start {
+                changed_ranges.push(start..common_len);
+            }
+
+            if new_len != old_len || !changed_ranges.is_empty() {
+                self.scroller.update(cx, |s, cx| {
+                    if new_len > old_len {
+                        s.append(new_len - old_len, cx);
+                    } else if new_len < old_len {
+                        s.splice(new_len..old_len, 0, cx);
+                    }
+                    for range in changed_ranges {
+                        s.remeasure_items(range, cx);
+                    }
+                });
             }
         }
 
@@ -747,7 +943,9 @@ pub(crate) fn safe_image_lightbox_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_DATA_IMAGE_BYTES
-        || trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
     {
         return None;
     }
@@ -807,7 +1005,8 @@ pub(super) fn link_bare_markdown_images(source: &str) -> String {
 }
 
 fn opening_fence(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.strip_prefix("   ")
+    let trimmed = line
+        .strip_prefix("   ")
         .or_else(|| line.strip_prefix("  "))
         .or_else(|| line.strip_prefix(' '))
         .unwrap_or(line);
@@ -1068,19 +1267,23 @@ pub(super) fn render_transcript_row(
             start,
             agent_id,
             name,
+            status,
             cards,
             open,
             open_card,
             active,
+            finished,
         } => render_sub_agent_dropdown(
             &SubAgentDropdown {
                 start: *start,
                 agent_id,
                 name,
+                status,
                 cards,
                 open: *open,
                 open_card: open_card.as_deref(),
                 active: *active,
+                finished: *finished,
             },
             desk,
             cx,
@@ -1174,6 +1377,31 @@ fn menu_lines(items: &[String]) -> Vec<String> {
         .collect()
 }
 
+const STEP_LIST_VISIBLE_ITEMS: usize = 6;
+const STEP_LIST_SCROLL_MAX_H: f32 = 164.0;
+
+pub(super) fn step_list_scroll_limit(count: usize) -> Option<gpui::Pixels> {
+    (count > STEP_LIST_VISIBLE_ITEMS).then(|| px(STEP_LIST_SCROLL_MAX_H))
+}
+
+/// Wraps an expanded step list in a bounded `Scrollable` once it exceeds
+/// `STEP_LIST_VISIBLE_ITEMS`.
+///
+/// `MessageScroller` owns wheel events in the capture phase via `ScrollBounce`.
+/// `overflow_y_scrollbar` mounts an inner `ScrollBounce` so wheel input over
+/// the step list claims and scrolls the list instead of the outer transcript.
+fn step_list_container(id: SharedString, count: usize, list: Div) -> AnyElement {
+    if let Some(max_h) = step_list_scroll_limit(count) {
+        list.h(max_h)
+            .pr_3()
+            .overflow_y_scrollbar()
+            .id(id)
+            .into_any_element()
+    } else {
+        list.id(id).into_any_element()
+    }
+}
+
 fn render_tool_menu(
     start: usize,
     items: &[String],
@@ -1230,15 +1458,19 @@ fn render_tool_menu(
         .child(div().flex_1().min_w_0().truncate().child(summary));
     trigger = trigger.child(Tag::secondary().xsmall().child(format!("{}", lines.len())));
 
-    let body = v_flex()
-        .w_full()
-        .min_w_0()
-        .max_w_full()
-        .gap_1()
-        .pl_4()
-        .border_l_1()
-        .border_color(cx.theme().border)
-        .children(lines.iter().map(|item| tool_text_block(item, cx)));
+    let body = step_list_container(
+        SharedString::from(format!("tool-list-{start}")),
+        lines.len(),
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .max_w_full()
+            .gap_1()
+            .pl_4()
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .children(lines.iter().map(|item| tool_text_block(item, cx))),
+    );
 
     Collapsible::new()
         .open(open)
@@ -1330,12 +1562,9 @@ fn render_agent_board(
         }
 
         let mut list = v_flex()
-            .id(SharedString::from(format!("agent-tools-{start}-{name}")))
             .w_full()
             .min_w_0()
             .max_w_full()
-            .max_h(px(220.))
-            .overflow_scroll()
             .gap_1()
             .pl_4()
             .border_l_1()
@@ -1343,6 +1572,11 @@ fn render_agent_board(
         for text in &agent.tools {
             list = list.child(tool_text_block(text, cx));
         }
+        let body = step_list_container(
+            SharedString::from(format!("agent-tools-{start}-{name}")),
+            agent.tools.len(),
+            list,
+        );
 
         column = column.child(
             Collapsible::new()
@@ -1352,7 +1586,7 @@ fn render_agent_board(
                 .min_w_0()
                 .gap_1()
                 .child(trigger)
-                .content(list),
+                .content(body),
         );
     }
     column.into_any_element()
@@ -1363,10 +1597,12 @@ struct SubAgentDropdown<'a> {
     start: usize,
     agent_id: &'a str,
     name: &'a str,
+    status: &'a str,
     cards: &'a [ToolCard],
     open: bool,
     open_card: Option<&'a str>,
     active: bool,
+    finished: bool,
 }
 
 fn render_sub_agent_dropdown(
@@ -1378,21 +1614,26 @@ fn render_sub_agent_dropdown(
         start,
         agent_id,
         name,
+        status,
         cards,
         open,
         open_card,
         active,
+        finished,
     } = *row;
+    let interactive = !cards.is_empty();
     let chevron = if open {
         IconName::ChevronDown
     } else {
         IconName::ChevronRight
     };
-    let summary: SharedString = cards
-        .last()
-        .map(|card| clip_preview(&card.title))
-        .unwrap_or_default()
-        .into();
+    let display_name = humanize_agent_name(name);
+    let summary: SharedString = status.to_string().into();
+    let step_badge = if cards.len() == 1 {
+        "1 step".to_string()
+    } else {
+        format!("{} steps", cards.len())
+    };
     let toggle_id = agent_id.to_string();
     let desk_handle = desk.clone();
     let trigger = h_flex()
@@ -1405,21 +1646,30 @@ fn render_sub_agent_dropdown(
         .rounded(cx.theme().radius)
         .gap_2()
         .items_center()
-        .cursor_pointer()
-        .hover(|row| row.bg(cx.theme().list_hover))
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            desk_handle.update(cx, |desk, cx| {
-                desk.toggle_agent(start, toggle_id.clone());
-                cx.notify();
-            });
+        .when(interactive, |row| {
+            row.cursor_pointer()
+                .hover(|row| row.bg(cx.theme().list_hover))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    desk_handle.update(cx, |desk, cx| {
+                        desk.toggle_agent(start, toggle_id.clone());
+                        cx.notify();
+                    });
+                })
+                .child(
+                    Icon::new(chevron)
+                        .xsmall()
+                        .text_color(cx.theme().muted_foreground),
+                )
         })
-        .child(
-            Icon::new(chevron)
-                .xsmall()
-                .text_color(cx.theme().muted_foreground),
-        )
         .when(active, |row| {
             row.child(Spinner::new().xsmall().color(cx.theme().ring))
+        })
+        .when(finished && !is_sub_agent_fault(status), |row| {
+            row.child(
+                Icon::new(IconName::Check)
+                    .xsmall()
+                    .text_color(cx.theme().muted_foreground),
+            )
         })
         .child(
             div()
@@ -1429,7 +1679,7 @@ fn render_sub_agent_dropdown(
                 .text_sm()
                 .text_color(cx.theme().foreground)
                 .truncate()
-                .child(clip_preview(name)),
+                .child(clip_preview(&display_name)),
         )
         .child(
             div()
@@ -1440,25 +1690,29 @@ fn render_sub_agent_dropdown(
                 .truncate()
                 .child(summary),
         )
-        .when(!cards.is_empty(), |row| {
-            row.child(Tag::secondary().xsmall().child(format!("{}", cards.len())))
+        .when(interactive, |row| {
+            row.child(Tag::secondary().xsmall().child(step_badge))
         });
-    let body = v_flex()
-        .id(SharedString::from(format!(
-            "sub-agent-tools-{start}-{agent_id}"
-        )))
-        .w_full()
-        .min_w_0()
-        .max_w_full()
-        .gap_1()
-        .pl_4()
-        .border_l_1()
-        .border_color(cx.theme().border)
-        .children(cards.iter().map(|card| {
-            let card_open = open_card == Some(card.id.as_str());
-            let card_active = active && card.output.is_empty();
-            render_tool_card(card, card_open, card_active, desk, cx)
-        }));
+    if !interactive {
+        return trigger.into_any_element();
+    }
+    let body = step_list_container(
+        SharedString::from(format!("sub-agent-tools-{start}-{agent_id}")),
+        cards.len(),
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .max_w_full()
+            .gap_1()
+            .pl_4()
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .children(cards.iter().map(|card| {
+                let card_open = open_card == Some(card.id.as_str());
+                let card_active = active && card.output.is_empty();
+                render_tool_card(card, card_open, card_active, desk, cx)
+            })),
+    );
     Collapsible::new()
         .open(open)
         .motion_id(SharedString::from(format!(
@@ -1582,12 +1836,7 @@ fn render_tool_card(
     }
     if !output.is_empty() {
         body = body.child(tool_section(
-            &card.id,
-            "output",
-            "Output",
-            &output,
-            false,
-            cx,
+            &card.id, "output", "Output", &output, false, cx,
         ));
     }
 
@@ -1791,7 +2040,11 @@ pub(super) fn tool_section(
         .text_color(cx.theme().foreground)
         .text_xs();
     if structured {
-        body = body.child(research_activity_view(&format!("{card_id}-{kind}"), &lines, cx));
+        body = body.child(research_activity_view(
+            &format!("{card_id}-{kind}"),
+            &lines,
+            cx,
+        ));
     } else {
         for (index, line) in lines.iter().enumerate() {
             body = body.child(
@@ -1957,10 +2210,7 @@ impl ResearchSummary {
                 summary.phase = Some(label);
                 let note = clean_phase_note(body);
                 if !note.is_empty() {
-                    let same_as_last = summary
-                        .notes
-                        .last()
-                        .is_some_and(|(_, prev)| prev == &note);
+                    let same_as_last = summary.notes.last().is_some_and(|(_, prev)| prev == &note);
                     if !same_as_last {
                         summary.notes.push((label, note.clone()));
                     }
@@ -2204,7 +2454,11 @@ fn live_research_card(card: &ToolCard, lines: &[String], cx: &App) -> AnyElement
     }
 
     if !summary.queries.is_empty() {
-        shell = shell.child(research_queries_group(&summary.queries, Some(LIVE_QUERY_CAP), cx));
+        shell = shell.child(research_queries_group(
+            &summary.queries,
+            Some(LIVE_QUERY_CAP),
+            cx,
+        ));
     }
 
     if !summary.reads.is_empty() {
@@ -2243,11 +2497,10 @@ fn research_activity_view(feed_id: &str, lines: &[String], cx: &App) -> AnyEleme
     }
 
     if !summary.sources.is_empty() {
-        let mut list = v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_1()
-            .child(feed_label(&format!("Sources ({})", summary.sources.len()), cx));
+        let mut list = v_flex().w_full().min_w_0().gap_1().child(feed_label(
+            &format!("Sources ({})", summary.sources.len()),
+            cx,
+        ));
         for source in &summary.sources {
             list = list.child(
                 h_flex()
@@ -2481,11 +2734,12 @@ mod tests {
     use mancer_protocol::{MemoryMarker, PermissionRequest, RequestId, ToolKind};
 
     use super::{
-        Block, Entry, ToolCard, ToolFace, agent_rows, append_reply, append_thinking,
-        awaiting_model, clip_preview, describe, has_conversation, live_feed_lines, memory_mark,
-        ResearchSummary, clean_phase_note, lightbox_target, link_bare_markdown_images,
-        plain_message_html, plain_tool, safe_text_view_link, sub_agent_card, tool_body_lines,
-        tool_card_label, tool_text_lines, transcript_blocks, visible_tool_line,
+        Block, Entry, ResearchSummary, ToolCard, ToolFace, active_action_label, agent_rows,
+        append_reply, append_thinking, awaiting_model, clean_phase_note, clip_preview, describe,
+        has_conversation, humanize_agent_name, lightbox_target, link_bare_markdown_images,
+        live_feed_lines, memory_mark, plain_message_html, plain_tool, safe_text_view_link,
+        step_list_scroll_limit, sub_agent_card, sub_agent_status_label, sub_agent_summary_card,
+        tool_body_lines, tool_card_label, tool_text_lines, transcript_blocks, visible_tool_line,
     };
 
     #[test]
@@ -2585,7 +2839,10 @@ mod tests {
         assert_eq!(summary.notes.len(), 2);
         assert_eq!(summary.queries, vec!["Fresno California official city"]);
         assert_eq!(summary.reads, vec!["fresno.gov/community"]);
-        assert_eq!(summary.domains, vec!["visitfresnocounty.org", "en.wikipedia.org"]);
+        assert_eq!(
+            summary.domains,
+            vec!["visitfresnocounty.org", "en.wikipedia.org"]
+        );
         assert_eq!(summary.sources.len(), 3);
         assert_eq!(summary.counts_label(), "1 search · 1 page read · 3 sources");
         assert_eq!(clean_phase_note("Approve the plan."), "");
@@ -2673,7 +2930,38 @@ mod tests {
         });
         assert!(awaiting_model(&[
             Entry::User("weather".to_string()),
+            finished_tool.clone(),
+        ]));
+
+        let running_sibling = Entry::Tool(ToolCard {
+            id: "agent-a-call-1".to_string(),
+            title: "Gates evidence: Reading host.rs".to_string(),
+            input: String::new(),
+            output: String::new(),
+            changes: Vec::new(),
+        });
+        let finished_sibling = Entry::Tool(ToolCard {
+            id: "agent-b-call-1".to_string(),
+            title: "Build docs: Reading Cargo.toml".to_string(),
+            input: String::new(),
+            output: "ok".to_string(),
+            changes: Vec::new(),
+        });
+        assert!(!awaiting_model(&[
+            Entry::User("implement".to_string()),
+            running_sibling,
+            finished_sibling,
+        ]));
+        assert!(awaiting_model(&[
+            Entry::User("implement".to_string()),
             finished_tool,
+            Entry::Tool(ToolCard {
+                id: "agent-b-call-2".to_string(),
+                title: "Build docs: Reading Cargo.toml".to_string(),
+                input: String::new(),
+                output: "ok".to_string(),
+                changes: Vec::new(),
+            }),
         ]));
     }
 
@@ -2705,6 +2993,40 @@ mod tests {
         };
         if lines.len() != 1 || text != "Hello **there**" {
             return Err(format!("reply was {text}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reply_joins_across_child_agent_cards_but_splits_on_parent_tool() -> Result<(), String> {
+        let mut lines = Vec::new();
+        append_reply(&mut lines, true, "The judges have not yet");
+        lines.push(named_card("agent-abc", "implementer"));
+        lines.push(named_card("agent-abc-1", "implementer: List ."));
+        append_reply(&mut lines, true, " run.");
+        if lines.len() != 3 {
+            return Err(format!("expected 3 lines, got {}", lines.len()));
+        }
+        let Entry::Reply(text) = &lines[0] else {
+            return Err("first line was not a reply".to_string());
+        };
+        if text != "The judges have not yet run." {
+            return Err(format!("reply was {text}"));
+        }
+
+        lines.push(named_card("call-9", "Run cargo test"));
+        append_reply(&mut lines, true, "After tool.");
+        if lines.len() != 5 {
+            return Err(format!(
+                "expected split after parent tool, got {}",
+                lines.len()
+            ));
+        }
+        let Entry::Reply(after) = &lines[4] else {
+            return Err("last line was not a reply".to_string());
+        };
+        if after != "After tool." {
+            return Err(format!("after was {after}"));
         }
         Ok(())
     }
@@ -2762,10 +3084,13 @@ mod tests {
     fn sub_agent_cards_group_by_agent_and_parent_cards_stay_open() -> Result<(), String> {
         let lines = vec![
             Entry::User("go".to_string()),
+            named_card("parent-0", "Started Project inventory, Types"),
+            named_card("agent-aaa", "Project inventory"),
             named_card("parent-1", "Wait for agents"),
             named_card("agent-aaa-1", "Project inventory: List ."),
             named_card("agent-bbb-1", "Types: Read types.ts"),
             named_card("agent-aaa-2", "Project inventory: Read README.md"),
+            named_card("agent-ccc", "review-tests"),
             named_card("call-9", "Run echo a: b"),
             Entry::Reply("done".to_string()),
             named_card("agent-aaa-3", "Project inventory: Read App.tsx"),
@@ -2774,23 +3099,100 @@ mod tests {
         let labels: Vec<String> = blocks.iter().map(block_label).collect();
         let expected = [
             "line 0",
-            "card 1",
-            "agent aaa @2 [2, 4]",
-            "agent bbb @3 [3]",
-            "card 5",
-            "line 6",
-            "agent aaa @7 [7]",
+            "agent aaa @2 [4, 6]",
+            "agent bbb @5 [5]",
+            "agent ccc @7 []",
+            "card 8",
+            "line 9",
+            "agent aaa @10 [10]",
         ];
         if labels != expected {
             return Err(format!("blocks were {labels:?}"));
         }
-        let Block::SubAgent { name, .. } = &blocks[2] else {
+        let Block::SubAgent { name, summary, .. } = &blocks[1] else {
             return Err("the inventory group was missing".to_string());
         };
-        if name != "Project inventory" {
-            return Err(name.clone());
+        if name != "Project inventory" || *summary != Some(2) {
+            return Err(format!("{name} / {summary:?}"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn human_labels_and_statuses_are_readable() -> Result<(), String> {
+        assert_eq!(humanize_agent_name("review-core"), "Review core");
+        assert_eq!(humanize_agent_name("review_tests"), "Review tests");
+        assert_eq!(
+            humanize_agent_name("Project inventory"),
+            "Project inventory"
+        );
+        assert_eq!(humanize_agent_name("Explorer"), "Explorer");
+        assert_eq!(humanize_agent_name("state.rs"), "state.rs");
+
+        assert_eq!(active_action_label("Read state.rs"), "Reading state.rs");
+        assert_eq!(
+            active_action_label("Run cargo clippy"),
+            "Running cargo clippy"
+        );
+        assert_eq!(active_action_label("Search foo"), "Searching foo");
+        assert_eq!(active_action_label("Custom tool"), "Custom tool");
+
+        let card = ToolCard {
+            id: "agent-abc-1".to_string(),
+            title: "Run cargo clippy".to_string(),
+            input: String::new(),
+            output: String::new(),
+            changes: Vec::new(),
+        };
+        assert_eq!(sub_agent_status_label(true, false, "", &[]), "Starting...");
+        assert_eq!(
+            sub_agent_status_label(true, false, "", std::slice::from_ref(&card)),
+            "Running cargo clippy"
+        );
+        assert_eq!(
+            sub_agent_status_label(false, true, "all good", std::slice::from_ref(&card)),
+            "Done"
+        );
+        assert_eq!(
+            sub_agent_status_label(
+                false,
+                true,
+                "shell cargo clippy\nFailed: build failed",
+                std::slice::from_ref(&card),
+            ),
+            "Failed: build failed"
+        );
+
+        let summary_card = ToolCard {
+            id: "agent-abc".to_string(),
+            title: "review-core".to_string(),
+            input: String::new(),
+            output: String::new(),
+            changes: Vec::new(),
+        };
+        assert_eq!(
+            sub_agent_summary_card(&summary_card),
+            Some(("abc", "review-core"))
+        );
+        assert_eq!(sub_agent_summary_card(&card), None);
+
+        let only_plumbing = vec![
+            Entry::User("review".to_string()),
+            named_card("call-1", "Waiting for agents"),
+        ];
+        if !awaiting_model(&only_plumbing) {
+            return Err("coordination plumbing hid the Thinking indicator".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn step_lists_scroll_after_six_items() {
+        assert_eq!(step_list_scroll_limit(0), None);
+        assert_eq!(step_list_scroll_limit(5), None);
+        assert_eq!(step_list_scroll_limit(6), None);
+        assert_eq!(step_list_scroll_limit(7), Some(gpui::px(164.)));
+        assert_eq!(step_list_scroll_limit(20), Some(gpui::px(164.)));
     }
 
     #[test]
@@ -3311,5 +3713,316 @@ mod tests {
                 resume_user: Some(0),
             } if thread_id == "main" && text == "first ask"
         ));
+    }
+
+    #[gpui::test]
+    fn step_list_scrolls_inside_message_scroller_without_pushing_content_down(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+            ParentElement as _, Render, ScrollDelta, ScrollEvent, SharedString, Styled as _, div,
+            point, px,
+        };
+        use gpui_kit::component::collapsible::Collapsible;
+        use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+        use gpui_kit::component::v_flex;
+
+        use super::step_list_container;
+
+        struct StepListHarness {
+            scroller: Entity<MessageScrollerState>,
+        }
+
+        impl Render for StepListHarness {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let scroller = MessageScroller::new(
+                    "test-transcript",
+                    self.scroller.clone(),
+                    |index, _window, _cx| match index {
+                        0 => div()
+                            .h(px(400.))
+                            .child("Earlier message")
+                            .into_any_element(),
+                        1 => Collapsible::new()
+                            .open(true)
+                            .motion_id("test-agent-col")
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .debug_selector(|| "trigger".to_string())
+                                    .h(px(28.))
+                                    .child("Review code"),
+                            )
+                            .content(step_list_container(
+                                SharedString::from("test-step-list"),
+                                20,
+                                v_flex().w_full().gap_1().children((0..20).map(|idx| {
+                                    div()
+                                        .debug_selector(move || format!("step-row-{idx}"))
+                                        .h(px(28.))
+                                        .child(format!("Read file_{idx}.rs"))
+                                })),
+                            ))
+                            .into_any_element(),
+                        _ => div()
+                            .debug_selector(|| "below-row".to_string())
+                            .h(px(40.))
+                            .child("Content below")
+                            .into_any_element(),
+                    },
+                );
+                div().size_full().child(scroller)
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let scroller_holder: std::rc::Rc<std::cell::RefCell<Option<Entity<MessageScrollerState>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let scroller_slot = scroller_holder.clone();
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let scroller = cx.new(|cx| MessageScrollerState::new(3, cx));
+            *scroller_slot.borrow_mut() = Some(scroller.clone());
+            StepListHarness { scroller }
+        });
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+        let _ = cx.refresh();
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+        let _ = cx.refresh();
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+
+        let Some(row0_before) = cx.debug_bounds("step-row-0") else {
+            panic!("step-row-0 should be painted");
+        };
+        let Some(below_bounds) = cx.debug_bounds("below-row") else {
+            panic!("below-row should be painted");
+        };
+        // Expanded list stays bounded around STEP_LIST_SCROLL_MAX_H instead of pushing below-row down by 20 rows (~640px).
+        let list_span = below_bounds.origin.y - row0_before.origin.y;
+        assert!(
+            list_span >= px(160.) && list_span < px(220.),
+            "expanded step list height out of expected bounded range: span={list_span:?}"
+        );
+
+        let Some(scroller) = scroller_holder.borrow().clone() else {
+            panic!("scroller initialized");
+        };
+        let outer_before = cx.read(|cx| scroller.read(cx).logical_scroll_top());
+
+        // Scroll downward with a pixel-delta trackpad gesture inside the step list.
+        let scroll_point = point(
+            row0_before.origin.x + px(40.),
+            row0_before.origin.y + px(40.),
+        );
+        cx.simulate_event(ScrollEvent {
+            position: scroll_point,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+
+        let Some(row0_after_pixels) = cx.debug_bounds("step-row-0") else {
+            panic!("step-row-0 bounds after pixel scroll");
+        };
+        assert!(
+            row0_after_pixels.origin.y < row0_before.origin.y - px(50.),
+            "step list did not scroll on pixel wheel: before={row0_before:?}, after={row0_after_pixels:?}"
+        );
+
+        // Scroll further downward with a line-delta mouse wheel inside the step list.
+        cx.simulate_event(ScrollEvent {
+            position: scroll_point,
+            delta: ScrollDelta::Lines(point(0.0, -3.0)),
+            ..Default::default()
+        });
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+
+        let Some(row0_after_lines) = cx.debug_bounds("step-row-0") else {
+            panic!("step-row-0 bounds after line scroll");
+        };
+        let outer_after = cx.read(|cx| scroller.read(cx).logical_scroll_top());
+
+        assert!(
+            row0_after_lines.origin.y < row0_after_pixels.origin.y - px(10.),
+            "step list did not scroll on line wheel: before={row0_after_pixels:?}, after={row0_after_lines:?}"
+        );
+        assert_eq!(
+            outer_after.item_ix, outer_before.item_ix,
+            "outer MessageScroller should not have scrolled while scrolling the step list"
+        );
+        assert_eq!(
+            outer_after.offset_in_item, outer_before.offset_in_item,
+            "outer MessageScroller offset changed while scrolling the step list"
+        );
+    }
+
+    #[gpui::test]
+    fn shrinking_waiting_row_splices_without_resetting_scroll_position(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::rc::Rc;
+
+        use gpui::{Context, Entity, Render, Window, div, prelude::*, px};
+        use gpui_kit::component::message_scroller::MessageScroller;
+        use mancer_protocol::TurnSource;
+
+        use super::{Entry, ToolCard, render_transcript_row};
+        use crate::session::Link;
+
+        struct TranscriptProbe {
+            desk: Entity<crate::desk::Desk>,
+        }
+
+        impl Render for TranscriptProbe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let rows = Rc::new(
+                    self.desk
+                        .update(cx, |desk, cx| desk.sync_transcript_states(cx)),
+                );
+                let scroller = self.desk.read(cx).scroller.clone();
+                let desk_handle = self.desk.clone();
+                div().w(px(720.)).h(px(260.)).child(MessageScroller::new(
+                    "transcript-probe",
+                    scroller,
+                    move |index, _, cx| {
+                        let Some(row) = rows.get(index) else {
+                            return div().into_any_element();
+                        };
+                        render_transcript_row(row, index, &desk_handle, cx)
+                    },
+                ))
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_mancer_theme(cx);
+        });
+
+        let target = TurnSource::Chief {
+            thread_id: "main".to_string(),
+        };
+        let (view, cx) = cx.add_window_view({
+            let target = target.clone();
+            move |window, cx| {
+                let desk = cx.new(|cx| {
+                    let mut desk = crate::desk::Desk::build_for_window(Link::pair().0, window, cx);
+                    desk.thread.target = Some(target.clone());
+                    desk.thread.chosen = true;
+                    for i in 0..8 {
+                        desk.lines.push(Entry::User(format!("User turn {i}")));
+                        desk.lines
+                            .push(Entry::Reply(format!("Assistant reply {i}\nline 2\nline 3")));
+                    }
+                    desk.lines.push(Entry::Tool(ToolCard {
+                        id: "agent-1-call-1".to_string(),
+                        title: "Gates evidence: Reading host.rs".to_string(),
+                        input: String::new(),
+                        output: "ok".to_string(),
+                        changes: Vec::new(),
+                    }));
+                    desk.runs.insert(
+                        target,
+                        crate::desk::ActiveRun {
+                            title: "Chief".to_string(),
+                            lines: Vec::new(),
+                            tools: super::ToolFace::new(),
+                            held: String::new(),
+                            tool_open: None,
+                            open_tool: None,
+                            agent_open: None,
+                            parked: false,
+                            seeded_from_history: true,
+                            received_chunk: true,
+                        },
+                    );
+                    desk
+                });
+                TranscriptProbe { desk }
+            }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+
+        let scroller = cx.read(|cx| view.read(cx).desk.read(cx).scroller.clone());
+        let len_with_wait = cx.read(|cx| scroller.read(cx).item_count());
+
+        // Scroll up to read earlier messages; tail following must stop.
+        cx.update(|window, cx| {
+            scroller.update(cx, |s, cx| {
+                assert!(s.scroll_to_item(2, cx));
+            });
+            _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+
+        let (following_before, top_before) = cx.read(|cx| {
+            let s = scroller.read(cx);
+            (s.is_following_tail(), s.logical_scroll_top())
+        });
+        assert!(
+            !following_before,
+            "scrolled-up reader stopped tail following"
+        );
+        assert_eq!(top_before.item_ix, 2);
+
+        // Append a running tool into the same SubAgent block so `Waiting` disappears
+        // and the row count shrinks by 1 (`new_len < old_len`).
+        cx.update(|window, cx| {
+            view.update(cx, |probe, cx| {
+                probe.desk.update(cx, |desk, cx| {
+                    desk.lines.push(Entry::Tool(ToolCard {
+                        id: "agent-1-call-2".to_string(),
+                        title: "Gates evidence: Reading tests.rs".to_string(),
+                        input: String::new(),
+                        output: String::new(),
+                        changes: Vec::new(),
+                    }));
+                    cx.notify();
+                });
+                cx.notify();
+            });
+            _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+
+        let (len_without_wait, following_after, top_after) = cx.read(|cx| {
+            let s = scroller.read(cx);
+            (
+                s.item_count(),
+                s.is_following_tail(),
+                s.logical_scroll_top(),
+            )
+        });
+        assert_eq!(len_without_wait + 1, len_with_wait);
+        assert!(
+            !following_after,
+            "removing Waiting row reset scroll back to tail following"
+        );
+        assert_eq!(
+            top_after.item_ix, top_before.item_ix,
+            "removing Waiting row jumped scroll item from {} to {}",
+            top_before.item_ix, top_after.item_ix
+        );
     }
 }

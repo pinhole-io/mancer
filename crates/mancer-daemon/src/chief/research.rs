@@ -541,7 +541,9 @@ mod tests {
         assert_eq!(
             feed_lines(&ResearchEvent::Phase {
                 node: ResearchNode::ContextSearch,
-                preview: "## Planning\nFind [Fresno](https://www.fresno.gov/).\n\n## Gathering\nApprove.".into(),
+                preview:
+                    "## Planning\nFind [Fresno](https://www.fresno.gov/).\n\n## Gathering\nApprove."
+                        .into(),
             }),
             vec![format!(
                 "Gathering  ## Planning{b}Find [Fresno](https://www.fresno.gov/).{b}{b}## Gathering{b}Approve.",

@@ -595,6 +595,17 @@ async fn run_agent_exec(
                             update.replace_steps,
                         );
                     }
+                    UpdateKind::Usage => {
+                        if let Some(usage) = update.usage
+                            && usage.size > 0
+                        {
+                            update_hub.send_event(ServerNotice::Usage {
+                                source: update_source.clone(),
+                                used: usage.used,
+                                size: usage.size,
+                            });
+                        }
+                    }
                     UpdateKind::Assistant
                     | UpdateKind::ToolCall
                     | UpdateKind::Thinking
@@ -724,6 +735,15 @@ async fn run_agent_exec(
                             false,
                             false,
                         );
+                    }
+                    TurnTrace::Usage { used, size } => {
+                        if live && size > 0 {
+                            update_hub.send_event(ServerNotice::Usage {
+                                source: update_source.clone(),
+                                used,
+                                size,
+                            });
+                        }
                     }
                     TurnTrace::Tool(text) => {
                         if text.is_empty() {

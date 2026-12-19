@@ -37,8 +37,8 @@ use crate::bots::BotHost;
 use crate::jobs::JobHost;
 use crate::mcp::SessionDesk;
 use crate::models::{
-    assemble_model_list, build_completer, provider_credentials, resolve_model_list_best_effort,
-    resolve_model_list_strict,
+    assemble_model_list, build_completer, context_usage, provider_credentials,
+    resolve_model_list_best_effort, resolve_model_list_strict,
 };
 use crate::server::Hub;
 use crate::services::ServiceHost;
@@ -109,6 +109,8 @@ struct ChiefThreadState {
     plan_title: String,
     plan_body: String,
     plan: Vec<PlanStep>,
+    /// Last reported prompt token count for this thread.
+    used_tokens: u64,
 }
 
 fn new_chief_thread(id: String, folder: Option<String>) -> ChiefThreadState {
@@ -123,6 +125,7 @@ fn new_chief_thread(id: String, folder: Option<String>) -> ChiefThreadState {
         plan_title: String::new(),
         plan_body: String::new(),
         plan: Vec::new(),
+        used_tokens: 0,
     }
 }
 
@@ -205,6 +208,7 @@ impl ChiefHost {
             plan,
             plan_title,
             plan_body,
+            used_tokens,
         ) = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let tid = resolve_chief_thread_id(thread_id);
@@ -229,6 +233,7 @@ impl ChiefHost {
             let plan = entry.plan.clone();
             let plan_title = entry.plan_title.clone();
             let plan_body = entry.plan_body.clone();
+            let used_tokens = entry.used_tokens;
             let model = guard.model.clone();
             let thinking = guard.thinking.clone();
             save_state(&self.state_path, &guard);
@@ -243,6 +248,7 @@ impl ChiefHost {
                 plan,
                 plan_title,
                 plan_body,
+                used_tokens,
             )
         };
 
@@ -251,6 +257,7 @@ impl ChiefHost {
             (!model.trim().is_empty()).then_some(model.as_str()),
             (!thinking.trim().is_empty()).then_some(thinking.as_str()),
         );
+        let usage = context_usage(&list.current, used_tokens);
 
         OpenedThread {
             target: TurnSource::Chief { thread_id: tid },
@@ -266,6 +273,7 @@ impl ChiefHost {
             plan,
             plan_title,
             plan_body,
+            usage,
             records: Vec::new(),
             log_seq: 0,
         }
@@ -306,6 +314,7 @@ impl ChiefHost {
             if let Some(entry) = guard.threads.get_mut(&tid) {
                 entry.lines.clear();
                 entry.transcript.clear();
+                entry.used_tokens = 0;
                 entry.updated_at = utc_stamp();
             }
             let folder = guard
@@ -340,22 +349,37 @@ impl ChiefHost {
     }
 
     pub(crate) async fn set_model(&self, model: &str) -> ModelList {
-        let (saved_model, saved_thinking) = {
+        let (saved_model, saved_thinking, thread_usage) = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let trimmed = model.trim();
             if !trimmed.is_empty() {
                 guard.model = trimmed.to_string();
                 save_state(&self.state_path, &guard);
             }
-            (guard.model.clone(), guard.thinking.clone())
+            let tracked = guard
+                .threads
+                .iter()
+                .map(|(id, entry)| (id.clone(), entry.used_tokens))
+                .collect::<Vec<_>>();
+            (guard.model.clone(), guard.thinking.clone(), tracked)
         };
-        resolve_model_list_best_effort(
+        let list = resolve_model_list_best_effort(
             &self.http,
             &self.settings,
             (!saved_model.trim().is_empty()).then_some(saved_model.as_str()),
             (!saved_thinking.trim().is_empty()).then_some(saved_thinking.as_str()),
         )
-        .await
+        .await;
+        for (thread_id, used) in thread_usage {
+            if let Some(usage) = context_usage(&list.current, used) {
+                self.hub.send_event(ServerNotice::Usage {
+                    source: TurnSource::Chief { thread_id },
+                    used: usage.used,
+                    size: usage.size,
+                });
+            }
+        }
+        list
     }
 
     pub(crate) fn set_thinking(&self, level: &str) {
@@ -626,12 +650,18 @@ impl ChiefHost {
             text: outcome.reply.clone(),
         });
 
-        {
+        let reported_used = outcome.usage.map(|u| u64::from(u.prompt_tokens));
+        let final_used = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut used = reported_used.unwrap_or(0);
             if let Some(entry) = guard.threads.get_mut(thread_id) {
                 entry.lines.extend(new_lines);
                 entry.transcript = outcome.transcript;
                 entry.loop_state = None;
+                if let Some(tokens) = reported_used {
+                    entry.used_tokens = tokens;
+                }
+                used = entry.used_tokens;
                 entry.updated_at = utc_stamp();
                 if thread_id != CHIEF_DEFAULT_THREAD
                     && entry.title == "Chief"
@@ -641,6 +671,14 @@ impl ChiefHost {
                 }
             }
             save_state(&self.state_path, &guard);
+            used
+        };
+        if let Some(usage) = context_usage(&model, final_used) {
+            self.hub.send_event(ServerNotice::Usage {
+                source: source.clone(),
+                used: usage.used,
+                size: usage.size,
+            });
         }
 
         if let (Some(state), Some(pkt)) = (&self.porque, porque_packet.as_ref()) {
@@ -686,6 +724,7 @@ fn truncate_chief_entry_before_user(entry: &mut ChiefThreadState, user_index: u3
         }
     }
     entry.transcript.truncate(cut_transcript);
+    entry.used_tokens = 0;
     entry.loop_state = None;
     entry.updated_at = utc_stamp();
 }
@@ -822,6 +861,7 @@ fn load_state(path: &Path) -> PersistedChiefState {
                         .cloned()
                         .and_then(|value| serde_json::from_value::<Vec<PlanStep>>(value).ok())
                         .unwrap_or_default(),
+                    used_tokens: item.get("used_tokens").and_then(Value::as_u64).unwrap_or(0),
                 },
             );
         }
@@ -849,6 +889,7 @@ fn save_state(path: &Path, state: &PersistedChiefState) {
                 "plan_title": entry.plan_title,
                 "plan_body": entry.plan_body,
                 "plan": entry.plan,
+                "used_tokens": entry.used_tokens,
             })
         })
         .collect();
@@ -1376,6 +1417,39 @@ mod tests {
 
         let saved = std::fs::read_to_string(tmp.path().join("chief/state.json"))?;
         assert!(!saved.contains("try again"));
+        Ok(())
+    }
+
+    #[test]
+    fn chief_state_persists_used_tokens_and_resets_on_clear()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let state_path = tmp.path().join("state.json");
+        let mut entry = super::new_chief_thread("main".to_string(), None);
+        entry.used_tokens = 14_250;
+        let mut state = super::PersistedChiefState {
+            model: "openai:gpt-6-luna".to_string(),
+            thinking: "none".to_string(),
+            threads: std::collections::BTreeMap::new(),
+        };
+        state.threads.insert("main".to_string(), entry);
+        super::save_state(&state_path, &state);
+
+        let loaded = super::load_state(&state_path);
+        assert_eq!(
+            loaded.threads.get("main").map(|t| t.used_tokens),
+            Some(14_250)
+        );
+        let usage = super::context_usage(&loaded.model, 14_250);
+        assert!(usage.is_some_and(|u| u.used == 14_250 && u.size > 14_250));
+
+        let mut truncated = loaded
+            .threads
+            .get("main")
+            .cloned()
+            .ok_or("missing main thread")?;
+        super::truncate_chief_entry_before_user(&mut truncated, 0);
+        assert_eq!(truncated.used_tokens, 0);
         Ok(())
     }
 }

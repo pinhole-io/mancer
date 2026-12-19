@@ -112,9 +112,10 @@ impl<T> Future for AbortOnDrop<T> {
         match Pin::new(&mut self.0).poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(result)) => Poll::Ready(result),
-            Poll::Ready(Err(err)) => {
-                Poll::Ready(Err(io::Error::other(format!("image fetch task failed: {err}")).into()))
-            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(io::Error::other(format!(
+                "image fetch task failed: {err}"
+            ))
+            .into())),
         }
     }
 }
@@ -189,8 +190,8 @@ async fn fetch_public_image(
                 }
             }
 
-            let status_code = StatusCode::from_u16(status.as_u16())
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let status_code =
+                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let mut builder = Response::builder().status(status_code);
             if let Some(ct) = content_type {
                 builder = builder.header(CONTENT_TYPE, ct);

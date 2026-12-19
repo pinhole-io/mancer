@@ -56,6 +56,8 @@ pub struct AcpOpened {
     pub plan_title: String,
     /// Markdown kept from the newest plan document in the load.
     pub plan_body: String,
+    /// Latest context window usage from a `usage_update` session update.
+    pub usage: Option<mancer_protocol::ContextUsage>,
 }
 
 /// One plan restored from a session load.
@@ -271,19 +273,27 @@ fn select_ids(options: &SessionConfigSelectOptions) -> Vec<String> {
     }
 }
 
+/// Captured session state assembled when opening or loading a thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OpenedState {
+    pub lines: Vec<AcpLine>,
+    pub commands: Vec<AcpCommand>,
+    pub plan: AcpPlan,
+    pub usage: Option<mancer_protocol::ContextUsage>,
+}
+
 pub(crate) fn opened_from(
     id: &str,
     preview: &str,
     updated_at: &str,
     options: &[SessionConfigOption],
     folder: &str,
-    lines: Vec<AcpLine>,
-    commands: Vec<AcpCommand>,
-    plan: AcpPlan,
+    state: OpenedState,
 ) -> AcpOpened {
     let picked = picker(options);
     let preview = if preview.is_empty() {
-        lines
+        state
+            .lines
             .iter()
             .find(|line| line.role == "user" && !line.text.is_empty())
             .map(|line| clip_preview(&line.text))
@@ -305,12 +315,22 @@ pub(crate) fn opened_from(
         levels: picked.levels,
         models: picked.models,
         folder: folder.to_string(),
-        lines,
-        commands,
-        plan: plan.steps,
-        plan_title: plan.title,
-        plan_body: plan.body,
+        lines: state.lines,
+        commands: state.commands,
+        plan: state.plan.steps,
+        plan_title: state.plan.title,
+        plan_body: state.plan.body,
+        usage: state.usage,
     }
+}
+
+/// The last non-empty context window usage in a captured load.
+pub(crate) fn usage_from(updates: &[AgentUpdate]) -> Option<mancer_protocol::ContextUsage> {
+    updates
+        .iter()
+        .rev()
+        .filter_map(|update| update.usage)
+        .find(|usage| usage.size > 0)
 }
 
 /// The last plan in a captured load.
@@ -359,7 +379,7 @@ pub(crate) fn lines_from(updates: &[AgentUpdate]) -> Vec<AcpLine> {
             UpdateKind::Thinking => "thinking",
             UpdateKind::ToolCall => "tool",
             UpdateKind::User => "user",
-            UpdateKind::Plan | UpdateKind::Other => continue,
+            UpdateKind::Plan | UpdateKind::Usage | UpdateKind::Other => continue,
         };
         if update.text.is_empty() && role != "tool" {
             continue;
@@ -638,7 +658,17 @@ mod tests {
             ),
             AgentUpdate::text(UpdateKind::Assistant, "Nick".to_string()),
         ]);
-        let opened = opened_from("t", "", "", &[], "", lines, Vec::new(), AcpPlan::default());
+        let opened = opened_from(
+            "t",
+            "",
+            "",
+            &[],
+            "",
+            OpenedState {
+                lines,
+                ..Default::default()
+            },
+        );
         assert_eq!(opened.lines[0].role, "user");
         assert_eq!(opened.lines[0].text, "Whats my name?\nstill here");
         assert_eq!(opened.lines[1].text, "Nick");
@@ -686,10 +716,29 @@ mod tests {
             "",
             &[],
             "",
-            Vec::new(),
-            Vec::new(),
-            AcpPlan::default(),
+            OpenedState::default(),
         );
         assert_eq!(opened.preview, "Whats my name?");
+    }
+
+    #[test]
+    fn usage_from_keeps_latest_non_zero_window_and_lines_skip_usage() {
+        let updates = vec![
+            AgentUpdate::text(UpdateKind::User, "hi".to_string()),
+            AgentUpdate::usage(12_000, 200_000),
+            AgentUpdate::text(UpdateKind::Assistant, "hello".to_string()),
+            AgentUpdate::usage(34_000, 200_000),
+        ];
+        assert_eq!(
+            usage_from(&updates),
+            Some(mancer_protocol::ContextUsage {
+                used: 34_000,
+                size: 200_000,
+            })
+        );
+        let lines = lines_from(&updates);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].role, "user");
+        assert_eq!(lines[1].role, "assistant");
     }
 }

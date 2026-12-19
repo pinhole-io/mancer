@@ -650,6 +650,13 @@ pub struct SlashCommand {
     pub hint: String,
 }
 
+/// Context window usage reported by the agent for one thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    pub used: u64,
+    pub size: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenedThread {
     pub target: TurnSource,
@@ -678,6 +685,9 @@ pub struct OpenedThread {
     /// Markdown body of the latest plan. Empty when the update had no document.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plan_body: String,
+    /// Latest context window usage for this thread. `None` when the agent has not reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ContextUsage>,
     /// Tail of the thread log. Empty when the thread has no log yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub records: Vec<LogRecord>,
@@ -1212,6 +1222,12 @@ pub enum ServerNotice {
         marker: MemoryMarker,
         text: String,
     },
+    /// Context window usage reported by the agent for one thread.
+    Usage {
+        source: TurnSource,
+        used: u64,
+        size: u64,
+    },
     TurnEnded {
         source: TurnSource,
     },
@@ -1501,5 +1517,37 @@ mod tests {
         assert_eq!(bounded[0].content.chars().count(), MAX_PLAN_CONTENT);
         assert_eq!(bounded[0].priority, "medium");
         assert_eq!(bounded[0].status, "pending");
+    }
+
+    #[test]
+    fn context_usage_notice_and_opened_thread_round_trip() -> Result<(), serde_json::Error> {
+        let notice = ServerNotice::Usage {
+            source: super::TurnSource::Agent {
+                agent: "harn".to_string(),
+                thread_id: "t1".to_string(),
+            },
+            used: 68_000,
+            size: 200_000,
+        };
+        let encoded = serde_json::to_string(&notice)?;
+        let decoded: ServerNotice = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, notice);
+
+        let bare: super::OpenedThread = serde_json::from_str(
+            r#"{"target":{"kind":"agent","agent":"harn","thread_id":"t1"},"model":"m","thinking":"none","lines":[]}"#,
+        )?;
+        assert_eq!(bare.usage, None);
+
+        let with_usage: super::OpenedThread = serde_json::from_str(
+            r#"{"target":{"kind":"agent","agent":"harn","thread_id":"t1"},"model":"m","thinking":"none","lines":[],"usage":{"used":68000,"size":200000}}"#,
+        )?;
+        assert_eq!(
+            with_usage.usage,
+            Some(super::ContextUsage {
+                used: 68_000,
+                size: 200_000,
+            })
+        );
+        Ok(())
     }
 }

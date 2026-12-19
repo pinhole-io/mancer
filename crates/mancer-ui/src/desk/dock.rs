@@ -763,14 +763,10 @@ impl Render for MancerWorkspace {
                             // A row hover dirties this view. Reuse the dock frame so the
                             // chat does not rebuild before the highlight paints.
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .h_full()
-                                    .child(
-                                        AnyView::from(self.dock_area.clone())
-                                            .cached(StyleRefinement::default().size_full()),
-                                    ),
+                                div().flex_1().min_w(px(0.)).h_full().child(
+                                    AnyView::from(self.dock_area.clone())
+                                        .cached(StyleRefinement::default().size_full()),
+                                ),
                             )
                             .children(surface),
                     )
@@ -1139,7 +1135,9 @@ fn lightbox_image_source(url: &str) -> gpui_kit::ImageSource {
 fn decode_data_image_url(url: &str) -> Option<Arc<gpui_kit::Image>> {
     use base64::Engine as _;
 
-    let rest = url.strip_prefix("data:").or_else(|| url.strip_prefix("DATA:"))?;
+    let rest = url
+        .strip_prefix("data:")
+        .or_else(|| url.strip_prefix("DATA:"))?;
     let (meta, payload) = rest.split_once(',')?;
     let (mime, is_base64) = match meta.strip_suffix(";base64") {
         Some(mime) => (mime, true),
@@ -1147,7 +1145,9 @@ fn decode_data_image_url(url: &str) -> Option<Arc<gpui_kit::Image>> {
     };
     let format = gpui_kit::ImageFormat::from_mime_type(mime)?;
     let bytes = if is_base64 {
-        base64::engine::general_purpose::STANDARD.decode(payload).ok()?
+        base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .ok()?
     } else {
         return None;
     };
@@ -1155,7 +1155,6 @@ fn decode_data_image_url(url: &str) -> Option<Arc<gpui_kit::Image>> {
 }
 
 impl MancerWorkspace {
-
     fn open_code_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.desk.update(cx, |desk, cx| {
             desk.code_open = true;

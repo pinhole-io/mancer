@@ -177,6 +177,7 @@ pub enum UpdateKind {
     ToolCall,
     Thinking,
     Plan,
+    Usage,
     User,
     Other,
 }
@@ -188,6 +189,7 @@ impl UpdateKind {
             Self::ToolCall => "tool_call",
             Self::Thinking => "thinking",
             Self::Plan => "plan",
+            Self::Usage => "usage",
             Self::User => "user",
             Self::Other => "other",
         }
@@ -212,6 +214,8 @@ pub struct AgentUpdate {
     pub replace_body: bool,
     /// Store `plan` even when the list is empty.
     pub replace_steps: bool,
+    /// Context window usage reported by a `usage_update` session update.
+    pub usage: Option<mancer_protocol::ContextUsage>,
 }
 
 impl AgentUpdate {
@@ -228,7 +232,14 @@ impl AgentUpdate {
             plan_body: String::new(),
             replace_body: false,
             replace_steps: false,
+            usage: None,
         }
+    }
+
+    pub fn usage(used: u64, size: u64) -> Self {
+        let mut update = Self::text(UpdateKind::Usage, String::new());
+        update.usage = Some(mancer_protocol::ContextUsage { used, size });
+        update
     }
 }
 
@@ -848,6 +859,7 @@ where
                                 &connection,
                                 &cwd,
                                 mcp.as_ref(),
+                                &feed,
                                 &mut open,
                                 &commands,
                             )
@@ -961,7 +973,7 @@ async fn desk_op(
         }
         desk::DeskOp::Open { id, folder } => {
             let opened = match id {
-                None => create_thread(connection, &folder, mcp, open, commands).await?,
+                None => create_thread(connection, &folder, mcp, feed, open, commands).await?,
                 Some(id) => {
                     load_thread(connection, &folder, mcp, feed, commands, open, &id).await?
                 }
@@ -972,7 +984,7 @@ async fn desk_op(
             if let Some(id) = open.id.clone() {
                 return Ok(desk::DeskOut::Thread(id.0.to_string()));
             }
-            let opened = create_thread(connection, cwd, mcp, open, commands).await?;
+            let opened = create_thread(connection, cwd, mcp, feed, open, commands).await?;
             Ok(desk::DeskOut::Thread(opened.id))
         }
         desk::DeskOp::Models => {
@@ -1020,15 +1032,27 @@ async fn create_thread(
     connection: &agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Agent>,
     cwd: &Path,
     mcp: Option<&McpCommand>,
+    feed: &Mutex<FeedBox>,
     open: &mut OpenSession,
     commands: &watch::Sender<Vec<desk::AcpCommand>>,
 ) -> Result<AcpOpened, AcpError> {
+    {
+        let mut feed = lock(feed);
+        feed.captured.clear();
+        feed.mode = Feed::Capture;
+    }
     let _ = commands.send(Vec::new());
     let created = connection
         .send_request(new_session_request(cwd, mcp, open.system_text()))
         .block_task()
         .await
-        .map_err(acp_message)?;
+        .map_err(acp_message);
+    let captured = {
+        let mut feed = lock(feed);
+        feed.mode = Feed::Idle;
+        std::mem::take(&mut feed.captured)
+    };
+    let created = created?;
     let options = created.config_options.unwrap_or_default();
     let id = created.session_id.0.to_string();
     open.id = Some(created.session_id);
@@ -1041,9 +1065,11 @@ async fn create_thread(
         "",
         &open.options,
         &cwd.to_string_lossy(),
-        Vec::new(),
-        listed,
-        desk::AcpPlan::default(),
+        desk::OpenedState {
+            commands: listed,
+            usage: desk::usage_from(&captured),
+            ..Default::default()
+        },
     ))
 }
 
@@ -1102,9 +1128,12 @@ async fn load_thread(
         &updated_at,
         &open.options,
         &session_cwd.to_string_lossy(),
-        desk::lines_from(&captured),
-        listed,
-        desk::plan_from(&captured),
+        desk::OpenedState {
+            lines: desk::lines_from(&captured),
+            commands: listed,
+            plan: desk::plan_from(&captured),
+            usage: desk::usage_from(&captured),
+        },
     ))
 }
 
@@ -1354,6 +1383,7 @@ fn tool_update(
         plan_body: String::new(),
         replace_body: false,
         replace_steps: false,
+        usage: None,
     }
 }
 
@@ -1730,6 +1760,9 @@ fn note_to_update(note: &SessionNotification) -> Option<AgentUpdate> {
         SessionUpdate::Plan(plan) => Some(plan_update(plan)),
         SessionUpdate::PlanUpdate(update) => plan_operation(update),
         SessionUpdate::PlanRemoved(removed) => removed_plan(removed),
+        SessionUpdate::UsageUpdate(usage) => {
+            (usage.size > 0).then(|| AgentUpdate::usage(usage.used, usage.size))
+        }
         SessionUpdate::AvailableCommandsUpdate(_) => None,
         _ => None,
     }
@@ -2374,5 +2407,26 @@ mod tests {
         assert!(out.assistant.is_empty());
         assert_eq!(lock(&cancelled_session).as_str(), "thread-live");
         Ok(())
+    }
+
+    #[test]
+    fn usage_update_maps_context_window_and_skips_zero_size() {
+        let note = SessionNotification::new(
+            "s",
+            SessionUpdate::UsageUpdate(agent_client_protocol::v1::schema::UsageUpdate::new(
+                68_000, 200_000,
+            )),
+        );
+        let mapped = note_to_update(&note);
+        assert_eq!(mapped, Some(crate::AgentUpdate::usage(68_000, 200_000)));
+        assert_eq!(crate::UpdateKind::Usage.as_str(), "usage");
+
+        let empty = SessionNotification::new(
+            "s",
+            SessionUpdate::UsageUpdate(agent_client_protocol::v1::schema::UsageUpdate::new(
+                1_000, 0,
+            )),
+        );
+        assert_eq!(note_to_update(&empty), None);
     }
 }

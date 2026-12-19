@@ -37,9 +37,9 @@ use gpui_kit::{
     SharedString, TitlebarOptions, WindowBounds, WindowOptions, actions, px, size,
 };
 use mancer_protocol::{
-    AgentConfig, AskMode, BotId, BotSummary, FeatureFlags, JobRun, JobStatus, LiveViewOpened,
-    OpenTarget, PermissionRequest, PlanStep, RequestId, ReviewRow, ServiceStatus, SlashCommand,
-    ThreadRow, TurnSource, default_socket_path,
+    AgentConfig, AskMode, BotId, BotSummary, ContextUsage, FeatureFlags, JobRun, JobStatus,
+    LiveViewOpened, OpenTarget, PermissionRequest, PlanStep, RequestId, ReviewRow, ServiceStatus,
+    SlashCommand, ThreadRow, TurnSource, default_socket_path,
 };
 
 use crate::mention::Mention;
@@ -405,6 +405,7 @@ pub(super) struct Desk {
     suggest_scroll: ScrollHandle,
     commands: HashMap<TurnSource, Vec<SlashCommand>>,
     plans: HashMap<TurnSource, ThreadPlan>,
+    usages: HashMap<TurnSource, ContextUsage>,
     /// Markdown view for the open plan document.
     plan_view: Option<(TurnSource, String, Entity<TextViewState>)>,
     lines: Vec<Entry>,
@@ -494,242 +495,241 @@ pub(crate) fn launch() {
         Err(error) => eprintln!("mancer: image http client disabled: {error}"),
     }
     app.run(|cx: &mut App| {
-            gpui_kit::init(cx);
-            crate::theme::apply_mancer_theme(cx);
-            dock::register_all_panels(cx);
-            cx.bind_keys(app_key_bindings(cx));
-            let (notes_tx, notes_rx) = mpsc::channel();
-            let link = Link::start(socket_path(), notes_tx);
-            let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
-            let desk_holder: std::rc::Rc<std::cell::RefCell<Option<Entity<Desk>>>> =
-                std::rc::Rc::new(std::cell::RefCell::new(None));
-            let holder_for_window = desk_holder.clone();
-            let (window_handle, _workspace) = match gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Mancer".into()),
-                        ..Default::default()
-                    }),
-                    app_id: Some("mancer".to_string()),
+        gpui_kit::init(cx);
+        crate::theme::apply_mancer_theme(cx);
+        dock::register_all_panels(cx);
+        cx.bind_keys(app_key_bindings(cx));
+        let (notes_tx, notes_rx) = mpsc::channel();
+        let link = Link::start(socket_path(), notes_tx);
+        let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
+        let desk_holder: std::rc::Rc<std::cell::RefCell<Option<Entity<Desk>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let holder_for_window = desk_holder.clone();
+        let (window_handle, _workspace) = match gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Mancer".into()),
                     ..Default::default()
-                },
-                cx,
-                move |window, cx| {
-                    let desk = cx.new(|cx| Desk::build_for_window(link, window, cx));
-                    *holder_for_window.borrow_mut() = Some(desk.clone());
-                    cx.set_global(dock::DeskGlobal(desk.clone()));
-                    cx.new(|cx| dock::MancerWorkspace::new(desk, window, cx))
-                },
-            ) {
-                Ok(pair) => pair,
-                Err(error) => {
-                    eprintln!("mancer: {error}");
-                    return;
-                }
-            };
-            let Some(desk) = desk_holder.borrow_mut().take() else {
+                }),
+                app_id: Some("mancer".to_string()),
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let desk = cx.new(|cx| Desk::build_for_window(link, window, cx));
+                *holder_for_window.borrow_mut() = Some(desk.clone());
+                cx.set_global(dock::DeskGlobal(desk.clone()));
+                cx.new(|cx| dock::MancerWorkspace::new(desk, window, cx))
+            },
+        ) {
+            Ok(pair) => pair,
+            Err(error) => {
+                eprintln!("mancer: {error}");
                 return;
-            };
-            let Some(root_window) = window_handle.downcast::<gpui_kit::base::Root>() else {
-                eprintln!("mancer: open_window did not mount Root");
-                return;
-            };
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
+            }
+        };
+        let Some(desk) = desk_holder.borrow_mut().take() else {
+            return;
+        };
+        let Some(root_window) = window_handle.downcast::<gpui_kit::base::Root>() else {
+            eprintln!("mancer: open_window did not mount Root");
+            return;
+        };
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let _ = root_window.update(cx, |_, window, cx| {
+            bind_suggestion_keys(&desk, cx);
+            desk.update(cx, |desk, cx| {
+                let focus = desk.composer.focus_handle(cx);
+                focus.focus(window, cx);
+
+                let composer = desk.composer.clone();
+                cx.subscribe_in(
+                    &composer,
+                    window,
+                    |desk, composer, event: &InputEvent, window, cx| match event {
+                        InputEvent::PressEnter {
+                            secondary: false,
+                            shift: false,
+                        } => {
+                            let text = composer.read(cx).value().to_string();
+                            desk.send_prompt(text, window, cx);
+                        }
+                        InputEvent::Change => {
+                            let (text, cursor) = {
+                                let read = composer.read(cx);
+                                (read.value().to_string(), read.cursor())
+                            };
+                            desk.on_draft(&text, cursor, cx);
+                        }
+                        _ => {}
+                    },
+                )
+                .detach();
+
+                let search = desk.search.clone();
+                cx.subscribe_in(
+                    &search,
+                    window,
+                    |desk, search, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            desk.filter = search.read(cx).value().to_string();
+                            cx.notify();
+                        }
+                    },
+                )
+                .detach();
+
+                let model_combo = desk.model_combo.clone();
+                cx.subscribe(
+                    &model_combo,
+                    |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, cx| {
+                        if let ComboboxEvent::Change(values) = event
+                            && let Some(model) = values.first().cloned()
+                        {
+                            desk.choose_model(model);
+                            cx.notify();
+                        }
+                    },
+                )
+                .detach();
+
+                let thinking_combo = desk.thinking_combo.clone();
+                cx.subscribe(
+                    &thinking_combo,
+                    |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, cx| {
+                        if let ComboboxEvent::Change(values) = event
+                            && let Some(level) = values.first().cloned()
+                        {
+                            desk.choose_thinking(level);
+                            cx.notify();
+                        }
+                    },
+                )
+                .detach();
+
+                let build_combo = desk.build_combo.clone();
+                cx.subscribe(
+                    &build_combo,
+                    |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, cx| {
+                        if let ComboboxEvent::Change(values) = event
+                            && let Some(model) = values.first().cloned()
+                        {
+                            if model == desk.model {
+                                desk.build_model.clear();
+                            } else {
+                                desk.build_model = model;
+                            }
+                            cx.notify();
+                        }
+                    },
+                )
+                .detach();
+
+                let bot_model = desk.bot_builder.fields.model_combo.clone();
+                cx.subscribe_in(
+                    &bot_model,
+                    window,
+                    |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, window, cx| {
+                        if let ComboboxEvent::Change(values) = event {
+                            let value = values.first().cloned().unwrap_or_default();
+                            desk.on_bot_model_picked(value, window, cx);
+                        }
+                    },
+                )
+                .detach();
+
+                let bot_thinking = desk.bot_builder.fields.thinking_combo.clone();
+                cx.subscribe(
+                    &bot_thinking,
+                    |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, cx| {
+                        if let ComboboxEvent::Change(values) = event {
+                            desk.bot_builder.thinking = values.first().cloned().unwrap_or_default();
+                            desk.bot_builder.pickers_dirty = true;
+                            cx.notify();
+                        }
+                    },
+                )
+                .detach();
+
+                let job_time = desk.schedule.job_fields.time.clone();
+                cx.subscribe(&job_time, |desk, _, event: &TimeFieldEvent, cx| {
+                    let TimeFieldEvent::Change(time) = event;
+                    if let Some(form) = desk.schedule.job_form.as_mut() {
+                        form.hour = u8::try_from(time.hour()).unwrap_or(8);
+                        form.minute = u8::try_from(time.minute()).unwrap_or(0);
+                        cx.notify();
+                    }
+                })
+                .detach();
+
+                let editor = desk.editor.clone();
+                cx.subscribe(&editor, |desk, _, event: &EditorEvent, cx| {
+                    desk.on_editor(event, cx);
+                })
+                .detach();
+                if let Some(tree_state) = desk.tree.state.clone() {
+                    cx.subscribe(&tree_state, |desk, _, event: &TreeEvent, cx| {
+                        desk.on_tree_event(event, cx);
+                    })
+                    .detach();
                 }
-            })
-            .detach();
-            let _ = root_window.update(cx, |_, window, cx| {
-                bind_suggestion_keys(&desk, cx);
-                desk.update(cx, |desk, cx| {
-                    let focus = desk.composer.focus_handle(cx);
-                    focus.focus(window, cx);
-
-                    let composer = desk.composer.clone();
-                    cx.subscribe_in(
-                        &composer,
-                        window,
-                        |desk, composer, event: &InputEvent, window, cx| match event {
-                            InputEvent::PressEnter {
-                                secondary: false,
-                                shift: false,
-                            } => {
-                                let text = composer.read(cx).value().to_string();
-                                desk.send_prompt(text, window, cx);
-                            }
-                            InputEvent::Change => {
-                                let (text, cursor) = {
-                                    let read = composer.read(cx);
-                                    (read.value().to_string(), read.cursor())
-                                };
-                                desk.on_draft(&text, cursor, cx);
-                            }
-                            _ => {}
-                        },
-                    )
-                    .detach();
-
-                    let search = desk.search.clone();
-                    cx.subscribe_in(
-                        &search,
-                        window,
-                        |desk, search, event: &InputEvent, _, cx| {
-                            if matches!(event, InputEvent::Change) {
-                                desk.filter = search.read(cx).value().to_string();
-                                cx.notify();
-                            }
-                        },
-                    )
-                    .detach();
-
-                    let model_combo = desk.model_combo.clone();
-                    cx.subscribe(
-                        &model_combo,
-                        |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, cx| {
-                            if let ComboboxEvent::Change(values) = event
-                                && let Some(model) = values.first().cloned()
-                            {
-                                desk.choose_model(model);
-                                cx.notify();
-                            }
-                        },
-                    )
-                    .detach();
-
-                    let thinking_combo = desk.thinking_combo.clone();
-                    cx.subscribe(
-                        &thinking_combo,
-                        |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, cx| {
-                            if let ComboboxEvent::Change(values) = event
-                                && let Some(level) = values.first().cloned()
-                            {
-                                desk.choose_thinking(level);
-                                cx.notify();
-                            }
-                        },
-                    )
-                    .detach();
-
-                    let build_combo = desk.build_combo.clone();
-                    cx.subscribe(
-                        &build_combo,
-                        |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, cx| {
-                            if let ComboboxEvent::Change(values) = event
-                                && let Some(model) = values.first().cloned()
-                            {
-                                if model == desk.model {
-                                    desk.build_model.clear();
-                                } else {
-                                    desk.build_model = model;
-                                }
-                                cx.notify();
-                            }
-                        },
-                    )
-                    .detach();
-
-                    let bot_model = desk.bot_builder.fields.model_combo.clone();
-                    cx.subscribe_in(
-                        &bot_model,
-                        window,
-                        |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, window, cx| {
-                            if let ComboboxEvent::Change(values) = event {
-                                let value = values.first().cloned().unwrap_or_default();
-                                desk.on_bot_model_picked(value, window, cx);
-                            }
-                        },
-                    )
-                    .detach();
-
-                    let bot_thinking = desk.bot_builder.fields.thinking_combo.clone();
-                    cx.subscribe(
-                        &bot_thinking,
-                        |desk, _, event: &ComboboxEvent<SearchableVec<ChoiceItem>>, cx| {
-                            if let ComboboxEvent::Change(values) = event {
-                                desk.bot_builder.thinking =
-                                    values.first().cloned().unwrap_or_default();
-                                desk.bot_builder.pickers_dirty = true;
-                                cx.notify();
-                            }
-                        },
-                    )
-                    .detach();
-
-                    let job_time = desk.schedule.job_fields.time.clone();
-                    cx.subscribe(&job_time, |desk, _, event: &TimeFieldEvent, cx| {
-                        let TimeFieldEvent::Change(time) = event;
-                        if let Some(form) = desk.schedule.job_form.as_mut() {
-                            form.hour = u8::try_from(time.hour()).unwrap_or(8);
-                            form.minute = u8::try_from(time.minute()).unwrap_or(0);
+                let terminal = desk.terminal.clone();
+                cx.subscribe(&terminal, |desk, terminal, event: &TerminalEvent, cx| {
+                    desk.on_terminal(&terminal, event, cx);
+                })
+                .detach();
+            });
+        });
+        let weak_desk = desk.downgrade();
+        cx.spawn(async move |cx| {
+            let mut tick = 0u8;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let mut batch = Vec::new();
+                while let Ok(note) = notes_rx.try_recv() {
+                    batch.push(note);
+                }
+                tick = tick.wrapping_add(1);
+                let pulse = tick.is_multiple_of(20);
+                let tool_tick = tick.is_multiple_of(25);
+                let focus = crate::instance::focus_pending();
+                if batch.is_empty() && !pulse && !tool_tick && !focus {
+                    continue;
+                }
+                let applied = cx.update(|cx| {
+                    if focus {
+                        raise_open_window(cx);
+                    }
+                    weak_desk.update(cx, |desk, cx| {
+                        let fresh = !batch.is_empty();
+                        if fresh {
+                            desk.apply(batch, cx);
+                        }
+                        let settled = tool_tick && desk.tick_tools();
+                        if pulse && desk.generating() {
+                            desk.pulse();
+                            cx.notify();
+                        } else if fresh || settled {
                             cx.notify();
                         }
                     })
-                    .detach();
-
-                    let editor = desk.editor.clone();
-                    cx.subscribe(&editor, |desk, _, event: &EditorEvent, cx| {
-                        desk.on_editor(event, cx);
-                    })
-                    .detach();
-                    if let Some(tree_state) = desk.tree.state.clone() {
-                        cx.subscribe(&tree_state, |desk, _, event: &TreeEvent, cx| {
-                            desk.on_tree_event(event, cx);
-                        })
-                        .detach();
-                    }
-                    let terminal = desk.terminal.clone();
-                    cx.subscribe(&terminal, |desk, terminal, event: &TerminalEvent, cx| {
-                        desk.on_terminal(&terminal, event, cx);
-                    })
-                    .detach();
                 });
-            });
-            let weak_desk = desk.downgrade();
-            cx.spawn(async move |cx| {
-                let mut tick = 0u8;
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(16))
-                        .await;
-                    let mut batch = Vec::new();
-                    while let Ok(note) = notes_rx.try_recv() {
-                        batch.push(note);
-                    }
-                    tick = tick.wrapping_add(1);
-                    let pulse = tick.is_multiple_of(20);
-                    let tool_tick = tick.is_multiple_of(25);
-                    let focus = crate::instance::focus_pending();
-                    if batch.is_empty() && !pulse && !tool_tick && !focus {
-                        continue;
-                    }
-                    let applied = cx.update(|cx| {
-                        if focus {
-                            raise_open_window(cx);
-                        }
-                        weak_desk.update(cx, |desk, cx| {
-                            let fresh = !batch.is_empty();
-                            if fresh {
-                                desk.apply(batch, cx);
-                            }
-                            let settled = tool_tick && desk.tick_tools();
-                            if pulse && desk.generating() {
-                                desk.pulse();
-                                cx.notify();
-                            } else if fresh || settled {
-                                cx.notify();
-                            }
-                        })
-                    });
-                    if applied.is_err() {
-                        break;
-                    }
+                if applied.is_err() {
+                    break;
                 }
-            })
-            .detach();
-            cx.activate(true);
-        });
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
 }
 
 fn raise_open_window(cx: &mut App) {

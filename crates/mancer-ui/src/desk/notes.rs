@@ -3,9 +3,10 @@
 use base64::Engine;
 use gpui::{Context, SharedString};
 use mancer_protocol::{
-    BotId, BotPresence, BotSummary, Decision, FileChange, LineRole, LiveViewOpened, LogKind,
-    LogRecord, MemoryMarker, OpenTarget, OpenedThread, PermissionRequest, RequestId, ServerNotice,
-    ServiceStatus, SlashCommand, ThreadRow, TranscriptLine, TurnSource, valid_host_folder,
+    BotId, BotPresence, BotSummary, ContextUsage, Decision, FileChange, LineRole, LiveViewOpened,
+    LogKind, LogRecord, MemoryMarker, OpenTarget, OpenedThread, PermissionRequest, RequestId,
+    ServerNotice, ServiceStatus, SlashCommand, ThreadRow, TranscriptLine, TurnSource,
+    valid_host_folder,
 };
 
 use crate::session::{Link, Loaded, Note};
@@ -30,6 +31,16 @@ fn store_opened_plan(desk: &mut Desk, target: &TurnSource, opened: &OpenedThread
             steps: opened.plan.clone(),
         },
     );
+}
+
+fn store_opened_usage(desk: &mut Desk, target: &TurnSource, opened: &OpenedThread) {
+    let Some(usage) = opened.usage else {
+        return;
+    };
+    if usage.size == 0 {
+        return;
+    }
+    desk.usages.insert(target.clone(), usage);
 }
 
 impl Desk {
@@ -440,6 +451,12 @@ impl Desk {
                 self.store_commands(&source, commands);
                 cx.notify();
             }
+            ServerNotice::Usage { source, used, size } => {
+                if size > 0 {
+                    self.usages.insert(source, ContextUsage { used, size });
+                    cx.notify();
+                }
+            }
             ServerNotice::Plan {
                 source,
                 entries,
@@ -669,6 +686,7 @@ impl Desk {
         self.thread.seen.remove(&target);
         self.commands.remove(&target);
         self.plans.remove(&target);
+        self.usages.remove(&target);
         if quiet {
             self.quiet_delete = None;
         }
@@ -694,6 +712,7 @@ impl Desk {
         self.thread.seen.remove(&previous);
         self.commands.remove(&previous);
         self.plans.remove(&previous);
+        self.usages.remove(&previous);
         self.thread.threads.retain(|row| row.target != previous);
         self.queued = None;
         self.lines.clear();
@@ -713,6 +732,7 @@ impl Desk {
         let target = opened.target.clone();
         self.store_commands(&target, opened.commands.clone());
         store_opened_plan(self, &target, &opened);
+        store_opened_usage(self, &target, &opened);
         self.set_thread_target(Some(target.clone()));
         self.thread.pending_target = Some(OpenTarget::from(target.clone()));
         self.thread.chosen = true;
@@ -780,6 +800,7 @@ impl Desk {
         let target = opened.target.clone();
         self.store_commands(&target, opened.commands.clone());
         store_opened_plan(self, &target, &opened);
+        store_opened_usage(self, &target, &opened);
         let pending = self.thread.target.is_none() || self.thread.target.as_ref() == Some(&target);
         let keep_title = pending && real_title(&self.preview) && !real_title(&opened.title);
         self.set_thread_target(Some(target.clone()));

@@ -198,7 +198,18 @@ pub(super) async fn run_desk_call(
         DeskCall::Model { target, model } => match target {
             TurnSource::Agent { agent, thread_id } => {
                 let (_, brain, _) = lock(roster).thread_brain(Some(&agent), &thread_id)?;
-                agent_set_model_value(&brain, &model).await
+                let value = agent_set_model_value(&brain, &model).await?;
+                if let Brain::Harn(session) = &*brain
+                    && let Ok(view) = session.open_thread(Some(&thread_id)).await
+                    && let Some(usage) = view.usage
+                {
+                    hub.send_event(mancer_protocol::ServerNotice::Usage {
+                        source: TurnSource::Agent { agent, thread_id },
+                        used: usage.used,
+                        size: usage.size,
+                    });
+                }
+                Ok(value)
             }
             TurnSource::Bot { bot_id, .. } => {
                 let list = bots.set_model(&bot_id, &model).await?;
@@ -636,6 +647,7 @@ async fn replace_with_empty(
                     thinking: &thinking,
                     models: &models,
                     levels: &levels,
+                    usage: view.usage.map(map_harn_usage),
                 },
                 lines,
                 Vec::new(),
@@ -668,7 +680,8 @@ async fn restore_value_async(
     } else {
         PathBuf::from(&stored.folder)
     };
-    let (id, preview, updated_at, lines, commands, plan, plan_title, plan_body) = match brain {
+    let (id, preview, updated_at, lines, commands, plan, plan_title, plan_body, usage) = match brain
+    {
         Brain::Acp { handle, .. } => {
             let opened = handle
                 .open_async(Some(&stored.id), &folder)
@@ -699,6 +712,7 @@ async fn restore_value_async(
                 opened.plan,
                 opened.plan_title,
                 opened.plan_body,
+                opened.usage,
             )
         }
         Brain::Harn(session) => {
@@ -731,6 +745,7 @@ async fn restore_value_async(
                 Vec::new(),
                 String::new(),
                 String::new(),
+                view.usage.map(map_harn_usage),
             )
         }
     };
@@ -746,6 +761,7 @@ async fn restore_value_async(
             thinking: &thinking,
             models: &models,
             levels: &levels,
+            usage,
         },
         lines.clone(),
         commands,
@@ -779,7 +795,7 @@ fn map_acp_lines(lines: &[mancer_acp::AcpLine]) -> Vec<mancer_protocol::Transcri
 
 async fn resume_value_async(name: &str, live: &agents::LiveRef) -> serde_json::Value {
     let (model, thinking, models, levels) = model_fields_async(&live.brain).await;
-    let (preview, updated_at, lines) = transcript_for_resume(live).await;
+    let (preview, updated_at, lines, usage) = transcript_for_resume(live).await;
     let commands = match &*live.brain {
         Brain::Acp { handle, .. } => slash_commands(&handle.commands()),
         Brain::Harn(_) => Vec::new(),
@@ -795,6 +811,7 @@ async fn resume_value_async(name: &str, live: &agents::LiveRef) -> serde_json::V
             thinking: &thinking,
             models: &models,
             levels: &levels,
+            usage,
         },
         lines,
         commands,
@@ -807,7 +824,12 @@ async fn resume_value_async(name: &str, live: &agents::LiveRef) -> serde_json::V
 
 async fn transcript_for_resume(
     live: &agents::LiveRef,
-) -> (String, String, Vec<mancer_protocol::TranscriptLine>) {
+) -> (
+    String,
+    String,
+    Vec<mancer_protocol::TranscriptLine>,
+    Option<mancer_protocol::ContextUsage>,
+) {
     match &*live.brain {
         Brain::Harn(session) => match session.open_thread(Some(&live.id)).await {
             Ok(view) => {
@@ -821,15 +843,33 @@ async fn transcript_for_resume(
                 } else {
                     live.updated_at.clone()
                 };
-                (preview, updated_at, map_harn_lines(&view.lines))
+                (
+                    preview,
+                    updated_at,
+                    map_harn_lines(&view.lines),
+                    view.usage.map(map_harn_usage),
+                )
             }
-            Err(_) => (live.preview.clone(), live.updated_at.clone(), Vec::new()),
+            Err(_) => (
+                live.preview.clone(),
+                live.updated_at.clone(),
+                Vec::new(),
+                None,
+            ),
         },
         Brain::Acp { .. } => (
             live.preview.clone(),
             live.updated_at.clone(),
             live.lines.clone(),
+            None,
         ),
+    }
+}
+
+fn map_harn_usage(usage: harn::runtime::ContextUsage) -> mancer_protocol::ContextUsage {
+    mancer_protocol::ContextUsage {
+        used: usage.used,
+        size: usage.size,
     }
 }
 
@@ -884,6 +924,7 @@ struct ResumeParts<'a> {
     thinking: &'a str,
     models: &'a [String],
     levels: &'a [String],
+    usage: Option<mancer_protocol::ContextUsage>,
 }
 
 fn follow_slash_commands(hub: &Arc<Hub>, roster: &Mutex<Roster>, name: &str, id: &str) {
@@ -961,6 +1002,9 @@ fn resume_opened(
         plan: mancer_protocol::PlanStep::bound(plan),
         plan_title: mancer_protocol::clip_plan_text(plan_title, mancer_protocol::MAX_PLAN_TITLE),
         plan_body: mancer_protocol::clip_plan_text(plan_body, mancer_protocol::MAX_PLAN_BODY),
+        usage: parts
+            .usage
+            .or_else(|| crate::models::context_usage(parts.model, 0)),
         records: Vec::new(),
         log_seq: 0,
     }
@@ -991,6 +1035,7 @@ async fn create_value_async(
                 .map_err(|error| error.to_string())?;
             let (model, thinking, models, levels) = model_fields_async(brain).await;
             let folder_str = folder.display().to_string();
+            let usage = crate::models::context_usage(&model, 0);
             let thread = OpenedThread {
                 target: TurnSource::Agent {
                     agent: name.to_string(),
@@ -1008,6 +1053,7 @@ async fn create_value_async(
                 plan: Vec::new(),
                 plan_title: String::new(),
                 plan_body: String::new(),
+                usage,
                 records: Vec::new(),
                 log_seq: 0,
             };
@@ -1162,6 +1208,9 @@ pub(super) fn acp_opened_json(
             &opened.plan_body,
             mancer_protocol::MAX_PLAN_BODY,
         ),
+        usage: opened
+            .usage
+            .or_else(|| crate::models::context_usage(&opened.model, 0)),
         records: Vec::new(),
         log_seq: 0,
     };
@@ -1476,6 +1525,10 @@ mod tests {
                 thinking: "low",
                 models: &models,
                 levels: &levels,
+                usage: Some(mancer_protocol::ContextUsage {
+                    used: 12_345,
+                    size: 128_000,
+                }),
             },
             lines,
             Vec::new(),
@@ -1484,6 +1537,13 @@ mod tests {
             "",
         );
         assert_eq!(opened.title, "New thread");
+        assert_eq!(
+            opened.usage,
+            Some(mancer_protocol::ContextUsage {
+                used: 12_345,
+                size: 128_000,
+            })
+        );
         assert_eq!(opened.lines.len(), 4);
         assert_eq!(opened.lines[0].role, LineRole::User);
         assert_eq!(opened.lines[0].text, "Hi What can I help you with?");
@@ -1506,6 +1566,7 @@ mod tests {
                 thinking: "low",
                 models: &[],
                 levels: &[],
+                usage: None,
             },
             vec![
                 TranscriptLine {
@@ -1533,5 +1594,6 @@ mod tests {
         assert_eq!(opened.folder.as_deref(), Some("/tmp/project"));
         assert_eq!(opened.commands.len(), 1);
         assert_eq!(opened.commands[0].name, "compact");
+        assert!(opened.usage.is_some_and(|u| u.used == 0 && u.size > 0));
     }
 }

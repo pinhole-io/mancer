@@ -127,6 +127,8 @@ Result:
 
 `plan_title` and `plan_body` are the plan document. `plan_body` is markdown. A missing field is empty. The body holds at most 24,000 characters. The title holds at most 200 characters.
 
+`usage` is the latest context window usage for the thread (`{ "used": 68000, "size": 200000 }`). The field is absent when the agent has not reported usage.
+
 ### `session/threads`
 
 Params:
@@ -1234,6 +1236,7 @@ Each notification carries a `type` tag in `params`.
 | `terminal_output` | `terminal_id`, `data` (base64 bytes) |
 | `terminal_exit` | `terminal_id`, `code` |
 | `commands` | `source` (`TurnSource`), `commands` (slash commands for that thread) |
+| `usage` | `source` (`TurnSource`), `used` (tokens used in the context window), `size` (total context window size in tokens) |
 | `plan` | `source` (`TurnSource`), `entries` (`content`, `priority`, `status`), optional `title`, optional `body` (markdown), optional `replace_body`, optional `replace_steps`. An empty `entries` list and an empty `body`, with both flags false, clears the plan. `replace_body` stores `body` even when it is empty. `replace_steps` stores `entries` even when the list is empty. |
 
 ## Errors

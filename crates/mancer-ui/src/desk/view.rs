@@ -230,6 +230,12 @@ impl Desk {
             None
         };
 
+        let usage = self
+            .thread
+            .target
+            .as_ref()
+            .and_then(|target| self.usages.get(target).copied());
+
         if !picking {
             main = main.child(input_panel(
                 cx,
@@ -243,6 +249,7 @@ impl Desk {
                     folder_path,
                     can_pick_folder,
                     has_folder,
+                    usage,
                     ready,
                     running,
                     focused,

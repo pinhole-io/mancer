@@ -231,6 +231,7 @@ impl Desk {
             suggest_scroll: ScrollHandle::new(),
             commands: HashMap::new(),
             plans: HashMap::new(),
+            usages: HashMap::new(),
             plan_view: None,
             lines: Vec::new(),
             lua_issues: Vec::new(),

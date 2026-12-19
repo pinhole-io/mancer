@@ -19,15 +19,16 @@ use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable, Sizable as _, StyledExt as _,
     h_flex,
 };
-use mancer_protocol::{OpenTarget, SlashCommand, TurnSource};
+use mancer_protocol::{ContextUsage, OpenTarget, SlashCommand, TurnSource};
 
 use super::*;
 
-pub(super) const THREAD_COLUMN_WIDTH: f32 = 560.;
+pub(super) const THREAD_COLUMN_WIDTH: f32 = 720.;
 pub(super) const BAR_HEIGHT: f32 = 36.;
 
 /// Thread menu in the top header bar.
@@ -164,6 +165,7 @@ pub(super) struct PanelState {
     pub(super) folder_path: Option<SharedString>,
     pub(super) can_pick_folder: bool,
     pub(super) has_folder: bool,
+    pub(super) usage: Option<ContextUsage>,
     pub(super) ready: bool,
     pub(super) running: bool,
     pub(super) focused: bool,
@@ -191,6 +193,7 @@ pub(super) fn input_panel(
         folder_path,
         can_pick_folder,
         has_folder,
+        usage,
         ready,
         running,
         focused,
@@ -204,7 +207,11 @@ pub(super) fn input_panel(
     } = state;
 
     let left_tools = h_flex()
+        .id("composer-left-tools")
+        .debug_selector(|| "composer-left-tools".to_string())
         .flex_shrink_0()
+        .max_w_full()
+        .items_center()
         .gap_1()
         .child(
             icon_button("add-context")
@@ -224,11 +231,23 @@ pub(super) fn input_panel(
                 .on_click(cx.listener(|desk, _, window, cx| {
                     desk.insert_slash(window, cx);
                 })),
-        );
+        )
+        .when_some(usage.and_then(context_meter_display), |row, meter| {
+            row.child(render_context_meter(meter, cx))
+        });
 
-    // The row is one line. A long folder name shrinks. It must not cover the slash control.
+    // Keep controls on one line at normal widths and wrap cleanly onto a right-aligned second row
+    // when the pane narrows, so chips never paint over the context meter.
     // Do not clip this row. The model menu opens above it.
-    let mut right_tools = h_flex().min_w(px(0.)).flex_1().justify_end().gap_1();
+    let mut right_tools = h_flex()
+        .id("composer-right-tools")
+        .debug_selector(|| "composer-right-tools".to_string())
+        .ml_auto()
+        .min_w(px(0.))
+        .max_w_full()
+        .items_center()
+        .justify_end()
+        .gap_1();
     if let Some(folder_chip) = folder {
         let folder_tip = folder_path.unwrap_or_else(|| folder_chip.clone());
         right_tools = right_tools.child(
@@ -340,8 +359,11 @@ pub(super) fn input_panel(
         .px_2()
         .pb_2()
         .flex()
+        .flex_wrap()
         .items_center()
-        .gap_2()
+        .justify_between()
+        .gap_x_2()
+        .gap_y_1()
         .child(left_tools)
         .child(right_tools);
 
@@ -741,6 +763,149 @@ pub(super) fn folder_label(path: &str) -> String {
         .to_string()
 }
 
+const CONTEXT_BAR_WIDTH: f32 = 28.;
+const CONTEXT_WARNING_PERCENT: u8 = 75;
+const CONTEXT_DANGER_PERCENT: u8 = 90;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextLevel {
+    Normal,
+    Warning,
+    Danger,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ContextMeterDisplay {
+    percent: u8,
+    fill_ratio: f32,
+    level: ContextLevel,
+    label: SharedString,
+    tooltip: SharedString,
+}
+
+fn context_meter_display(usage: ContextUsage) -> Option<ContextMeterDisplay> {
+    if usage.size == 0 {
+        return None;
+    }
+    let remaining = usage.size.saturating_sub(usage.used);
+    let clamped = usage.used.min(usage.size);
+    let percent = if usage.used >= usage.size {
+        100
+    } else {
+        let rounded =
+            (u128::from(usage.used) * 100 + u128::from(usage.size) / 2) / u128::from(usage.size);
+        u8::try_from(rounded.min(100)).unwrap_or(100)
+    };
+    let fill_ratio = (clamped as f64 / usage.size as f64).clamp(0.0, 1.0) as f32;
+    let level = if percent >= CONTEXT_DANGER_PERCENT {
+        ContextLevel::Danger
+    } else if percent >= CONTEXT_WARNING_PERCENT {
+        ContextLevel::Warning
+    } else {
+        ContextLevel::Normal
+    };
+    let label = format!("{percent}% · {} left", format_tokens_compact(remaining)).into();
+    let tooltip = format!(
+        "Context: {} / {} tokens ({percent}% full, {} left)",
+        format_tokens_exact(usage.used),
+        format_tokens_exact(usage.size),
+        format_tokens_exact(remaining),
+    )
+    .into();
+    Some(ContextMeterDisplay {
+        percent,
+        fill_ratio,
+        level,
+        label,
+        tooltip,
+    })
+}
+
+fn render_context_meter(meter: ContextMeterDisplay, cx: &App) -> impl IntoElement {
+    let fill_width = if meter.fill_ratio <= 0.0 {
+        px(0.)
+    } else {
+        px((CONTEXT_BAR_WIDTH * meter.fill_ratio).clamp(2., CONTEXT_BAR_WIDTH))
+    };
+    let (bar_color, text_color) = match meter.level {
+        ContextLevel::Normal => (cx.theme().primary, cx.theme().muted_foreground),
+        ContextLevel::Warning => (cx.theme().warning, cx.theme().warning),
+        ContextLevel::Danger => (cx.theme().danger, cx.theme().danger),
+    };
+    let tip = meter.tooltip;
+    div()
+        .id("context-meter")
+        .h(px(24.))
+        .px_1()
+        .rounded(cx.theme().radius)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .flex_shrink_0()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child(
+            div()
+                .w(px(CONTEXT_BAR_WIDTH))
+                .h(px(4.))
+                .rounded_full()
+                .bg(cx.theme().secondary)
+                .overflow_hidden()
+                .child(div().h_full().w(fill_width).rounded_full().bg(bar_color)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(text_color)
+                .whitespace_nowrap()
+                .child(meter.label),
+        )
+}
+
+fn format_tokens_compact(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    if tokens < 9_950 {
+        let tenths = (tokens + 50) / 100;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        return if frac == 0 {
+            format!("{whole}k")
+        } else {
+            format!("{whole}.{frac}k")
+        };
+    }
+    if tokens < 999_500 {
+        let k = (tokens + 500) / 1_000;
+        return format!("{k}k");
+    }
+    if tokens < 9_950_000 {
+        let tenths = (tokens + 50_000) / 100_000;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        return if frac == 0 {
+            format!("{whole}M")
+        } else {
+            format!("{whole}.{frac}M")
+        };
+    }
+    let m = (tokens + 500_000) / 1_000_000;
+    format!("{m}M")
+}
+
+fn format_tokens_exact(tokens: u64) -> String {
+    let raw = tokens.to_string();
+    let len = raw.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in raw.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub(super) fn open_thread_dialog(desk: Entity<Desk>, window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, move |dialog, _, _| {
         let desk_body = desk.clone();
@@ -1032,8 +1197,11 @@ fn choice_row(
 mod tests {
     use std::collections::BTreeMap;
 
+    use mancer_protocol::ContextUsage;
+
     use super::{
-        compatible_models, folder_label, listed_models, menu_hits, menu_models,
+        ContextLevel, compatible_models, context_meter_display, folder_label,
+        format_tokens_compact, format_tokens_exact, listed_models, menu_hits, menu_models,
         model_settings_rows, models_for_picker, shown_levels,
     };
 
@@ -1164,5 +1332,187 @@ mod tests {
     fn a_folder_chip_uses_the_directory_name() {
         assert_eq!(folder_label(""), "folder");
         assert_eq!(folder_label("/home/nick/Projects/root"), "root");
+    }
+
+    #[test]
+    fn context_meter_formats_percent_remaining_levels_and_tooltip() {
+        assert!(context_meter_display(ContextUsage { used: 100, size: 0 }).is_none());
+
+        let normal = context_meter_display(ContextUsage {
+            used: 68_000,
+            size: 200_000,
+        });
+        assert!(normal.is_some());
+        if let Some(meter) = normal {
+            assert_eq!(meter.percent, 34);
+            assert_eq!(meter.level, ContextLevel::Normal);
+            assert_eq!(meter.label.as_ref(), "34% · 132k left");
+            assert_eq!(
+                meter.tooltip.as_ref(),
+                "Context: 68,000 / 200,000 tokens (34% full, 132,000 left)"
+            );
+        }
+
+        let warning = context_meter_display(ContextUsage {
+            used: 150_000,
+            size: 200_000,
+        });
+        assert_eq!(
+            warning
+                .as_ref()
+                .map(|m| (m.percent, m.level, m.label.as_ref())),
+            Some((75, ContextLevel::Warning, "75% · 50k left"))
+        );
+
+        let danger = context_meter_display(ContextUsage {
+            used: 185_000,
+            size: 200_000,
+        });
+        assert_eq!(
+            danger
+                .as_ref()
+                .map(|m| (m.percent, m.level, m.label.as_ref())),
+            Some((93, ContextLevel::Danger, "93% · 15k left"))
+        );
+
+        let full = context_meter_display(ContextUsage {
+            used: 210_000,
+            size: 200_000,
+        });
+        assert_eq!(
+            full.as_ref()
+                .map(|m| (m.percent, m.level, m.label.as_ref(), m.fill_ratio)),
+            Some((100, ContextLevel::Danger, "100% · 0 left", 1.0))
+        );
+    }
+
+    #[test]
+    fn token_formatters_handle_compact_and_exact_ranges() {
+        assert_eq!(format_tokens_compact(0), "0");
+        assert_eq!(format_tokens_compact(950), "950");
+        assert_eq!(format_tokens_compact(1_000), "1k");
+        assert_eq!(format_tokens_compact(1_500), "1.5k");
+        assert_eq!(format_tokens_compact(9_950), "10k");
+        assert_eq!(format_tokens_compact(132_000), "132k");
+        assert_eq!(format_tokens_compact(999_500), "1M");
+        assert_eq!(format_tokens_compact(1_250_000), "1.3M");
+        assert_eq!(format_tokens_compact(2_000_000), "2M");
+        assert_eq!(format_tokens_exact(0), "0");
+        assert_eq!(format_tokens_exact(950), "950");
+        assert_eq!(format_tokens_exact(68_000), "68,000");
+        assert_eq!(format_tokens_exact(1_250_000), "1,250,000");
+    }
+
+    #[gpui::test]
+    fn composer_toolbar_never_overlaps_context_meter_at_default_or_narrow_width(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::session::Link;
+        use gpui::{
+            Context, Entity, Render, ScrollHandle, SharedString, Window, div, prelude::*, px,
+        };
+        use mancer_protocol::ContextUsage;
+
+        struct ComposerProbe {
+            desk: Entity<crate::desk::Desk>,
+            width: f32,
+        }
+
+        impl Render for ComposerProbe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let panel = self.desk.update(cx, |desk, cx| {
+                    let composer = desk.composer.clone();
+                    let model_combo = desk.model_combo.clone();
+                    let thinking_combo = desk.thinking_combo.clone();
+                    super::input_panel(
+                        cx,
+                        composer,
+                        model_combo,
+                        thinking_combo,
+                        super::PanelState {
+                            model: SharedString::from("openai:gpt-6.1-terra"),
+                            thinking: SharedString::from("none"),
+                            folder: Some(SharedString::from("project-root")),
+                            folder_path: Some(SharedString::from("/tmp/project-root")),
+                            can_pick_folder: true,
+                            has_folder: true,
+                            usage: Some(ContextUsage {
+                                used: 0,
+                                size: 128_000,
+                            }),
+                            ready: true,
+                            running: true,
+                            focused: true,
+                            show_mentions: false,
+                            paths: Vec::new(),
+                            show_commands: false,
+                            commands: Vec::new(),
+                            suggest_index: 0,
+                            suggest_lift: 0.0,
+                            suggest_scroll: ScrollHandle::new(),
+                        },
+                    )
+                    .into_any_element()
+                });
+                div().w(px(self.width)).p_2().child(panel)
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_mancer_theme(cx);
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let desk = cx.new(|cx| crate::desk::Desk::build_for_window(Link::pair().0, window, cx));
+            ComposerProbe {
+                desk,
+                width: super::THREAD_COLUMN_WIDTH,
+            }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let (Some(left), Some(right)) = (
+            cx.debug_bounds("composer-left-tools"),
+            cx.debug_bounds("composer-right-tools"),
+        ) else {
+            panic!("composer toolbar bounds missing at default width");
+        };
+        assert!(
+            left.right() <= right.left(),
+            "left {left:?} overlapped right {right:?} at default column width"
+        );
+        assert!(
+            (left.origin.y - right.origin.y).abs() <= px(2.),
+            "default width should stay on one row: left={left:?}, right={right:?}"
+        );
+
+        cx.update(|window, cx| {
+            view.update(cx, |probe, cx| {
+                probe.width = 440.;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let (Some(narrow_left), Some(narrow_right)) = (
+            cx.debug_bounds("composer-left-tools"),
+            cx.debug_bounds("composer-right-tools"),
+        ) else {
+            panic!("composer toolbar bounds missing at narrow width");
+        };
+        let separated_horizontally = narrow_left.right() <= narrow_right.left();
+        let separated_vertically = narrow_left.bottom() <= narrow_right.top();
+        assert!(
+            separated_horizontally || separated_vertically,
+            "narrow toolbar overlapped: left={narrow_left:?}, right={narrow_right:?}"
+        );
     }
 }

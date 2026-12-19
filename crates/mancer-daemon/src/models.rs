@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use coven::{DEFAULT_MODEL, DEFAULT_THINKING};
 use jig::{ApiMode, SuperGlueCompleter};
-use mancer_protocol::ModelList;
+use mancer_protocol::{ContextUsage, ModelList};
 use superglue::http::HttpClient;
 use superglue::providers::{ProviderCredentials, ProviderId};
 
@@ -13,6 +13,17 @@ use crate::Settings;
 
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
 const GATEWAY_KEY_ENV: &str = "SUPERGLUE_GATEWAY_KEY";
+
+/// Returns the context window capacity in tokens for `model`.
+pub(crate) fn context_window(model: &str) -> u64 {
+    harn::runtime::context_window(model)
+}
+
+/// Builds a [`ContextUsage`] snapshot for `model` and `used` tokens when the model window is known.
+pub(crate) fn context_usage(model: &str, used: u64) -> Option<ContextUsage> {
+    let size = context_window(model);
+    (size > 0).then_some(ContextUsage { used, size })
+}
 
 /// Returns provider credentials matching `harn`'s SuperGlue gateway configuration,
 /// honoring explicit test/override settings when supplied on [`Settings`].
