@@ -18,7 +18,6 @@ use gpui_kit::component::marker::{
 };
 use gpui_kit::component::message::{Message, MessageAlignment, MessageContent};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
@@ -51,30 +50,6 @@ pub(super) fn plain_tool(title: &str) -> Entry {
     })
 }
 
-/// The model has not written a reply, a thought, or a tool yet.
-///
-/// Memory marks and notes sit after the answer. They do not bring the wait label back.
-/// While any non-coordination tool in the active run still lacks output, keep waiting
-/// hidden so concurrent tool steps do not strobe the indicator on and off.
-pub(super) fn awaiting_model(lines: &[Entry]) -> bool {
-    let mut saw_finished_tool = false;
-    for entry in lines.iter().rev() {
-        match entry {
-            Entry::Memory(_) | Entry::Note(_) => continue,
-            Entry::Reply(_) | Entry::Thinking(_) => return saw_finished_tool,
-            Entry::Tool(card) if is_coordination_card(&card.title) => continue,
-            Entry::Tool(card) => {
-                if card.output.is_empty() {
-                    return false;
-                }
-                saw_finished_tool = true;
-            }
-            Entry::User(_) => return true,
-        }
-    }
-    true
-}
-
 pub(super) fn has_conversation(lines: &[Entry]) -> bool {
     lines.iter().any(|entry| {
         matches!(
@@ -96,24 +71,85 @@ pub(super) enum Entry {
 
 pub(super) fn append_reply(lines: &mut Vec<Entry>, sending: bool, text: &str) {
     if sending {
-        for entry in lines.iter_mut().rev() {
-            match entry {
-                Entry::Reply(current) => {
-                    current.push_str(text);
-                    return;
-                }
-                Entry::Tool(card)
-                    if sub_agent_summary_card(card).is_some()
-                        || sub_agent_card(card).is_some()
-                        || is_coordination_card(&card.title) =>
-                {
-                    continue;
-                }
-                _ => break,
-            }
+        if let Some(Entry::Reply(current)) = lines.last_mut() {
+            current.push_str(text);
+            return;
+        }
+        if let Some(reply_index) = active_reply_across_child_steps(lines)
+            && let Some(Entry::Reply(current)) = lines.get_mut(reply_index)
+        {
+            current.push_str(text);
+            return;
         }
     }
     lines.push(Entry::Reply(text.to_string()));
+}
+
+/// Find a trailing active reply only when every entry after it is a step from
+/// a sub-agent that already owns a card earlier in the same turn and belongs
+/// to a wave that is still running.
+///
+/// Parent tool calls (including coordination cards) and newly spawned
+/// sub-agent summary cards always start a fresh reply below them.
+fn active_reply_across_child_steps(lines: &[Entry]) -> Option<usize> {
+    let mut reply_index = None;
+    let mut trailing_agents: Vec<&str> = Vec::new();
+    for (index, entry) in lines.iter().enumerate().rev() {
+        match entry {
+            Entry::Reply(_) => {
+                reply_index = Some(index);
+                break;
+            }
+            Entry::Tool(card) => {
+                let (agent_id, _, _) = sub_agent_card(card)?;
+                if !trailing_agents.contains(&agent_id) {
+                    trailing_agents.push(agent_id);
+                }
+            }
+            _ => return None,
+        }
+    }
+    let reply_index = reply_index?;
+    if trailing_agents.is_empty() {
+        return None;
+    }
+
+    let turn_start = lines[..reply_index]
+        .iter()
+        .rposition(|entry| matches!(entry, Entry::User(_)))
+        .map_or(0, |index| index + 1);
+    let earlier = &lines[turn_start..reply_index];
+
+    let all_known = trailing_agents.iter().all(|agent_id| {
+        earlier.iter().any(|entry| {
+            let Entry::Tool(card) = entry else {
+                return false;
+            };
+            sub_agent_summary_card(card).is_some_and(|(id, _)| id == *agent_id)
+                || sub_agent_card(card).is_some_and(|(id, _, _)| id == *agent_id)
+        })
+    });
+    if !all_known {
+        return None;
+    }
+
+    let mut saw_summary = false;
+    let mut any_running = false;
+    for entry in earlier {
+        let Entry::Tool(card) = entry else {
+            continue;
+        };
+        if sub_agent_summary_card(card).is_some() {
+            saw_summary = true;
+            if card.output.is_empty() {
+                any_running = true;
+            }
+        }
+    }
+    if saw_summary && !any_running {
+        return None;
+    }
+    Some(reply_index)
 }
 
 pub(super) fn append_thinking(lines: &mut Vec<Entry>, sending: bool, text: &str) {
@@ -208,6 +244,7 @@ pub(super) fn tool_group_start(lines: &[Entry]) -> usize {
 
 pub(super) fn transcript_blocks(lines: &[Entry]) -> Vec<Block> {
     let mut blocks = Vec::new();
+    let mut agent_slots: HashMap<String, usize> = HashMap::new();
     let mut index = 0;
     while index < lines.len() {
         if let Entry::Tool(card) = &lines[index] {
@@ -235,8 +272,11 @@ pub(super) fn transcript_blocks(lines: &[Entry]) -> Vec<Block> {
             {
                 index += 1;
             }
-            blocks.extend(fold_tool_run(lines, start, index));
+            fold_tool_run(lines, start, index, &mut blocks, &mut agent_slots);
         } else {
+            if matches!(&lines[index], Entry::User(_)) {
+                agent_slots.clear();
+            }
             blocks.push(Block::Line(index));
             index += 1;
         }
@@ -273,9 +313,13 @@ pub(super) fn sub_agent_summary_card(card: &ToolCard) -> Option<(&str, &str)> {
     Some((agent_id, name))
 }
 
-fn fold_tool_run(lines: &[Entry], start: usize, end: usize) -> Vec<Block> {
-    let mut blocks = Vec::new();
-    let mut slots: HashMap<String, usize> = HashMap::new();
+fn fold_tool_run(
+    lines: &[Entry],
+    start: usize,
+    end: usize,
+    blocks: &mut Vec<Block>,
+    slots: &mut HashMap<String, usize>,
+) {
     for (offset, entry) in lines[start..end].iter().enumerate() {
         let index = start + offset;
         let Entry::Tool(card) = entry else {
@@ -336,7 +380,6 @@ fn fold_tool_run(lines: &[Entry], start: usize, end: usize) -> Vec<Block> {
         }
         blocks.push(Block::Card(index));
     }
-    blocks
 }
 
 fn agent_tool_card(card: &ToolCard) -> ToolCard {
@@ -611,13 +654,13 @@ pub(super) enum TranscriptRow {
         index: usize,
         text: String,
         state: Entity<TextViewState>,
+        show_actions: bool,
         can_retry: bool,
     },
     Thinking {
         index: usize,
         text: String,
         open: bool,
-        active: bool,
     },
     Memory {
         index: usize,
@@ -660,6 +703,21 @@ fn row_signature(value: &impl Hash) -> u64 {
     hasher.finish()
 }
 
+/// Show reply actions only on the final reply of a completed turn.
+///
+/// Intermediate replies between tool calls stay clean, and the active turn
+/// waits until it finishes before showing its copy/retry bar.
+pub(super) fn reply_shows_actions(lines: &[Entry], index: usize, waiting: bool) -> bool {
+    for entry in &lines[index + 1..] {
+        match entry {
+            Entry::Reply(_) => return false,
+            Entry::User(_) => return true,
+            _ => {}
+        }
+    }
+    !waiting
+}
+
 impl Desk {
     /// Keep `MessageScrollerState` and per-reply `TextViewState` entities aligned with `self.lines`.
     pub(super) fn sync_transcript_states(&mut self, cx: &mut Context<Self>) -> Vec<TranscriptRow> {
@@ -672,13 +730,9 @@ impl Desk {
                 self.thread.target,
                 Some(TurnSource::Chief { .. } | TurnSource::Bot { .. })
             );
-        let active_run_received_chunk = self
-            .thread
-            .target
-            .as_ref()
-            .and_then(|target| self.runs.get(target))
-            .is_some_and(|run| run.received_chunk);
-        let show_wait = waiting && (!active_run_received_chunk || awaiting_model(&self.lines));
+        // Keep the wait row for the whole run. Hiding it between tool steps
+        // changes the transcript length and jumps the scroller.
+        let show_wait = waiting;
         let fallback_name = self
             .thread
             .target
@@ -723,12 +777,11 @@ impl Desk {
                     Some(Entry::Thinking(text)) => {
                         let active = waiting && index + 1 == self.lines.len();
                         let open = active || self.thinking_open.contains(&index);
-                        sigs.push(row_signature(&("thinking", index, text, open, active)));
+                        sigs.push(row_signature(&("thinking", index, text, open)));
                         rows.push(TranscriptRow::Thinking {
                             index,
                             text: text.clone(),
                             open,
-                            active,
                         });
                     }
                     Some(Entry::Reply(source)) => {
@@ -745,13 +798,22 @@ impl Desk {
                                 entity
                             }
                         };
-                        let can_retry =
-                            thread_can_retry && retry_target(&self.lines, index).is_some();
-                        sigs.push(row_signature(&("reply", index, source, can_retry)));
+                        let show_actions = reply_shows_actions(&self.lines, index, waiting);
+                        let can_retry = show_actions
+                            && thread_can_retry
+                            && retry_target(&self.lines, index).is_some();
+                        sigs.push(row_signature(&(
+                            "reply",
+                            index,
+                            source,
+                            show_actions,
+                            can_retry,
+                        )));
                         rows.push(TranscriptRow::Reply {
                             index,
                             text: source.clone(),
                             state,
+                            show_actions,
                             can_retry,
                         });
                     }
@@ -1180,6 +1242,7 @@ pub(super) fn render_transcript_row(
             index,
             text,
             state,
+            show_actions,
             can_retry,
         } => {
             let desk_for_link = desk.clone();
@@ -1215,14 +1278,16 @@ pub(super) fn render_transcript_row(
                                         }),
                                 ),
                         )
-                        .child(message_actions(
-                            ("copy-reply", *index),
-                            ("retry-reply", *index),
-                            text,
-                            *index,
-                            *can_retry,
-                            desk,
-                        )),
+                        .when(*show_actions, |content| {
+                            content.child(message_actions(
+                                ("copy-reply", *index),
+                                ("retry-reply", *index),
+                                text,
+                                *index,
+                                *can_retry,
+                                desk,
+                            ))
+                        }),
                 )
                 .into_any_element()
         }
@@ -1243,12 +1308,9 @@ pub(super) fn render_transcript_row(
                 .content(MarkerContent::new().text(memory_mark(*marker)))
                 .into_any_element()
         }
-        TranscriptRow::Thinking {
-            index,
-            text,
-            open,
-            active,
-        } => render_thinking_row(*index, text, *open, *active, desk, cx),
+        TranscriptRow::Thinking { index, text, open } => {
+            render_thinking_row(*index, text, *open, desk, cx)
+        }
         TranscriptRow::Tools {
             start,
             items,
@@ -1308,7 +1370,6 @@ fn render_thinking_row(
     index: usize,
     text: &str,
     open: bool,
-    active: bool,
     desk: &Entity<Desk>,
     cx: &App,
 ) -> AnyElement {
@@ -1318,19 +1379,12 @@ fn render_thinking_row(
     } else {
         IconName::ChevronRight
     };
-    let header_label: AnyElement = if active {
-        ShimmerText::new("Thinking...")
-            .id(("think-shimmer", index))
-            .text_sm()
-            .into_any_element()
-    } else {
-        div()
-            .text_sm()
-            .italic()
-            .text_color(cx.theme().muted_foreground)
-            .child("Thought")
-            .into_any_element()
-    };
+    let header_label: AnyElement = div()
+        .text_sm()
+        .italic()
+        .text_color(cx.theme().muted_foreground)
+        .child("Thought")
+        .into_any_element();
 
     let trigger = h_flex()
         .id(("think-toggle", index))
@@ -2735,11 +2789,12 @@ mod tests {
 
     use super::{
         Block, Entry, ResearchSummary, ToolCard, ToolFace, active_action_label, agent_rows,
-        append_reply, append_thinking, awaiting_model, clean_phase_note, clip_preview, describe,
-        has_conversation, humanize_agent_name, lightbox_target, link_bare_markdown_images,
-        live_feed_lines, memory_mark, plain_message_html, plain_tool, safe_text_view_link,
-        step_list_scroll_limit, sub_agent_card, sub_agent_status_label, sub_agent_summary_card,
-        tool_body_lines, tool_card_label, tool_text_lines, transcript_blocks, visible_tool_line,
+        append_reply, append_thinking, clean_phase_note, clip_preview, describe, has_conversation,
+        humanize_agent_name, lightbox_target, link_bare_markdown_images, live_feed_lines,
+        memory_mark, plain_message_html, plain_tool, reply_shows_actions, safe_text_view_link,
+        step_list_scroll_limit,
+        sub_agent_card, sub_agent_status_label, sub_agent_summary_card, tool_body_lines,
+        tool_card_label, tool_text_lines, transcript_blocks, visible_tool_line,
     };
 
     #[test]
@@ -2893,79 +2948,6 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_mark_does_not_bring_the_wait_back() {
-        let lines = vec![
-            Entry::User("hi".to_string()),
-            Entry::Memory(MemoryMarker::Injected),
-            Entry::Reply("Hi! How can I help?".to_string()),
-            Entry::Memory(MemoryMarker::Saved),
-        ];
-        assert!(!awaiting_model(&lines));
-        assert!(awaiting_model(&[
-            Entry::User("hi".to_string()),
-            Entry::Memory(MemoryMarker::Injected),
-        ]));
-    }
-
-    #[test]
-    fn awaiting_model_waits_after_finished_tool_but_not_during_running_tool() {
-        let running_tool = Entry::Tool(ToolCard {
-            id: "call-1".to_string(),
-            title: "web_search".to_string(),
-            input: r#"{"query":"fresno weather"}"#.to_string(),
-            output: String::new(),
-            changes: Vec::new(),
-        });
-        assert!(!awaiting_model(&[
-            Entry::User("weather".to_string()),
-            running_tool,
-        ]));
-
-        let finished_tool = Entry::Tool(ToolCard {
-            id: "call-1".to_string(),
-            title: "web_search".to_string(),
-            input: r#"{"query":"fresno weather"}"#.to_string(),
-            output: r#"{"results":[]}"#.to_string(),
-            changes: Vec::new(),
-        });
-        assert!(awaiting_model(&[
-            Entry::User("weather".to_string()),
-            finished_tool.clone(),
-        ]));
-
-        let running_sibling = Entry::Tool(ToolCard {
-            id: "agent-a-call-1".to_string(),
-            title: "Gates evidence: Reading host.rs".to_string(),
-            input: String::new(),
-            output: String::new(),
-            changes: Vec::new(),
-        });
-        let finished_sibling = Entry::Tool(ToolCard {
-            id: "agent-b-call-1".to_string(),
-            title: "Build docs: Reading Cargo.toml".to_string(),
-            input: String::new(),
-            output: "ok".to_string(),
-            changes: Vec::new(),
-        });
-        assert!(!awaiting_model(&[
-            Entry::User("implement".to_string()),
-            running_sibling,
-            finished_sibling,
-        ]));
-        assert!(awaiting_model(&[
-            Entry::User("implement".to_string()),
-            finished_tool,
-            Entry::Tool(ToolCard {
-                id: "agent-b-call-2".to_string(),
-                title: "Build docs: Reading Cargo.toml".to_string(),
-                input: String::new(),
-                output: "ok".to_string(),
-                changes: Vec::new(),
-            }),
-        ]));
-    }
-
-    #[test]
     fn a_memory_mark_stays_short() {
         assert_eq!(memory_mark(MemoryMarker::Saved), "saved");
         assert_eq!(memory_mark(MemoryMarker::Injected), "injected");
@@ -2999,16 +2981,15 @@ mod tests {
 
     #[test]
     fn reply_joins_across_child_agent_cards_but_splits_on_parent_tool() -> Result<(), String> {
-        let mut lines = Vec::new();
+        let mut lines = vec![named_card("agent-abc", "implementer")];
         append_reply(&mut lines, true, "The judges have not yet");
-        lines.push(named_card("agent-abc", "implementer"));
         lines.push(named_card("agent-abc-1", "implementer: List ."));
         append_reply(&mut lines, true, " run.");
         if lines.len() != 3 {
             return Err(format!("expected 3 lines, got {}", lines.len()));
         }
-        let Entry::Reply(text) = &lines[0] else {
-            return Err("first line was not a reply".to_string());
+        let Entry::Reply(text) = &lines[1] else {
+            return Err("second line was not a reply".to_string());
         };
         if text != "The judges have not yet run." {
             return Err(format!("reply was {text}"));
@@ -3029,6 +3010,105 @@ mod tests {
             return Err(format!("after was {after}"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn reply_after_coordination_or_spawn_starts_below_the_tool_cards() -> Result<(), String> {
+        let mut lines = Vec::new();
+        append_reply(&mut lines, true, "Spawning the wave.");
+        lines.push(named_card(
+            "call-11",
+            "Started swarm-fixtures, swarm-readme",
+        ));
+        lines.push(named_card("agent-88", "swarm-fixtures"));
+        lines.push(named_card("agent-29", "swarm-readme"));
+        append_reply(&mut lines, true, "Wave two is launched");
+
+        if lines.len() != 5 {
+            return Err(format!("expected 5 lines, got {}", lines.len()));
+        }
+        if !matches!(&lines[0], Entry::Reply(text) if text == "Spawning the wave.") {
+            return Err("pre-spawn reply was mutated".to_string());
+        }
+        if !matches!(&lines[4], Entry::Reply(text) if text == "Wave two is launched") {
+            return Err("post-spawn reply did not start below the tool cards".to_string());
+        }
+
+        // Background steps from an already-spawned agent fold into its existing card
+        // above the reply, so the reply keeps streaming smoothly at the bottom.
+        lines.push(named_card("agent-29-call-12", "swarm-readme: Read README.md"));
+        append_reply(&mut lines, true, " — three chunks.");
+        if !matches!(&lines[4], Entry::Reply(text) if text == "Wave two is launched — three chunks.")
+        {
+            return Err("streamed continuation did not join the active reply".to_string());
+        }
+
+        let blocks = transcript_blocks(&lines);
+        let labels: Vec<String> = blocks.iter().map(block_label).collect();
+        let expected = [
+            "line 0",
+            "agent 88 @2 []",
+            "agent 29 @3 [5]",
+            "line 4",
+        ];
+        if labels != expected {
+            return Err(format!("blocks were {labels:?}"));
+        }
+
+        // A parent coordination call with no spawned agent still ends the reply.
+        lines.push(named_card("call-12", "Checking agents"));
+        append_reply(&mut lines, true, "Still running.");
+        if !matches!(lines.last(), Some(Entry::Reply(text)) if text == "Still running.") {
+            return Err("reply after coordination call did not split".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reply_after_finished_wave_does_not_join_previous_reply() -> Result<(), String> {
+        let mut lines = vec![named_card("agent-9b3", "swarm-recon")];
+        append_reply(&mut lines, true, "Recon is active.");
+        lines.push(named_card("agent-9b3-call-5", "swarm-recon: List ."));
+        if let Entry::Tool(card) = &mut lines[0] {
+            card.output = "Done".to_string();
+        }
+        append_reply(&mut lines, true, "Wave one came back.");
+        if lines.len() != 4 {
+            return Err(format!("expected 4 lines, got {}", lines.len()));
+        }
+        if !matches!(&lines[1], Entry::Reply(text) if text == "Recon is active.") {
+            return Err("earlier reply was mutated".to_string());
+        }
+        if !matches!(&lines[3], Entry::Reply(text) if text == "Wave one came back.") {
+            return Err("wave-return reply did not split".to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_final_reply_of_a_finished_turn_shows_actions() {
+        let lines = vec![
+            Entry::User("first".to_string()),
+            Entry::Reply("Narration before tool.".to_string()),
+            named_card("call-1", "Run cargo test"),
+            Entry::Reply("First turn final answer.".to_string()),
+            Entry::User("second".to_string()),
+            Entry::Reply("Wave 1 failed.".to_string()),
+            named_card("agent-1", "Init workspace skeleton"),
+            Entry::Reply("Skeleton child is running.".to_string()),
+        ];
+
+        // While turn 2 is still running, only turn 1's final reply shows actions.
+        assert!(!reply_shows_actions(&lines, 1, true));
+        assert!(reply_shows_actions(&lines, 3, true));
+        assert!(!reply_shows_actions(&lines, 5, true));
+        assert!(!reply_shows_actions(&lines, 7, true));
+
+        // Once turn 2 finishes, turn 2's final reply shows actions too — never its earlier ones.
+        assert!(!reply_shows_actions(&lines, 1, false));
+        assert!(reply_shows_actions(&lines, 3, false));
+        assert!(!reply_shows_actions(&lines, 5, false));
+        assert!(reply_shows_actions(&lines, 7, false));
     }
 
     #[test]
@@ -3094,17 +3174,20 @@ mod tests {
             named_card("call-9", "Run echo a: b"),
             Entry::Reply("done".to_string()),
             named_card("agent-aaa-3", "Project inventory: Read App.tsx"),
+            Entry::User("next".to_string()),
+            named_card("agent-aaa-4", "Project inventory: Read main.rs"),
         ];
         let blocks = transcript_blocks(&lines);
         let labels: Vec<String> = blocks.iter().map(block_label).collect();
         let expected = [
             "line 0",
-            "agent aaa @2 [4, 6]",
+            "agent aaa @2 [4, 6, 10]",
             "agent bbb @5 [5]",
             "agent ccc @7 []",
             "card 8",
             "line 9",
-            "agent aaa @10 [10]",
+            "line 11",
+            "agent aaa @12 [12]",
         ];
         if labels != expected {
             return Err(format!("blocks were {labels:?}"));
@@ -3175,14 +3258,6 @@ mod tests {
             Some(("abc", "review-core"))
         );
         assert_eq!(sub_agent_summary_card(&card), None);
-
-        let only_plumbing = vec![
-            Entry::User("review".to_string()),
-            named_card("call-1", "Waiting for agents"),
-        ];
-        if !awaiting_model(&only_plumbing) {
-            return Err("coordination plumbing hid the Thinking indicator".to_string());
-        }
         Ok(())
     }
 
@@ -3527,6 +3602,7 @@ mod tests {
                     index: 0,
                     text: String::new(),
                     state: self.state.clone(),
+                    show_actions: true,
                     can_retry: false,
                 };
                 div()
@@ -3872,6 +3948,161 @@ mod tests {
     }
 
     #[gpui::test]
+    fn waiting_row_stays_while_the_turn_runs(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Entity, Render, Window, div, prelude::*};
+        use mancer_protocol::TurnSource;
+
+        use super::{Entry, ToolCard, TranscriptRow};
+        use crate::session::Link;
+
+        struct WaitProbe {
+            desk: Entity<crate::desk::Desk>,
+        }
+
+        impl Render for WaitProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_mancer_theme(cx);
+        });
+
+        let target = TurnSource::Agent {
+            agent: "harn".to_string(),
+            thread_id: "t-wait".to_string(),
+        };
+        let (view, cx) = cx.add_window_view({
+            let target = target.clone();
+            move |window, cx| {
+                let desk = cx.new(|cx| {
+                    let mut desk = crate::desk::Desk::build_for_window(Link::pair().0, window, cx);
+                    desk.thread.target = Some(target.clone());
+                    desk.thread.chosen = true;
+                    desk.lines = vec![
+                        Entry::User("implement".to_string()),
+                        Entry::Tool(ToolCard {
+                            id: "agent-1-call-1".to_string(),
+                            title: "Combo impl: Read README.md".to_string(),
+                            input: String::new(),
+                            output: "ok".to_string(),
+                            changes: Vec::new(),
+                        }),
+                    ];
+                    desk.runs.insert(
+                        target,
+                        crate::desk::ActiveRun {
+                            title: "harn".to_string(),
+                            lines: Vec::new(),
+                            tools: super::ToolFace::new(),
+                            held: String::new(),
+                            tool_open: None,
+                            open_tool: None,
+                            agent_open: None,
+                            parked: false,
+                            seeded_from_history: true,
+                            received_chunk: true,
+                        },
+                    );
+                    desk
+                });
+                WaitProbe { desk }
+            }
+        });
+
+        let wait_after_finished_tool = cx.update(|_, cx| {
+            view.update(cx, |probe, cx| {
+                probe.desk.update(cx, |desk, cx| {
+                    matches!(
+                        desk.sync_transcript_states(cx).last(),
+                        Some(TranscriptRow::Waiting)
+                    )
+                })
+            })
+        });
+        assert!(
+            wait_after_finished_tool,
+            "a running turn hid Thinking after a finished tool"
+        );
+
+        cx.update(|_, cx| {
+            view.update(cx, |probe, cx| {
+                probe.desk.update(cx, |desk, cx| {
+                    desk.lines.push(Entry::Tool(ToolCard {
+                        id: "agent-1-call-2".to_string(),
+                        title: "Combo impl: Read features.py".to_string(),
+                        input: String::new(),
+                        output: String::new(),
+                        changes: Vec::new(),
+                    }));
+                    cx.notify();
+                });
+            });
+        });
+        let wait_during_running_tool = cx.update(|_, cx| {
+            view.update(cx, |probe, cx| {
+                probe.desk.update(cx, |desk, cx| {
+                    matches!(
+                        desk.sync_transcript_states(cx).last(),
+                        Some(TranscriptRow::Waiting)
+                    )
+                })
+            })
+        });
+        assert!(
+            wait_during_running_tool,
+            "a running tool hid the Thinking row and the transcript jumped"
+        );
+
+        cx.update(|_, cx| {
+            view.update(cx, |probe, cx| {
+                probe.desk.update(cx, |desk, cx| {
+                    if let Some(Entry::Tool(card)) = desk.lines.last_mut() {
+                        card.output = "ok".to_string();
+                    }
+                    cx.notify();
+                });
+            });
+        });
+        let wait_after_second_tool = cx.update(|_, cx| {
+            view.update(cx, |probe, cx| {
+                probe.desk.update(cx, |desk, cx| {
+                    matches!(
+                        desk.sync_transcript_states(cx).last(),
+                        Some(TranscriptRow::Waiting)
+                    )
+                })
+            })
+        });
+        assert!(
+            wait_after_second_tool,
+            "Thinking left after the tool finished"
+        );
+
+        cx.update(|_, cx| {
+            view.update(cx, |probe, cx| {
+                probe.desk.update(cx, |desk, cx| {
+                    desk.runs.clear();
+                    cx.notify();
+                });
+            });
+        });
+        let wait_after_turn = cx.update(|_, cx| {
+            view.update(cx, |probe, cx| {
+                probe.desk.update(cx, |desk, cx| {
+                    matches!(
+                        desk.sync_transcript_states(cx).last(),
+                        Some(TranscriptRow::Waiting)
+                    )
+                })
+            })
+        });
+        assert!(!wait_after_turn, "Thinking stayed after the turn ended");
+    }
+
+    #[gpui::test]
     fn shrinking_waiting_row_splices_without_resetting_scroll_position(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -3983,8 +4214,7 @@ mod tests {
         );
         assert_eq!(top_before.item_ix, 2);
 
-        // Append a running tool into the same SubAgent block so `Waiting` disappears
-        // and the row count shrinks by 1 (`new_len < old_len`).
+        // A later running tool stays in the same agent card. The wait row stays.
         cx.update(|window, cx| {
             view.update(cx, |probe, cx| {
                 probe.desk.update(cx, |desk, cx| {
@@ -4006,7 +4236,7 @@ mod tests {
             _ = window.draw(cx);
         });
 
-        let (len_without_wait, following_after, top_after) = cx.read(|cx| {
+        let (len_after_tool, following_after, top_after) = cx.read(|cx| {
             let s = scroller.read(cx);
             (
                 s.item_count(),
@@ -4014,14 +4244,14 @@ mod tests {
                 s.logical_scroll_top(),
             )
         });
-        assert_eq!(len_without_wait + 1, len_with_wait);
+        assert_eq!(len_after_tool, len_with_wait);
         assert!(
             !following_after,
-            "removing Waiting row reset scroll back to tail following"
+            "a running tool reset scroll back to tail following"
         );
         assert_eq!(
             top_after.item_ix, top_before.item_ix,
-            "removing Waiting row jumped scroll item from {} to {}",
+            "a running tool jumped scroll item from {} to {}",
             top_before.item_ix, top_after.item_ix
         );
     }

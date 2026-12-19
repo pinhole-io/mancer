@@ -1594,7 +1594,7 @@ fn history_entries(lines: Vec<TranscriptLine>, records: &[LogRecord]) -> Vec<Ent
                         entries.push(entry);
                     }
                 }
-                LogKind::Assistant => entries.push(Entry::Reply(record.text.clone())),
+                LogKind::Assistant => append_reply(&mut entries, true, &record.text),
                 LogKind::Thinking => entries.push(Entry::Thinking(record.text.clone())),
                 LogKind::Comment => entries.push(Entry::Note(record.text.clone().into())),
                 LogKind::Files | LogKind::Checkpoint => {}
@@ -1619,9 +1619,19 @@ fn merge_tool_card(card: &mut ToolCard, record: &LogRecord) {
     if let Some(title) = tool_title_line(&record.text) {
         card.title = title;
     }
+    if let Some(body) = tool_body_after_title(&record.text) {
+        card.output = body;
+    }
     if !record.changes.is_empty() {
         card.changes = record.changes.clone();
     }
+}
+
+fn tool_body_after_title(text: &str) -> Option<String> {
+    let mut lines = text.lines().skip_while(|line| line.is_empty());
+    lines.next()?;
+    let body = lines.collect::<Vec<_>>().join("\n");
+    (!body.trim().is_empty()).then_some(body)
 }
 
 fn tool_title_line(text: &str) -> Option<String> {
@@ -1783,6 +1793,59 @@ mod tests {
         assert_eq!(card.id, "agent-abc-call-1");
         assert_eq!(card.changes.len(), 1);
         assert!(card.changes[0].diff.contains("+hello"));
+    }
+
+    #[test]
+    fn reopened_history_splits_post_spawn_reply_and_joins_streamed_chunks() {
+        let record = |seq: u64, kind: LogKind, tool_id: &str, text: &str| LogRecord {
+            seq,
+            actor: "harn".into(),
+            kind,
+            text: text.into(),
+            tool_id: tool_id.into(),
+            paths: Vec::new(),
+            commit: String::new(),
+            parent: 0,
+            changes: Vec::new(),
+        };
+        let records = vec![
+            record(1, LogKind::Assistant, "", "Spawning the wave."),
+            record(
+                2,
+                LogKind::Tool,
+                "call-11",
+                "Started swarm-fixtures, swarm-readme\n{\"action\":\"spawn\"}",
+            ),
+            record(3, LogKind::Tool, "agent-88", "swarm-fixtures"),
+            record(4, LogKind::Tool, "agent-29", "swarm-readme"),
+            record(5, LogKind::Assistant, "", "Wave two is launched"),
+            record(
+                6,
+                LogKind::Tool,
+                "agent-29-call-12",
+                "swarm-readme: Read README.md\n{\"path\":\"README.md\"}",
+            ),
+            record(7, LogKind::Assistant, "", " — three chunks."),
+            record(8, LogKind::Tool, "agent-29", "swarm-readme\nDone"),
+            record(9, LogKind::Tool, "agent-88", "swarm-fixtures\nDone"),
+            record(10, LogKind::Assistant, "", "Wave two returned."),
+        ];
+        let entries = history_entries(Vec::new(), &records);
+        let replies: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Reply(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            replies,
+            vec![
+                "Spawning the wave.",
+                "Wave two is launched — three chunks.",
+                "Wave two returned.",
+            ]
+        );
     }
 
     #[test]

@@ -360,7 +360,7 @@ fn model_chip_label(opening: bool, model: &str) -> SharedString {
     } else if model.is_empty() {
         "model".into()
     } else {
-        model.to_string().into()
+        super::pane::selected_model_chip_label(model)
     }
 }
 
@@ -376,6 +376,10 @@ mod tests {
         assert_eq!(
             model_chip_label(false, "openai:gpt-6-luna"),
             "openai:gpt-6-luna"
+        );
+        assert_eq!(
+            model_chip_label(false, "openrouter:deepseek/deepseek-v4.1-flash-1214"),
+            "deepseek/deepseek-v4.1-flash-1214"
         );
     }
 }

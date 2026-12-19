@@ -30,6 +30,11 @@ use super::*;
 
 pub(super) const THREAD_COLUMN_WIDTH: f32 = 720.;
 pub(super) const BAR_HEIGHT: f32 = 36.;
+/// Model menus use the thread column width so a full catalog id stays visible.
+pub(super) const MODEL_MENU_WIDTH: f32 = THREAD_COLUMN_WIDTH;
+/// Model chip labels grow to this width before they ellipsize.
+pub(super) const MODEL_CHIP_LABEL_MAX: f32 = 480.;
+const CHIP_LABEL_MAX: f32 = 160.;
 
 /// Thread menu in the top header bar.
 pub(super) fn thread_actions(
@@ -288,7 +293,7 @@ pub(super) fn input_panel(
                         .p_0()
                         .border_0()
                         .h_auto()
-                        .menu_width(px(280.))
+                        .menu_width(px(MODEL_MENU_WIDTH))
                         .search_placeholder("Search models...")
                         .footer({
                             let desk = cx.entity();
@@ -300,7 +305,13 @@ pub(super) fn input_panel(
                                 .first()
                                 .map(|(_, item)| item.label.clone())
                                 .unwrap_or_else(|| model_fallback.clone());
-                            chip_trigger("model-chip", label, trigger.is_open(), cx)
+                            chip_trigger(
+                                "model-chip",
+                                label,
+                                trigger.is_open(),
+                                MODEL_CHIP_LABEL_MAX,
+                                cx,
+                            )
                         }),
                 ),
         )
@@ -320,7 +331,13 @@ pub(super) fn input_panel(
                             .first()
                             .map(|(_, item)| item.label.clone())
                             .unwrap_or_else(|| thinking_fallback.clone());
-                        chip_trigger("thinking-chip", label, trigger.is_open(), cx)
+                        chip_trigger(
+                            "thinking-chip",
+                            label,
+                            trigger.is_open(),
+                            CHIP_LABEL_MAX,
+                            cx,
+                        )
                     }),
             ),
         );
@@ -555,6 +572,7 @@ pub(super) fn manage_models_link(
 ) -> gpui::Stateful<Div> {
     div()
         .id(id)
+        .debug_selector(move || id.to_string())
         .w_full()
         .px_2()
         .py_1p5()
@@ -578,6 +596,7 @@ pub(super) fn chip_trigger(
     id: &'static str,
     label: SharedString,
     open: bool,
+    label_max: f32,
     cx: &gpui::App,
 ) -> gpui::Stateful<Div> {
     let bg = if open {
@@ -585,8 +604,14 @@ pub(super) fn chip_trigger(
     } else {
         cx.theme().secondary
     };
+    let tip = label.clone();
+    let shown = match id {
+        "model-chip" | "build-model-chip" => selected_model_chip_label(label.as_ref()),
+        _ => label,
+    };
     div()
         .id(id)
+        .debug_selector(move || id.to_string())
         .h(px(24.))
         .px_2()
         .flex_shrink_0()
@@ -599,14 +624,18 @@ pub(super) fn chip_trigger(
         .text_xs()
         .text_color(cx.theme().foreground)
         .cursor_pointer()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .child(
             div()
-                .max_w(px(160.))
+                .when(id == "model-chip", |label| {
+                    label.debug_selector(|| "model-chip-label".to_string())
+                })
+                .max_w(px(label_max))
                 .min_w(px(0.))
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
-                .child(label),
+                .child(shown),
         )
         .child(
             Icon::new(IconName::ChevronDown)
@@ -614,6 +643,16 @@ pub(super) fn chip_trigger(
                 .flex_shrink_0()
                 .text_color(cx.theme().muted_foreground),
         )
+}
+
+/// Label for a selected model chip.
+///
+/// The catalog id stays the stored value. The chip hides the `openrouter:` prefix.
+pub(super) fn selected_model_chip_label(id: &str) -> SharedString {
+    match id.strip_prefix("openrouter:") {
+        Some(rest) if !rest.is_empty() => rest.into(),
+        _ => id.into(),
+    }
 }
 
 /// Models for the open picker.
@@ -1202,8 +1241,21 @@ mod tests {
     use super::{
         ContextLevel, compatible_models, context_meter_display, folder_label,
         format_tokens_compact, format_tokens_exact, listed_models, menu_hits, menu_models,
-        model_settings_rows, models_for_picker, shown_levels,
+        model_settings_rows, models_for_picker, selected_model_chip_label, shown_levels,
     };
+
+    #[test]
+    fn a_selected_openrouter_model_hides_the_provider_prefix() {
+        assert_eq!(
+            selected_model_chip_label("openrouter:deepseek/deepseek-v4.1-flash-1214"),
+            "deepseek/deepseek-v4.1-flash-1214"
+        );
+        assert_eq!(
+            selected_model_chip_label("openai:gpt-6-luna"),
+            "openai:gpt-6-luna"
+        );
+        assert_eq!(selected_model_chip_label("openrouter:"), "openrouter:");
+    }
 
     #[test]
     fn a_menu_search_keeps_matching_names() {
@@ -1513,6 +1565,132 @@ mod tests {
         assert!(
             separated_horizontally || separated_vertically,
             "narrow toolbar overlapped: left={narrow_left:?}, right={narrow_right:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn model_picker_shows_the_full_model_name(cx: &mut gpui::TestAppContext) {
+        use crate::session::Link;
+        use gpui::{
+            Context, Entity, Modifiers, Render, ScrollHandle, SharedString, Window, div,
+            prelude::*, px, size,
+        };
+        use gpui_kit::base::Root;
+
+        const MODEL: &str = "openrouter:deepseek/deepseek-v4.1-flash";
+        const CHIP: &str = "deepseek/deepseek-v4.1-flash";
+
+        struct ComposerProbe {
+            desk: Entity<crate::desk::Desk>,
+        }
+
+        impl Render for ComposerProbe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let panel = self.desk.update(cx, |desk, cx| {
+                    let composer = desk.composer.clone();
+                    let model_combo = desk.model_combo.clone();
+                    let thinking_combo = desk.thinking_combo.clone();
+                    super::input_panel(
+                        cx,
+                        composer,
+                        model_combo,
+                        thinking_combo,
+                        super::PanelState {
+                            model: SharedString::from(MODEL),
+                            thinking: SharedString::from("none"),
+                            folder: None,
+                            folder_path: None,
+                            can_pick_folder: false,
+                            has_folder: false,
+                            usage: None,
+                            ready: true,
+                            running: false,
+                            focused: true,
+                            show_mentions: false,
+                            paths: Vec::new(),
+                            show_commands: false,
+                            commands: Vec::new(),
+                            suggest_index: 0,
+                            suggest_lift: 0.0,
+                            suggest_scroll: ScrollHandle::new(),
+                        },
+                    )
+                    .into_any_element()
+                });
+                div()
+                    .size_full()
+                    .p_2()
+                    .child(panel)
+                    .child(
+                        div().flex().child(
+                            div()
+                                .debug_selector(|| "model-name-xs".to_string())
+                                .text_xs()
+                                .whitespace_nowrap()
+                                .child(CHIP),
+                        ),
+                    )
+                    .child(
+                        div().flex().child(
+                            div()
+                                .debug_selector(|| "model-name-sm".to_string())
+                                .text_sm()
+                                .whitespace_nowrap()
+                                .child(MODEL),
+                        ),
+                    )
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_mancer_theme(cx);
+        });
+
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let desk = cx.new(|cx| crate::desk::Desk::build_for_window(Link::pair().0, window, cx));
+            let probe = cx.new(|_| ComposerProbe { desk });
+            Root::new(probe, window, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let Some(chip) = cx.debug_bounds("model-chip") else {
+            panic!("model chip bounds missing");
+        };
+        cx.simulate_click(chip.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let Some(label) = cx.debug_bounds("model-chip-label") else {
+            panic!("model chip label bounds missing");
+        };
+        let Some(xs) = cx.debug_bounds("model-name-xs") else {
+            panic!("unconstrained model name bounds missing");
+        };
+        let Some(sm) = cx.debug_bounds("model-name-sm") else {
+            panic!("menu model name bounds missing");
+        };
+        let Some(menu) = cx.debug_bounds("manage-models") else {
+            panic!("model menu did not open");
+        };
+
+        assert!(
+            label.size.width + px(1.) >= xs.size.width,
+            "chip clipped the model name: label={:?} full={:?}",
+            label.size.width,
+            xs.size.width
+        );
+        assert!(
+            menu.size.width + px(1.) >= sm.size.width,
+            "menu clipped the model name: menu={:?} full={:?}",
+            menu.size.width,
+            sm.size.width
         );
     }
 }

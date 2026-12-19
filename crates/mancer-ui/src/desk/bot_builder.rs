@@ -300,6 +300,7 @@ pub(super) fn view(
                 Combobox::new(&builder.fields.model_combo)
                     .small()
                     .search_placeholder("Search models...")
+                    .menu_width(px(super::pane::MODEL_MENU_WIDTH))
                     .w_full()
                     .footer({
                         let desk = cx.entity();

@@ -41,7 +41,10 @@ use gpui_kit::{
     Task, Window, div, prelude::FluentBuilder as _, px, size,
 };
 
-use super::pane::{BAR_HEIGHT, chip_trigger, manage_models_link, thread_actions};
+use super::pane::{
+    BAR_HEIGHT, MODEL_CHIP_LABEL_MAX, MODEL_MENU_WIDTH, chip_trigger, manage_models_link,
+    thread_actions,
+};
 use super::rail::{
     JobView, RailList, ReviewView, ServiceView, job_pane_body, review_diff_body, review_pane_body,
     target_short_label, threads_panel_body,
@@ -2531,7 +2534,7 @@ fn plan_footer(
                 .p_0()
                 .border_0()
                 .h_auto()
-                .menu_width(px(280.))
+                .menu_width(px(MODEL_MENU_WIDTH))
                 .search_placeholder("Search models...")
                 .footer({
                     let desk = cx.entity();
@@ -2543,7 +2546,13 @@ fn plan_footer(
                         .first()
                         .map(|(_, item)| item.label.clone())
                         .unwrap_or_else(|| fallback.clone());
-                    chip_trigger("build-model-chip", label, trigger.is_open(), cx)
+                    chip_trigger(
+                        "build-model-chip",
+                        label,
+                        trigger.is_open(),
+                        MODEL_CHIP_LABEL_MAX,
+                        cx,
+                    )
                 }),
         )
         .child(
