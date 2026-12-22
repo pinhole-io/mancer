@@ -9,9 +9,10 @@ use std::time::Duration;
 use mancer_protocol::{
     AgentConfig, AgentSection, AskMode, BotConfig, BotId, BotSummary, Client, Decision,
     FeatureFlags, FsEntry, FsFile, FsWritten, GitBranchList, GitCommitMessage, GitDiff, GitGraph,
-    GitRepoInfo, GitStatus, JobList, JobSave, LiveViewOpened, ModelList, OpenTarget, OpenedThread,
-    PermissionRequest, PromptRule, RequestId, ReviewRow, ServerNotice, ServiceStatus, SessionId,
-    SetupKey, ThreadRow, TurnSource, WorkspacePlan, WorktreeConfig, valid_host_folder,
+    GitRepoInfo, GitStatus, JobList, JobSave, LiveViewOpened, LogRecord, MAX_LOG_PAGE, ModelList,
+    OpenTarget, OpenedThread, PermissionRequest, PromptRule, RequestId, ReviewRow, ServerNotice,
+    ServiceStatus, SessionId, SetupKey, ThreadLogPage, ThreadRow, TurnSource, WorkspacePlan,
+    WorktreeConfig, valid_host_folder,
 };
 
 pub(crate) struct Loaded {
@@ -818,6 +819,7 @@ pub(crate) fn load_initial_session(
                 let open_target = OpenTarget::from(first.target.clone());
                 let opened = client
                     .open_thread(session, &open_target, first.folder.as_deref())
+                    .map(|opened| fill_opened_log(client, session, opened))
                     .map_err(|error| error.to_string());
                 if let Ok(opened_thread) = &opened
                     && let Some(folder) = opened_thread
@@ -1016,7 +1018,10 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             ticket,
         } => {
             match client.open_workspace(&session, &target, folder.as_deref(), workspace.as_ref()) {
-                Ok(opened) => Note::Opened { opened, ticket },
+                Ok(opened) => Note::Opened {
+                    opened: fill_opened_log(&client, &session, opened),
+                    ticket,
+                },
                 Err(error) => Note::OpenFailed {
                     ticket,
                     message: error.to_string(),
@@ -1073,13 +1078,16 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             Err(error) => Note::CallFailed(error.to_string()),
         },
         Command::Delete { target } => match client.delete_thread(&session, &target) {
-            Ok(opened) => Note::Deleted { target, opened },
+            Ok(opened) => Note::Deleted {
+                target,
+                opened: opened.map(|opened| fill_opened_log(&client, &session, opened)),
+            },
             Err(error) => Note::CallFailed(error.to_string()),
         },
         Command::Clear { target } => match client.clear_thread(&session, &target) {
             Ok(opened) => Note::Cleared {
                 previous: target,
-                opened,
+                opened: fill_opened_log(&client, &session, opened),
             },
             Err(error) => Note::CallFailed(error.to_string()),
         },
@@ -1534,9 +1542,71 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// `session/open` returns only the tail of the thread log.
+fn log_tail_missing_start(opened: &OpenedThread) -> bool {
+    opened.records.first().is_some_and(|record| record.seq > 1)
+}
+
+fn fill_opened_log(client: &Client, session: &SessionId, opened: OpenedThread) -> OpenedThread {
+    if !matches!(opened.target, TurnSource::Agent { .. }) {
+        return opened;
+    }
+    let target = opened.target.clone();
+    fill_opened_log_with(opened, |after, limit| {
+        client
+            .thread_log(session, &target, after, limit)
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn fill_opened_log_with(
+    mut opened: OpenedThread,
+    mut fetch: impl FnMut(u64, u32) -> Result<ThreadLogPage, String>,
+) -> OpenedThread {
+    if !log_tail_missing_start(&opened) {
+        return opened;
+    }
+    let Ok(records) = read_full_log(&mut fetch, opened.log_seq) else {
+        return opened;
+    };
+    let Some(tail_start) = opened.records.first().map(|record| record.seq) else {
+        return opened;
+    };
+    if records
+        .first()
+        .is_some_and(|record| record.seq <= tail_start)
+    {
+        opened.records = records;
+    }
+    opened
+}
+
+fn read_full_log(
+    fetch: &mut impl FnMut(u64, u32) -> Result<ThreadLogPage, String>,
+    head: u64,
+) -> Result<Vec<LogRecord>, String> {
+    const MAX_PAGES: usize = 4096;
+    let mut records = Vec::new();
+    let mut after = 0_u64;
+    for _ in 0..MAX_PAGES {
+        let page = fetch(after, MAX_LOG_PAGE as u32)?;
+        let Some(last) = page.records.last() else {
+            break;
+        };
+        let next = last.seq;
+        records.extend(page.records);
+        if next <= after || next >= page.head || (head > 0 && next >= head) {
+            break;
+        }
+        after = next;
+    }
+    Ok(records)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mancer_protocol::{LogKind, LogRecord};
 
     #[test]
     fn safe_browser_url_allows_only_clean_http_links() {
@@ -1578,5 +1648,116 @@ mod tests {
             &tx,
         );
         assert!(matches!(rx.recv(), Ok(Note::TerminalFailed(_))));
+    }
+
+    fn sample_record(seq: u64, kind: LogKind, text: &str) -> LogRecord {
+        LogRecord {
+            seq,
+            actor: if kind == LogKind::User {
+                "user".to_string()
+            } else {
+                "harn".to_string()
+            },
+            kind,
+            text: text.to_string(),
+            tool_id: if kind == LogKind::Tool {
+                format!("tool-{seq}")
+            } else {
+                String::new()
+            },
+            paths: Vec::new(),
+            commit: String::new(),
+            parent: 0,
+            changes: Vec::new(),
+        }
+    }
+
+    fn opened_with(records: Vec<LogRecord>, log_seq: u64) -> OpenedThread {
+        OpenedThread {
+            target: TurnSource::Agent {
+                agent: "harn".to_string(),
+                thread_id: "t-hotdog".to_string(),
+            },
+            folder: None,
+            title: "use multiple agents and research hot dogs".to_string(),
+            updated_at: String::new(),
+            model: String::new(),
+            thinking: String::new(),
+            levels: Vec::new(),
+            models: Vec::new(),
+            lines: Vec::new(),
+            commands: Vec::new(),
+            plan: Vec::new(),
+            plan_title: String::new(),
+            plan_body: String::new(),
+            usage: None,
+            records,
+            log_seq,
+        }
+    }
+
+    #[test]
+    fn a_reopened_tail_loads_the_user_message_from_earlier_pages() {
+        let opened = opened_with(
+            vec![
+                sample_record(201, LogKind::Tool, "hotdog-market"),
+                sample_record(202, LogKind::Assistant, "Research is done."),
+            ],
+            202,
+        );
+        assert!(log_tail_missing_start(&opened));
+        let filled = fill_opened_log_with(opened, |after, _limit| {
+            let records = match after {
+                0 => vec![
+                    sample_record(
+                        1,
+                        LogKind::User,
+                        "use multiple agents and research hot dogs",
+                    ),
+                    sample_record(2, LogKind::Assistant, "I’ll split the research."),
+                ],
+                2 => vec![
+                    sample_record(201, LogKind::Tool, "hotdog-market"),
+                    sample_record(202, LogKind::Assistant, "Research is done."),
+                ],
+                _ => Vec::new(),
+            };
+            Ok(ThreadLogPage { records, head: 202 })
+        });
+        assert_eq!(filled.records[0].kind, LogKind::User);
+        assert_eq!(
+            filled.records[0].text,
+            "use multiple agents and research hot dogs"
+        );
+        assert_eq!(filled.records.last().map(|row| row.seq), Some(202));
+    }
+
+    #[test]
+    fn a_complete_open_does_not_fetch_the_log_again() {
+        let opened = opened_with(
+            vec![
+                sample_record(1, LogKind::User, "hi"),
+                sample_record(2, LogKind::Assistant, "hello"),
+            ],
+            2,
+        );
+        let mut fetches = 0;
+        let filled = fill_opened_log_with(opened, |_, _| {
+            fetches += 1;
+            Ok(ThreadLogPage {
+                records: Vec::new(),
+                head: 2,
+            })
+        });
+        assert_eq!(fetches, 0);
+        assert_eq!(filled.records[0].text, "hi");
+    }
+
+    #[test]
+    fn a_failed_log_page_keeps_the_open_tail() {
+        let opened = opened_with(vec![sample_record(201, LogKind::Assistant, "later")], 201);
+        let filled = fill_opened_log_with(opened, |_, _| Err("socket closed".to_string()));
+        assert_eq!(filled.records.len(), 1);
+        assert_eq!(filled.records[0].seq, 201);
     }
 }
