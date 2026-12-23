@@ -104,12 +104,28 @@ The window shows the transcript, a composer, and Allow / Deny when a permission 
 
 ## Chief ideas and background runs
 
-The Chief exposes `ideas_start`, `ideas_read`, `ideas_outcome`, `ideas_topics_list`, and `ideas_topics_save` through `harn`'s shared `ideas` adapters.
+The Chief exposes five ideas tools through `harn`'s shared `ideas` adapters:
+
+| Tool | Parameters | Purpose |
+| --- | --- | --- |
+| `ideas_start` | `topic` (optional string), `background` (optional boolean) | Start an ideas run; omit `topic` with `background = true` to select a saved or proposed topic |
+| `ideas_read` | `run_id` (optional UUID), `limit` (optional 1–50, default 10) | Inspect one run or list recent runs |
+| `ideas_outcome` | `idea_id` (required UUID), `outcome` (`confirmed`, `dismissed`, `tested_ok`, `tested_failed`), `note` (optional string) | Record outcome feedback on one idea |
+| `ideas_topics_list` | none | List saved idea topics ordered oldest `updated_at` first |
+| `ideas_topics_save` | `topic` (required string, 1–300 chars), `active` (optional boolean, default `true`) | Save an active topic or archive an existing one |
 
 - Saved topics persist in Porque as active goals with `goal_type = "idea_topic"`.
 - `ideas_start` with `background = true` picks the longest-waiting saved topic, or proposes one from recent and contested memories when none are saved.
 - `examples/config/automations/weekly-ideas.lua` schedules a weekly Chief run (`0 9 * * 1`) and starts paused by default until you resume it.
-- Scheduled background runs stop unless `config.lua` has an explicit `schedule` allow rule for `chief.ideas.start`.
+- Scheduled background runs stop unless `config.lua` has an explicit `schedule` allow rule for `chief.ideas.start`:
+
+```lua
+mancer.permissions.for_source("schedule", {
+  rules = {
+    { kind = "execute", command = "^chief%.ideas%.start$", decide = "allow" },
+  },
+})
+```
 
 ## Checks
 

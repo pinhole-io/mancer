@@ -1,4 +1,5 @@
 -- Weekly background idea generation (paused by default until you resume it).
+-- Also add a `schedule` allow rule for `^chief%.ideas%.start$` in `config.lua`.
 mancer.every("0 9 * * 1", {
   name = "weekly-ideas",
   catch_up = "skip",
