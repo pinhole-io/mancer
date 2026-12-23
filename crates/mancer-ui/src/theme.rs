@@ -156,21 +156,29 @@ pub(crate) fn catalog() -> &'static Catalog {
 fn builtin_themes() -> Vec<LoadedTheme> {
     let mut themes = vec![
         vscode_theme::parse_named("mancer-dark.json", DARK_RAW, None)
-            .expect("themes/mancer-dark.json is a color theme"),
+            .unwrap_or_else(|error| panic!("themes/mancer-dark.json is a color theme: {error:?}")),
         vscode_theme::parse_named("mancer-light.json", LIGHT_RAW, None)
-            .expect("themes/mancer-light.json is a color theme"),
-        vscode_theme::parse_named("runebook-dark.json", RUNEBOOK_DARK_RAW, None)
-            .expect("themes/runebook-dark.json is a color theme"),
-        vscode_theme::parse_named("runebook-light.json", RUNEBOOK_LIGHT_RAW, None)
-            .expect("themes/runebook-light.json is a color theme"),
-        vscode_theme::parse_named("obsidian-dark.json", OBSIDIAN_DARK_RAW, None)
-            .expect("themes/obsidian-dark.json is a color theme"),
-        vscode_theme::parse_named("obsidian-light.json", OBSIDIAN_LIGHT_RAW, None)
-            .expect("themes/obsidian-light.json is a color theme"),
+            .unwrap_or_else(|error| panic!("themes/mancer-light.json is a color theme: {error:?}")),
+        vscode_theme::parse_named("runebook-dark.json", RUNEBOOK_DARK_RAW, None).unwrap_or_else(
+            |error| panic!("themes/runebook-dark.json is a color theme: {error:?}"),
+        ),
+        vscode_theme::parse_named("runebook-light.json", RUNEBOOK_LIGHT_RAW, None).unwrap_or_else(
+            |error| panic!("themes/runebook-light.json is a color theme: {error:?}"),
+        ),
+        vscode_theme::parse_named("obsidian-dark.json", OBSIDIAN_DARK_RAW, None).unwrap_or_else(
+            |error| panic!("themes/obsidian-dark.json is a color theme: {error:?}"),
+        ),
+        vscode_theme::parse_named("obsidian-light.json", OBSIDIAN_LIGHT_RAW, None).unwrap_or_else(
+            |error| panic!("themes/obsidian-light.json is a color theme: {error:?}"),
+        ),
         vscode_theme::parse_named("blue-topaz-dark.json", BLUE_TOPAZ_DARK_RAW, None)
-            .expect("themes/blue-topaz-dark.json is a color theme"),
+            .unwrap_or_else(|error| {
+                panic!("themes/blue-topaz-dark.json is a color theme: {error:?}")
+            }),
         vscode_theme::parse_named("blue-topaz-light.json", BLUE_TOPAZ_LIGHT_RAW, None)
-            .expect("themes/blue-topaz-light.json is a color theme"),
+            .unwrap_or_else(|error| {
+                panic!("themes/blue-topaz-light.json is a color theme: {error:?}")
+            }),
     ];
     for (file_name, raw) in VENDORED {
         themes.push(
@@ -347,7 +355,7 @@ mod tests {
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ));
-            std::fs::create_dir_all(&path).unwrap();
+            std::fs::create_dir_all(&path).unwrap_or_else(|error| panic!("{error:?}"));
             Self(path)
         }
     }
@@ -379,17 +387,17 @@ mod tests {
             dir.0.join("z.json"),
             r##"{"name":"Zulu","type":"dark","colors":{"sideBar.background":"#111111"}}"##,
         )
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{error:?}"));
         std::fs::write(
             dir.0.join("a.json"),
             r##"{"name":"Alpha","type":"light","colors":{"sideBar.background":"#222222"}}"##,
         )
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{error:?}"));
         std::fs::write(
             dir.0.join("replace.json"),
             r##"{"name":"Mancer Dark","type":"dark","colors":{"sideBar.background":"#333333"}}"##,
         )
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{error:?}"));
         let catalog = Catalog::load(&dir.0);
         let names = catalog.names();
         assert_eq!(names[0], DARK_NAME);

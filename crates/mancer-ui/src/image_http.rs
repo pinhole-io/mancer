@@ -371,17 +371,21 @@ mod tests {
         ] {
             assert!(validate_public_url(url).is_err(), "{url} should be blocked");
         }
-        assert!(is_non_public_ip("2001:db8::1".parse().unwrap()));
+        assert!(is_non_public_ip(
+            "2001:db8::1"
+                .parse()
+                .unwrap_or_else(|error| panic!("{error:?}"))
+        ));
     }
 
     #[test]
     fn client_rejects_post_and_loopback_requests() {
-        let client = ImageHttpClient::new().unwrap();
+        let client = ImageHttpClient::new().unwrap_or_else(|error| panic!("{error:?}"));
         let post = Request::builder()
             .method(Method::POST)
             .uri("https://example.com/img.png")
             .body(AsyncBody::empty())
-            .unwrap();
+            .unwrap_or_else(|error| panic!("{error:?}"));
         let post_result = gpui::block_on(client.send(post));
         assert!(post_result.is_err());
 

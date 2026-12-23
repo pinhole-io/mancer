@@ -531,10 +531,9 @@ mod tests {
         Ok(())
     }
 
-    fn open_desk(
-        rt: &tokio::runtime::Runtime,
-        hub: &Hub,
-    ) -> Result<(ConnId, SessionId, mpsc::Receiver<Arc<[u8]>>), String> {
+    type DeskConn = (ConnId, SessionId, mpsc::Receiver<Arc<[u8]>>);
+
+    fn open_desk(rt: &tokio::runtime::Runtime, hub: &Hub) -> Result<DeskConn, String> {
         let (tx, mut rx) = mpsc::channel(16);
         let conn_id = hub.attach_conn(tx, CancellationToken::new());
         hub.start_session(conn_id, 1);

@@ -299,12 +299,14 @@ pub(super) fn appearance(cx: &mut Context<Desk>, fonts: &[String], bare: bool) -
         .flex_col()
         .child(choice_row(
             cx,
-            "Theme",
-            "Colors come from the theme file.",
-            "settings-theme",
-            names,
-            theme,
-            true,
+            ChoiceSpec {
+                title: "Theme",
+                sentence: "Colors come from the theme file.",
+                id: "settings-theme",
+                options: names,
+                current: theme,
+                scrollable: true,
+            },
             {
                 let desk = desk.clone();
                 move |value, _, cx| {
@@ -315,12 +317,14 @@ pub(super) fn appearance(cx: &mut Context<Desk>, fonts: &[String], bare: bool) -
         ))
         .child(choice_row(
             cx,
-            "UI font",
-            "Font for chat, menus, and labels. Theme default uses the theme file.",
-            "settings-ui-font",
-            font_names.clone(),
-            ui_font,
-            true,
+            ChoiceSpec {
+                title: "UI font",
+                sentence: "Font for chat, menus, and labels. Theme default uses the theme file.",
+                id: "settings-ui-font",
+                options: font_names.clone(),
+                current: ui_font,
+                scrollable: true,
+            },
             {
                 let desk = desk.clone();
                 move |value, _, cx| {
@@ -331,12 +335,14 @@ pub(super) fn appearance(cx: &mut Context<Desk>, fonts: &[String], bare: bool) -
         ))
         .child(choice_row(
             cx,
-            "Mono font",
-            "Font for code, the editor, and the terminal. Theme default uses the theme file.",
-            "settings-mono-font",
-            font_names,
-            mono_font,
-            true,
+            ChoiceSpec {
+                title: "Mono font",
+                sentence: "Font for code, the editor, and the terminal. Theme default uses the theme file.",
+                id: "settings-mono-font",
+                options: font_names,
+                current: mono_font,
+                scrollable: true,
+            },
             {
                 let desk = desk.clone();
                 move |value, _, cx| {
@@ -347,16 +353,18 @@ pub(super) fn appearance(cx: &mut Context<Desk>, fonts: &[String], bare: bool) -
         ))
         .child(choice_row(
             cx,
-            "Text size",
-            "Medium matches the size in the theme file.",
-            "settings-text-size",
-            vec![
-                ("small".into(), "Small".into()),
-                ("medium".into(), "Medium".into()),
-                ("large".into(), "Large".into()),
-            ],
-            size,
-            false,
+            ChoiceSpec {
+                title: "Text size",
+                sentence: "Medium matches the size in the theme file.",
+                id: "settings-text-size",
+                options: vec![
+                    ("small".into(), "Small".into()),
+                    ("medium".into(), "Medium".into()),
+                    ("large".into(), "Large".into()),
+                ],
+                current: size,
+                scrollable: false,
+            },
             {
                 let desk = desk;
                 move |value, _, cx| {
@@ -537,12 +545,14 @@ fn permissions_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoEleme
         )
         .child(choice_row(
             cx,
-            "When to ask",
-            "File changes cover write, patch, and delete. Network covers fetch.",
-            "settings-ask-mode",
-            options,
-            current,
-            false,
+            ChoiceSpec {
+                title: "When to ask",
+                sentence: "File changes cover write, patch, and delete. Network covers fetch.",
+                id: "settings-ask-mode",
+                options,
+                current,
+                scrollable: false,
+            },
             move |value, _, cx| {
                 let Some(mode) = AskMode::parse(value.as_ref()) else {
                     return;
@@ -698,12 +708,14 @@ fn rule_editor(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
             ))
             .child(choice_row(
                 cx,
-                "Mode",
-                "Always apply joins every prompt. LLM choice follows the description. Paths match an @path.",
-                "settings-rule-mode",
-                options,
-                current,
-                false,
+                ChoiceSpec {
+                    title: "Mode",
+                    sentence: "Always apply joins every prompt. LLM choice follows the description. Paths match an @path.",
+                    id: "settings-rule-mode",
+                    options,
+                    current,
+                    scrollable: false,
+                },
                 move |value, _, cx| {
                     let Some(mode) = RuleApply::parse(value.as_ref()) else {
                         return;
@@ -947,19 +959,31 @@ where
         })
 }
 
-fn choice_row<P>(
-    cx: &mut Context<Desk>,
+struct ChoiceSpec {
     title: &'static str,
     sentence: &'static str,
     id: &'static str,
     options: Vec<(SharedString, SharedString)>,
     current: SharedString,
     scrollable: bool,
+}
+
+fn choice_row<P>(
+    cx: &mut Context<Desk>,
+    spec: ChoiceSpec,
     on_pick: P,
 ) -> impl gpui::IntoElement + use<P>
 where
     P: Fn(SharedString, &mut Window, &mut gpui::App) + 'static,
 {
+    let ChoiceSpec {
+        title,
+        sentence,
+        id,
+        options,
+        current,
+        scrollable,
+    } = spec;
     let label = options
         .iter()
         .find(|(value, _)| value == &current)

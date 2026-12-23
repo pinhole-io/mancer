@@ -147,7 +147,7 @@ impl Desk {
             }
         })
         .detach();
-        let desk = Self {
+        Self {
             composer,
             search,
             model_query,
@@ -292,8 +292,7 @@ impl Desk {
             editor,
             terminal,
             guide: None,
-        };
-        desk
+        }
     }
 
     pub(super) fn open_image_lightbox(&mut self, url: String, cx: &mut Context<Self>) {

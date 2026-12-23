@@ -1128,7 +1128,7 @@ mod tests {
             .as_str()
             .ok_or_else(|| "missing id".to_string())?;
         assert!(!id.is_empty());
-        assert_eq!(opened["branch"], format!("mancer/{id}"));
+        assert_eq!(opened["branch"], "mancer/task");
         assert_eq!(
             recall
                 .review

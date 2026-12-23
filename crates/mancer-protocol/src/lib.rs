@@ -337,7 +337,8 @@ mod tests {
     #[test]
     fn an_opened_thread_without_commands_decodes_empty() {
         let raw = r#"{"target":{"kind":"agent","agent":"harn","thread_id":"t-1"},"model":"m","thinking":"none","lines":[]}"#;
-        let opened: OpenedThread = serde_json::from_str(raw).expect("opened thread");
+        let opened: OpenedThread =
+            serde_json::from_str(raw).unwrap_or_else(|error| panic!("{error}"));
         assert!(opened.commands.is_empty());
         assert!(opened.plan.is_empty());
     }

@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn thread_index_keeps_lines_across_reopen() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("temp dir: {error:?}"));
         let index = ThreadIndex::open(Some(dir.path()));
         index.upsert(StoredThread {
             agent: "harn".to_string(),
@@ -197,7 +197,9 @@ mod tests {
             }],
         });
         let again = ThreadIndex::open(Some(dir.path()));
-        let row = again.get("harn", "t1").expect("saved thread");
+        let row = again
+            .get("harn", "t1")
+            .unwrap_or_else(|| panic!("saved thread"));
         assert_eq!(row.preview, "hi");
         assert_eq!(row.lines.len(), 1);
         assert_eq!(row.lines[0].text, "hi");

@@ -151,7 +151,9 @@ pub(super) async fn run_desk_call(
                 serde_json::to_value(&opened).map_err(|err| err.to_string())
             }
             OpenTarget::Chief { thread_id } => {
-                let opened = chief.open_thread(thread_id.as_deref(), folder.as_deref());
+                let opened = chief
+                    .open_thread_with_catalog(thread_id.as_deref(), folder.as_deref())
+                    .await;
                 serde_json::to_value(&opened).map_err(|err| err.to_string())
             }
         },
@@ -371,13 +373,15 @@ pub(super) async fn open_agent_thread_async(
             }
             if let Err(message) = agents::store_thread(
                 roster,
-                &name,
-                &id,
-                brain,
-                &preview,
-                &updated,
-                &folder_path,
-                &[],
+                agents::ThreadWrite {
+                    name: &name,
+                    id: &id,
+                    brain,
+                    preview: &preview,
+                    updated_at: &updated,
+                    folder: &folder_path,
+                    lines: &[],
+                },
             ) {
                 abandon_fresh(&planned);
                 return Err(message);
@@ -410,13 +414,15 @@ pub(super) async fn open_agent_thread_async(
             brain.set_thread_id(&id);
             agents::store_thread(
                 roster,
-                &name,
-                &id,
-                brain,
-                &preview,
-                &updated,
-                &folder_path,
-                &lines,
+                agents::ThreadWrite {
+                    name: &name,
+                    id: &id,
+                    brain,
+                    preview: &preview,
+                    updated_at: &updated,
+                    folder: &folder_path,
+                    lines: &lines,
+                },
             )?;
             apply_log(roster, &name, &id, &mut value);
             Ok((name, id, folder_path, value))
@@ -546,30 +552,34 @@ async fn clear_agent_thread_async(
             brain.set_thread_id(&id);
             if let Err(message) = agents::store_thread(
                 roster,
-                &name,
-                &id,
-                Arc::clone(&brain),
-                &preview,
-                &updated,
-                &folder,
-                &[],
+                agents::ThreadWrite {
+                    name: &name,
+                    id: &id,
+                    brain: Arc::clone(&brain),
+                    preview: &preview,
+                    updated_at: &updated,
+                    folder: &folder,
+                    lines: &[],
+                },
             ) {
                 if owned {
                     let _ = agents::store_thread(
                         roster,
-                        &name,
-                        thread_id,
-                        brain,
-                        saved.as_ref().map(|row| row.preview.as_str()).unwrap_or(""),
-                        saved
-                            .as_ref()
-                            .map(|row| row.updated_at.as_str())
-                            .unwrap_or(""),
-                        &folder,
-                        saved
-                            .as_ref()
-                            .map(|row| row.lines.as_slice())
-                            .unwrap_or(&[]),
+                        agents::ThreadWrite {
+                            name: &name,
+                            id: thread_id,
+                            brain,
+                            preview: saved.as_ref().map(|row| row.preview.as_str()).unwrap_or(""),
+                            updated_at: saved
+                                .as_ref()
+                                .map(|row| row.updated_at.as_str())
+                                .unwrap_or(""),
+                            folder: &folder,
+                            lines: saved
+                                .as_ref()
+                                .map(|row| row.lines.as_slice())
+                                .unwrap_or(&[]),
+                        },
                     );
                 } else {
                     agents::release_brain(brain).await;
@@ -586,19 +596,21 @@ async fn clear_agent_thread_async(
             if owned {
                 let _ = agents::store_thread(
                     roster,
-                    &name,
-                    thread_id,
-                    brain,
-                    saved.as_ref().map(|row| row.preview.as_str()).unwrap_or(""),
-                    saved
-                        .as_ref()
-                        .map(|row| row.updated_at.as_str())
-                        .unwrap_or(""),
-                    &folder,
-                    saved
-                        .as_ref()
-                        .map(|row| row.lines.as_slice())
-                        .unwrap_or(&[]),
+                    agents::ThreadWrite {
+                        name: &name,
+                        id: thread_id,
+                        brain,
+                        preview: saved.as_ref().map(|row| row.preview.as_str()).unwrap_or(""),
+                        updated_at: saved
+                            .as_ref()
+                            .map(|row| row.updated_at.as_str())
+                            .unwrap_or(""),
+                        folder: &folder,
+                        lines: saved
+                            .as_ref()
+                            .map(|row| row.lines.as_slice())
+                            .unwrap_or(&[]),
+                    },
                 );
             } else {
                 agents::release_brain(brain).await;

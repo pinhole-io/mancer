@@ -51,20 +51,31 @@ pub fn write_file(path: &Path, text: &str) -> Result<(), ProtocolError> {
 }
 
 pub fn stub_agent() -> Result<String, String> {
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_mancer_stub_agent") {
-        return Ok(path);
+    for key in [
+        "CARGO_BIN_EXE_mancer_stub_agent",
+        "CARGO_BIN_EXE_mancer-stub-agent",
+    ] {
+        if let Ok(path) = std::env::var(key)
+            && Path::new(&path).is_file()
+        {
+            return Ok(path);
+        }
     }
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let debug_dir = exe
+    let mut dir = exe
         .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| "the test executable has no target directory".to_string())?;
-    let path = debug_dir.join("mancer-stub-agent");
-    if path.is_file() {
-        Ok(path.display().to_string())
-    } else {
-        Err(format!("the stub agent is not at {}", path.display()))
+        .ok_or_else(|| "the test executable has no parent directory".to_string())?
+        .to_path_buf();
+    loop {
+        let path = dir.join("mancer-stub-agent");
+        if path.is_file() {
+            return Ok(path.display().to_string());
+        }
+        if !dir.pop() {
+            break;
+        }
     }
+    Err("the stub agent binary is missing".to_string())
 }
 
 pub fn base_settings(
@@ -194,55 +205,53 @@ pub fn init_git_repo(root: &Path) -> Result<PathBuf, String> {
 
 pub fn sse_tool_call(call_id: &str, name: &str, args: &Value) -> String {
     let args_str = serde_json::to_string(args).unwrap_or_default();
-    let chunk_start = json!({
-        "id": "chatcmpl-bot",
-        "choices": [{
-            "index": 0,
-            "delta": {
-                "tool_calls": [{
-                    "index": 0,
-                    "id": call_id,
-                    "type": "function",
-                    "function": { "name": name, "arguments": "" }
+    let events = [
+        json!({"type": "response.created", "response": {"id": "resp-bot-tool"}}),
+        json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": call_id,
+            "name": name,
+            "arguments": args_str
+        }),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp-bot-tool",
+                "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 15 },
+                "output": [{
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": args_str
                 }]
-            },
-            "finish_reason": null
-        }]
-    });
-    let chunk_finish = json!({
-        "id": "chatcmpl-bot",
-        "choices": [{
-            "index": 0,
-            "delta": {
-                "tool_calls": [{
-                    "index": 0,
-                    "function": { "arguments": args_str }
-                }]
-            },
-            "finish_reason": "tool_calls"
-        }],
-        "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
-    });
-    format!("data: {chunk_start}\n\ndata: {chunk_finish}\n\ndata: [DONE]\n\n")
+            }
+        }),
+    ];
+    events
+        .into_iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect()
 }
 
 pub fn sse_text_reply(text: &str) -> String {
-    let chunk_delta = json!({
-        "id": "chatcmpl-bot",
-        "choices": [{
-            "index": 0,
-            "delta": { "role": "assistant", "content": text },
-            "finish_reason": null
-        }]
-    });
-    let chunk_stop = json!({
-        "id": "chatcmpl-bot",
-        "choices": [{
-            "index": 0,
-            "delta": {},
-            "finish_reason": "stop"
-        }],
-        "usage": { "prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18 }
-    });
-    format!("data: {chunk_delta}\n\ndata: {chunk_stop}\n\ndata: [DONE]\n\n")
+    let events = [
+        json!({"type": "response.created", "response": {"id": "resp-bot-text"}}),
+        json!({"type": "response.output_text.delta", "delta": text}),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp-bot-text",
+                "usage": { "input_tokens": 12, "output_tokens": 6, "total_tokens": 18 },
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": text }]
+                }]
+            }
+        }),
+    ];
+    events
+        .into_iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect()
 }

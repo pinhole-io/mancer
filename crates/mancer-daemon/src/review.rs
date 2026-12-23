@@ -88,7 +88,7 @@ fn legacy_rows(repo: &Path) -> Result<Vec<ReviewRow>, String> {
         rows.push(ReviewRow {
             branch: format!("mancer/{id}"),
             path: entry.path().display().to_string(),
-            base_ref: read_base(&repo, &id),
+            base_ref: read_base(repo, &id),
             repos: Vec::new(),
             pr_url: String::new(),
             id,
@@ -337,10 +337,10 @@ fn tree_path(repo: &Path, id: &str) -> Result<PathBuf, String> {
     if !safe_id(id) {
         return Err("unknown review".to_string());
     }
-    if let Some(path) = crate::worktree::registered_path(repo, id) {
-        if path.join(".git").exists() {
-            return Ok(path);
-        }
+    if let Some(path) = crate::worktree::registered_path(repo, id)
+        && path.join(".git").exists()
+    {
+        return Ok(path);
     }
     let path = repo.join(".mancer").join("worktrees").join(id);
     let path = path

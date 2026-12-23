@@ -970,18 +970,24 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
             Err(message) => reject_params(id, message),
         },
         METHOD_RULES_PUT => match rules_put_params(&params) {
-            Ok((session_id, rule_id, previous_id, mode, description, paths, body)) => {
-                ClientFrame::RulesPut {
-                    id,
-                    session_id,
-                    rule_id,
-                    previous_id,
-                    mode,
-                    description,
-                    paths,
-                    body,
-                }
-            }
+            Ok(RulesPutParams {
+                session_id,
+                rule_id,
+                previous_id,
+                mode,
+                description,
+                paths,
+                body,
+            }) => ClientFrame::RulesPut {
+                id,
+                session_id,
+                rule_id,
+                previous_id,
+                mode,
+                description,
+                paths,
+                body,
+            },
             Err(message) => reject_params(id, message),
         },
         METHOD_RULES_DELETE => match rules_delete_params(&params) {
@@ -1467,20 +1473,17 @@ const MAX_RULE_DESCRIPTION: usize = 512;
 const MAX_RULE_PATHS: usize = 32;
 const MAX_RULE_PATH: usize = 256;
 
-fn rules_put_params(
-    params: &Value,
-) -> Result<
-    (
-        SessionId,
-        String,
-        Option<String>,
-        RuleApply,
-        String,
-        Vec<String>,
-        String,
-    ),
-    String,
-> {
+struct RulesPutParams {
+    session_id: SessionId,
+    rule_id: String,
+    previous_id: Option<String>,
+    mode: RuleApply,
+    description: String,
+    paths: Vec<String>,
+    body: String,
+}
+
+fn rules_put_params(params: &Value) -> Result<RulesPutParams, String> {
     let session_id = session_params(params)?;
     let rule_id = rule_id_param(params, "id")?;
     let previous_id = optional_rule_id(params, "previous_id")?;
@@ -1495,7 +1498,7 @@ fn rules_put_params(
     if body.trim().is_empty() || body.len() > MAX_RULE_BODY || body.contains('\0') {
         return Err("invalid rule text".to_string());
     }
-    Ok((
+    Ok(RulesPutParams {
         session_id,
         rule_id,
         previous_id,
@@ -1503,7 +1506,7 @@ fn rules_put_params(
         description,
         paths,
         body,
-    ))
+    })
 }
 
 fn rules_delete_params(params: &Value) -> Result<(SessionId, String), String> {

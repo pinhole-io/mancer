@@ -367,7 +367,7 @@ fn rgba_to_argb(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut data = bytes.to_vec();
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         pixel.rotate_right(1);
     }
     Some(data)
@@ -378,7 +378,7 @@ fn rgb_to_argb(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut data = Vec::with_capacity(bytes.len() / 3 * 4);
-    for pixel in bytes.chunks_exact(3) {
+    for pixel in bytes.as_chunks::<3>().0 {
         data.extend_from_slice(&[255, pixel[0], pixel[1], pixel[2]]);
     }
     Some(data)
@@ -464,9 +464,9 @@ mod tests {
     fn a_replaced_binary_path_points_at_the_new_file() {
         let dir = std::env::temp_dir().join(format!("mancer-bin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("{error:?}"));
         let bin = dir.join("mancer");
-        std::fs::write(&bin, b"x").unwrap();
+        std::fs::write(&bin, b"x").unwrap_or_else(|error| panic!("{error:?}"));
         let deleted = PathBuf::from(format!("{} (deleted)", bin.display()));
         assert_eq!(restored_bin(&deleted).as_deref(), Some(bin.as_path()));
         let _ = std::fs::remove_dir_all(&dir);

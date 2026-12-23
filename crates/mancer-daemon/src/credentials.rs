@@ -210,7 +210,11 @@ mod tests {
     use super::*;
 
     fn key_id(creds: &ProviderCredentials) -> superglue::providers::ApiKeyId {
-        superglue::providers::api_key_id(&creds.direct_key(ProviderId::OpenAi).expect("key"))
+        superglue::providers::api_key_id(
+            &creds
+                .direct_key(ProviderId::OpenAi)
+                .unwrap_or_else(|| panic!("key")),
+        )
     }
 
     fn expected_id(value: &str) -> superglue::providers::ApiKeyId {
@@ -226,7 +230,7 @@ mod tests {
             name
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("{error:?}"));
         dir.join("credentials")
     }
 
@@ -238,13 +242,17 @@ mod tests {
             api_key: "sk-test-value".to_string(),
             base_url: None,
         };
-        save_at(&path, &key).unwrap();
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        save_at(&path, &key).unwrap_or_else(|error| panic!("{error:?}"));
+        let mode = fs::metadata(&path)
+            .unwrap_or_else(|error| panic!("{error:?}"))
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
         let mut creds = ProviderCredentials::new();
         apply_file_at(&mut creds, &path);
         assert_eq!(key_id(&creds), expected_id("sk-test-value"));
-        let _ = fs::remove_dir_all(path.parent().unwrap());
+        let _ = fs::remove_dir_all(path.parent().unwrap_or_else(|| panic!("missing value")));
     }
 
     #[test]
@@ -255,12 +263,12 @@ mod tests {
             api_key: "from-file".to_string(),
             base_url: None,
         };
-        save_at(&path, &key).unwrap();
+        save_at(&path, &key).unwrap_or_else(|error| panic!("{error:?}"));
         let mut creds = ProviderCredentials::new();
         creds.insert_key(ProviderId::OpenAi, "from-env");
         apply_file_at(&mut creds, &path);
         assert_eq!(key_id(&creds), expected_id("from-env"));
-        let _ = fs::remove_dir_all(path.parent().unwrap());
+        let _ = fs::remove_dir_all(path.parent().unwrap_or_else(|| panic!("missing value")));
     }
 
     #[test]
@@ -271,11 +279,11 @@ mod tests {
             api_key: "gw-secret".to_string(),
             base_url: Some("http://evil.example".to_string()),
         };
-        let error = save_at(&path, &key).expect_err("url");
+        let error = save_at(&path, &key).map_or_else(|error| error, |_| panic!("url"));
         assert_eq!(error, "the gateway URL is not allowed");
         assert!(!error.contains("gw-secret"));
         assert!(!path.exists());
-        let _ = fs::remove_dir_all(path.parent().unwrap());
+        let _ = fs::remove_dir_all(path.parent().unwrap_or_else(|| panic!("missing value")));
     }
 
     #[test]

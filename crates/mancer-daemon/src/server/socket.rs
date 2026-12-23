@@ -87,7 +87,7 @@ async fn open_porque() -> Option<Arc<AppState>> {
             eprintln!("mancerd: porque {name} unavailable: {detail}");
         }
     }
-    crate::porque::open().await
+    crate::porque::open(&stack).await
 }
 
 async fn listen(

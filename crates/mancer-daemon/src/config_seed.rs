@@ -118,10 +118,10 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&root);
         let dir = root.join("config");
-        prepare_config_dir(&dir).expect("create config dir");
+        prepare_config_dir(&dir).unwrap_or_else(|error| panic!("create config dir: {error:?}"));
 
         let mode = fs::metadata(&dir)
-            .expect("dir metadata")
+            .unwrap_or_else(|error| panic!("dir metadata: {error:?}"))
             .permissions()
             .mode()
             & 0o777;
@@ -130,27 +130,34 @@ mod tests {
         assert!(dir.join("agents.lua").is_file());
         assert!(dir.join("middleware/memory.lua").is_file());
         let config_mode = fs::metadata(dir.join("config.lua"))
-            .expect("config metadata")
+            .unwrap_or_else(|error| panic!("config metadata: {error:?}"))
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(config_mode, 0o600);
 
         let runtime = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
-            .expect("load starter config");
-        assert!(runtime.diagnostics().expect("diagnostics").is_empty());
+            .unwrap_or_else(|error| panic!("load starter config: {error:?}"));
+        assert!(
+            runtime
+                .diagnostics()
+                .unwrap_or_else(|error| panic!("diagnostics: {error:?}"))
+                .is_empty()
+        );
         let names = runtime
             .agents()
-            .expect("agents")
+            .unwrap_or_else(|error| panic!("agents: {error:?}"))
             .into_iter()
             .map(|spec| spec.name)
             .collect::<Vec<_>>();
         assert_eq!(names, ["harn", "claude-code", "cursor"]);
         drop(runtime);
 
-        fs::write(dir.join("config.lua"), "-- kept\n").expect("replace config");
-        prepare_config_dir(&dir).expect("second prepare");
-        let kept = fs::read_to_string(dir.join("config.lua")).expect("read config");
+        fs::write(dir.join("config.lua"), "-- kept\n")
+            .unwrap_or_else(|error| panic!("replace config: {error:?}"));
+        prepare_config_dir(&dir).unwrap_or_else(|error| panic!("second prepare: {error:?}"));
+        let kept = fs::read_to_string(dir.join("config.lua"))
+            .unwrap_or_else(|error| panic!("read config: {error:?}"));
         assert_eq!(kept, "-- kept\n");
         let _ = fs::remove_dir_all(&root);
     }
@@ -166,8 +173,8 @@ mod tests {
                 .as_nanos()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("mkdir");
-        prepare_config_dir(&root).expect("prepare existing dir");
+        fs::create_dir_all(&root).unwrap_or_else(|error| panic!("mkdir: {error:?}"));
+        prepare_config_dir(&root).unwrap_or_else(|error| panic!("prepare existing dir: {error:?}"));
         assert!(!root.join("config.lua").exists());
         assert!(!root.join("agents.lua").exists());
         let _ = fs::remove_dir_all(&root);
@@ -184,12 +191,16 @@ mod tests {
                 .as_nanos()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("mkdir");
+        fs::create_dir_all(&root).unwrap_or_else(|error| panic!("mkdir: {error:?}"));
         let path = root.join("config");
-        fs::write(&path, "nope").expect("write file");
-        let error = prepare_config_dir(&path).expect_err("file is not a directory");
+        fs::write(&path, "nope").unwrap_or_else(|error| panic!("write file: {error:?}"));
+        let error = prepare_config_dir(&path)
+            .map_or_else(|error| error, |_| panic!("file is not a directory"));
         assert!(error.to_string().contains("is not a config directory"));
-        assert_eq!(fs::read_to_string(&path).expect("file remains"), "nope");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap_or_else(|error| panic!("file remains: {error:?}")),
+            "nope"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -404,7 +404,8 @@ mod tests {
     fn an_old_worktree_path_still_rewinds() -> Result<(), String> {
         let root = repo()?;
         let tree = root.join(".mancer").join("worktrees").join("legacy01");
-        std::fs::create_dir_all(tree.parent().unwrap()).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(tree.parent().unwrap_or_else(|| panic!("missing value")))
+            .map_err(|error| error.to_string())?;
         git_ok(
             &root,
             &[

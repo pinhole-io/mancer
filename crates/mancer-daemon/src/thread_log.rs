@@ -84,14 +84,16 @@ impl ThreadLog {
             seq += 1;
             records.push(record_from(
                 seq,
-                &actor,
-                kind,
-                &line.text,
-                "",
-                &[],
-                "",
-                0,
-                &[],
+                &LogDraft {
+                    actor,
+                    kind,
+                    text: line.text.clone(),
+                    tool_id: String::new(),
+                    paths: Vec::new(),
+                    commit: String::new(),
+                    parent: 0,
+                    changes: Vec::new(),
+                },
             ));
         }
         write_records(&path, &records)
@@ -111,17 +113,7 @@ impl ThreadLog {
             .map(|row| row.seq)
             .unwrap_or(0)
             .saturating_add(1);
-        let row = record_from(
-            seq,
-            &draft.actor,
-            draft.kind,
-            &draft.text,
-            &draft.tool_id,
-            &draft.paths,
-            &draft.commit,
-            draft.parent,
-            &draft.changes,
-        );
+        let row = record_from(seq, &draft);
         let line = serde_json::to_string(&row).map_err(|error| error.to_string())?;
         let extra = (line.len() + 1) as u64;
         let len = file_len(&path);
@@ -234,27 +226,17 @@ impl ThreadLog {
     }
 }
 
-fn record_from(
-    seq: u64,
-    actor: &str,
-    kind: LogKind,
-    text: &str,
-    tool_id: &str,
-    paths: &[String],
-    commit: &str,
-    parent: u64,
-    changes: &[FileChange],
-) -> LogRecord {
+fn record_from(seq: u64, draft: &LogDraft) -> LogRecord {
     LogRecord {
         seq,
-        actor: clip(actor),
-        kind,
-        text: clip(text),
-        tool_id: clip(tool_id),
-        paths: paths.iter().map(|path| clip(path)).take(64).collect(),
-        commit: clip(commit),
-        parent,
-        changes: clip_changes(changes),
+        actor: clip(&draft.actor),
+        kind: draft.kind,
+        text: clip(&draft.text),
+        tool_id: clip(&draft.tool_id),
+        paths: draft.paths.iter().map(|path| clip(path)).take(64).collect(),
+        commit: clip(&draft.commit),
+        parent: draft.parent,
+        changes: clip_changes(&draft.changes),
     }
 }
 
@@ -401,7 +383,7 @@ mod tests {
 
     #[test]
     fn a_user_record_projects_without_the_memory_block() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("temp dir: {error:?}"));
         let log = ThreadLog::open(Some(dir.path()));
         let stored = format!(
             "{}\n## Porque reference\n\nNick\n{}\n\nhi",
@@ -409,21 +391,25 @@ mod tests {
             mancer_protocol::MEMORY_CLOSE,
         );
         log.append("harn", "t1", sample(LogKind::User, &stored))
-            .expect("append");
-        let view = log.tail("harn", "t1", 10).expect("tail");
+            .unwrap_or_else(|error| panic!("append: {error:?}"));
+        let view = log
+            .tail("harn", "t1", 10)
+            .unwrap_or_else(|error| panic!("tail: {error:?}"));
         assert_eq!(view.lines[0].text, "hi");
         assert_eq!(view.records[0].text, stored);
     }
 
     #[test]
     fn append_then_tail_keeps_order() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("temp dir: {error:?}"));
         let log = ThreadLog::open(Some(dir.path()));
         log.append("harn", "t1", sample(LogKind::User, "hi"))
-            .expect("append");
+            .unwrap_or_else(|error| panic!("append: {error:?}"));
         log.append("harn", "t1", sample(LogKind::Assistant, "yo"))
-            .expect("append");
-        let view = log.tail("harn", "t1", 10).expect("tail");
+            .unwrap_or_else(|error| panic!("append: {error:?}"));
+        let view = log
+            .tail("harn", "t1", 10)
+            .unwrap_or_else(|error| panic!("tail: {error:?}"));
         assert_eq!(view.head, 2);
         assert_eq!(view.records.len(), 2);
         assert_eq!(view.lines.len(), 2);
@@ -433,56 +419,69 @@ mod tests {
 
     #[test]
     fn seed_runs_once() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("temp dir: {error:?}"));
         let log = ThreadLog::open(Some(dir.path()));
         let lines = vec![TranscriptLine {
             role: LineRole::User,
             text: "old".to_string(),
         }];
-        log.seed("harn", "t1", &lines).expect("seed");
-        log.seed("harn", "t1", &lines).expect("seed again");
-        let view = log.tail("harn", "t1", 10).expect("tail");
+        log.seed("harn", "t1", &lines)
+            .unwrap_or_else(|error| panic!("seed: {error:?}"));
+        log.seed("harn", "t1", &lines)
+            .unwrap_or_else(|error| panic!("seed again: {error:?}"));
+        let view = log
+            .tail("harn", "t1", 10)
+            .unwrap_or_else(|error| panic!("tail: {error:?}"));
         assert_eq!(view.records.len(), 1);
         assert_eq!(view.records[0].actor, "user");
     }
 
     #[test]
     fn a_torn_line_is_skipped() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("temp dir: {error:?}"));
         let log = ThreadLog::open(Some(dir.path()));
         log.append("harn", "t1", sample(LogKind::User, "ok"))
-            .expect("append");
+            .unwrap_or_else(|error| panic!("append: {error:?}"));
         let path = dir.path().join("logs").join("harn").join("t1.jsonl");
-        let mut file = OpenOptions::new().append(true).open(&path).expect("open");
-        writeln!(file, "{{not json").expect("tear");
-        let view = log.tail("harn", "t1", 10).expect("tail");
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap_or_else(|error| panic!("open: {error:?}"));
+        writeln!(file, "{{not json").unwrap_or_else(|error| panic!("tear: {error:?}"));
+        let view = log
+            .tail("harn", "t1", 10)
+            .unwrap_or_else(|error| panic!("tail: {error:?}"));
         assert_eq!(view.records.len(), 1);
     }
 
     #[test]
     fn truncate_drops_later_records() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("temp dir: {error:?}"));
         let log = ThreadLog::open(Some(dir.path()));
         log.append("harn", "t1", sample(LogKind::User, "one"))
-            .expect("one");
+            .unwrap_or_else(|error| panic!("one: {error:?}"));
         log.append("harn", "t1", sample(LogKind::User, "two"))
-            .expect("two");
-        log.truncate_after("harn", "t1", 1).expect("truncate");
-        let view = log.tail("harn", "t1", 10).expect("tail");
+            .unwrap_or_else(|error| panic!("two: {error:?}"));
+        log.truncate_after("harn", "t1", 1)
+            .unwrap_or_else(|error| panic!("truncate: {error:?}"));
+        let view = log
+            .tail("harn", "t1", 10)
+            .unwrap_or_else(|error| panic!("tail: {error:?}"));
         assert_eq!(view.head, 1);
         assert_eq!(view.records[0].text, "one");
     }
 
     #[test]
     fn archive_moves_the_file_and_restore_puts_it_back() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("temp dir: {error:?}"));
         let log = ThreadLog::open(Some(dir.path()));
         log.append("harn", "t1", sample(LogKind::User, "keep"))
-            .expect("append");
-        log.archive("harn", "t1").expect("archive");
+            .unwrap_or_else(|error| panic!("append: {error:?}"));
+        log.archive("harn", "t1")
+            .unwrap_or_else(|error| panic!("archive: {error:?}"));
         assert!(
             log.tail("harn", "t1", 10)
-                .expect("empty")
+                .unwrap_or_else(|error| panic!("empty: {error:?}"))
                 .records
                 .is_empty()
         );
@@ -493,34 +492,40 @@ mod tests {
                 .join("t1.jsonl")
                 .is_file()
         );
-        log.restore_archive("harn", "t1").expect("restore");
-        assert_eq!(log.tail("harn", "t1", 10).expect("back").head, 1);
+        log.restore_archive("harn", "t1")
+            .unwrap_or_else(|error| panic!("restore: {error:?}"));
+        assert_eq!(
+            log.tail("harn", "t1", 10)
+                .unwrap_or_else(|error| panic!("back: {error:?}"))
+                .head,
+            1
+        );
     }
 
     #[test]
     fn a_full_log_refuses_the_next_append() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("temp dir: {error:?}"));
         let log = ThreadLog::open(Some(dir.path()));
         let path = {
             log.append("harn", "t1", sample(LogKind::User, "x"))
-                .expect("first");
+                .unwrap_or_else(|error| panic!("first: {error:?}"));
             dir.path().join("logs").join("harn").join("t1.jsonl")
         };
         let fat = vec![b'a'; (MAX_LOG_BYTES as usize) - 8];
-        fs::write(&path, fat).expect("fill");
+        fs::write(&path, fat).unwrap_or_else(|error| panic!("fill: {error:?}"));
         let error = log
             .append("harn", "t1", sample(LogKind::User, "more"))
-            .expect_err("full");
+            .map_or_else(|error| error, |_| panic!("full"));
         assert_eq!(error, "the thread log is full");
     }
 
     #[test]
     fn a_thread_id_with_a_slash_is_refused() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("temp dir: {error:?}"));
         let log = ThreadLog::open(Some(dir.path()));
         let error = log
             .append("harn", "../x", sample(LogKind::User, "no"))
-            .expect_err("path");
+            .map_or_else(|error| error, |_| panic!("path"));
         assert_eq!(error, "invalid thread");
     }
 }

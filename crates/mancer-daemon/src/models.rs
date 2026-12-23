@@ -322,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn luna_with_high_thinking_snaps_to_none() {
+    fn luna_keeps_high_thinking() {
         let list = assemble_model_list(
             vec![
                 "openai:gpt-6-luna".to_string(),
@@ -332,8 +332,8 @@ mod tests {
             Some("high"),
         );
         assert_eq!(list.current, "openai:gpt-6-luna");
-        assert_eq!(list.thinking, "none");
-        assert_eq!(list.levels, vec!["none".to_string()]);
+        assert_eq!(list.thinking, "high");
+        assert_eq!(list.levels, thinking_levels("openai:gpt-6-luna"));
         assert_eq!(list.models.len(), 2);
         assert_eq!(
             list.catalog_levels

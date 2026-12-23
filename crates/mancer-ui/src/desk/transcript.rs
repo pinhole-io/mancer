@@ -3630,7 +3630,7 @@ mod tests {
 
         let bounds = cx
             .debug_bounds("reply-body")
-            .expect("reply body is on screen");
+            .unwrap_or_else(|| panic!("reply body is on screen"));
         assert!(
             bounds.size.width <= px(THREAD_COLUMN_WIDTH + 1.),
             "reply width {:?} is wider than the thread column",

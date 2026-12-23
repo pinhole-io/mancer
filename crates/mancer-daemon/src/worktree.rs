@@ -530,18 +530,18 @@ fn select_repos(folder: &Path, requested: &[String]) -> Result<Vec<RepoPick>, St
             path: PathBuf::from(info.path),
         });
     }
-    if found.is_empty() {
-        if let Ok(root) = git_root(folder) {
-            found.push(RepoPick {
-                key: String::new(),
-                name: root
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("repo")
-                    .to_string(),
-                path: root,
-            });
-        }
+    if found.is_empty()
+        && let Ok(root) = git_root(folder)
+    {
+        found.push(RepoPick {
+            key: String::new(),
+            name: root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("repo")
+                .to_string(),
+            path: root,
+        });
     }
     if found.is_empty() {
         return Err("workspace is not a git root".to_string());
@@ -1243,7 +1243,7 @@ mod tests {
     #[test]
     fn start_from_origin_uses_the_fetched_tip() -> Result<(), String> {
         let root = repo("main")?;
-        let bare = fs::canonicalize(root.parent().unwrap())
+        let bare = fs::canonicalize(root.parent().unwrap_or_else(|| panic!("missing value")))
             .map_err(|error| error.to_string())?
             .join(format!("origin-{}-{}.git", std::process::id(), unique_id()));
         let status = Command::new("git")
@@ -1359,11 +1359,14 @@ mod tests {
     #[test]
     fn accept_pushes_and_does_not_merge() -> Result<(), String> {
         let root = repo("main")?;
-        let bare = root.parent().unwrap().join(format!(
-            "pr-origin-{}-{}.git",
-            std::process::id(),
-            unique_id()
-        ));
+        let bare = root
+            .parent()
+            .unwrap_or_else(|| panic!("missing value"))
+            .join(format!(
+                "pr-origin-{}-{}.git",
+                std::process::id(),
+                unique_id()
+            ));
         let status = Command::new("git")
             .args(["init", "--bare", "-q"])
             .arg(&bare)

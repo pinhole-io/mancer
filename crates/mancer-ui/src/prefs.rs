@@ -265,7 +265,7 @@ mod tests {
     fn config_toml_round_trips_and_a_missing_file_is_the_default() {
         let dir = std::env::temp_dir().join(format!("mancer-prefs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("{error:?}"));
         let path = dir.join("config.toml");
         assert_eq!(load_from(&path), WindowPrefs::default());
         let prefs = WindowPrefs {
@@ -285,11 +285,15 @@ mod tests {
                 "openai:gpt-6-luna".to_string(),
             ],
         };
-        save_to(&path, &prefs).unwrap();
+        save_to(&path, &prefs).unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(load_from(&path), prefs);
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&path)
+            .unwrap_or_else(|error| panic!("{error:?}"))
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
-        std::fs::write(&path, "theme = \"ink\"\n").unwrap();
+        std::fs::write(&path, "theme = \"ink\"\n").unwrap_or_else(|error| panic!("{error:?}"));
         let old = load_from(&path);
         assert_eq!(old.theme, "ink");
         assert!(old.picker_models.is_empty());
@@ -298,7 +302,7 @@ mod tests {
             &path,
             "picker_models = [\" openai:gpt-5.4 \", \"openai:gpt-5.4\", \"\", \"openai:gpt-6-luna\"]\n",
         )
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(
             load_from(&path).picker_models,
             vec![

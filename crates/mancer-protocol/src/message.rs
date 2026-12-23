@@ -1385,14 +1385,18 @@ mod tests {
 
     #[test]
     fn a_missing_setup_flag_means_no_key() {
-        let status: SetupStatus = serde_json::from_str("{}").expect("status");
+        let status: SetupStatus =
+            serde_json::from_str("{}").unwrap_or_else(|error| panic!("{error}"));
         assert!(!status.key_present);
     }
 
     #[test]
     fn a_long_key_is_rejected_without_the_key() {
         let key = "k".repeat(513);
-        let error = parse_setup_key("openai", &key, None).expect_err("long key");
+        let error = match parse_setup_key("openai", &key, None) {
+            Ok(_) => panic!("long key"),
+            Err(error) => error,
+        };
         assert_eq!(error, "the key is too long");
         assert!(!error.contains(&key));
     }
@@ -1400,17 +1404,18 @@ mod tests {
     #[test]
     fn a_thread_row_without_busy_is_idle() {
         let raw = r#"{"target":{"kind":"agent","agent":"harn","thread_id":"t1"},"title":"Fix"}"#;
-        let row: ThreadRow = serde_json::from_str(raw).expect("row");
+        let row: ThreadRow = serde_json::from_str(raw).unwrap_or_else(|error| panic!("{error}"));
         assert!(!row.busy);
         let busy = ThreadRow { busy: true, ..row };
-        let stored = serde_json::to_string(&busy).expect("json");
+        let stored = serde_json::to_string(&busy).unwrap_or_else(|error| panic!("{error}"));
         assert!(stored.contains("\"busy\":true"));
     }
 
     #[test]
     fn a_tool_event_without_changes_decodes_as_empty() {
         let raw = r#"{"type":"tool","source":{"kind":"agent","agent":"harn","thread_id":"t1"},"id":"c","text":"Edit","input":"","output":""}"#;
-        let notice: ServerNotice = serde_json::from_str(raw).expect("notice");
+        let notice: ServerNotice =
+            serde_json::from_str(raw).unwrap_or_else(|error| panic!("{error}"));
         let ServerNotice::Tool { changes, .. } = notice else {
             panic!("the event was not a tool");
         };
@@ -1420,7 +1425,7 @@ mod tests {
     #[test]
     fn a_log_record_without_changes_decodes_as_empty() {
         let raw = r#"{"seq":1,"actor":"harn","kind":"tool","text":"Edit","tool_id":"c"}"#;
-        let record: LogRecord = serde_json::from_str(raw).expect("record");
+        let record: LogRecord = serde_json::from_str(raw).unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(record.kind, LogKind::Tool);
         assert!(record.changes.is_empty());
         let stored = LogRecord {
@@ -1437,8 +1442,10 @@ mod tests {
                 diff: "+ok\n".to_string(),
             }],
         };
-        let again: LogRecord =
-            serde_json::from_str(&serde_json::to_string(&stored).expect("json")).expect("record");
+        let again: LogRecord = serde_json::from_str(
+            &serde_json::to_string(&stored).unwrap_or_else(|error| panic!("{error}")),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(again.changes[0].path, "src/main.rs");
     }
 
@@ -1459,8 +1466,9 @@ mod tests {
             replace_body: false,
             replace_steps: false,
         };
-        let raw = serde_json::to_string(&notice).expect("json");
-        let again: ServerNotice = serde_json::from_str(&raw).expect("notice");
+        let raw = serde_json::to_string(&notice).unwrap_or_else(|error| panic!("{error}"));
+        let again: ServerNotice =
+            serde_json::from_str(&raw).unwrap_or_else(|error| panic!("{error}"));
         let ServerNotice::Plan {
             entries,
             title,
@@ -1481,7 +1489,7 @@ mod tests {
         let bare: ServerNotice = serde_json::from_str(
             r#"{"type":"plan","source":{"kind":"agent","agent":"harn","thread_id":"t1"},"entries":[]}"#,
         )
-        .expect("plan");
+        .unwrap_or_else(|error| panic!("{error}"));
         let ServerNotice::Plan {
             replace_body,
             replace_steps,
@@ -1497,7 +1505,7 @@ mod tests {
         let opened: super::OpenedThread = serde_json::from_str(
             r#"{"target":{"kind":"agent","agent":"harn","thread_id":"t1"},"model":"m","thinking":"none","lines":[]}"#,
         )
-        .expect("opened");
+        .unwrap_or_else(|error| panic!("{error}"));
         assert!(opened.plan.is_empty());
         assert!(opened.plan_title.is_empty());
         assert!(opened.plan_body.is_empty());

@@ -1541,7 +1541,7 @@ mod tests {
         let missing = registry
             .invoke("sessions_read", json!({}))
             .await
-            .expect_err("thread_id is required");
+            .map_or_else(|error| error, |_| panic!("thread_id is required"));
         assert!(missing.to_string().contains("thread_id"));
         Ok(())
     }
@@ -1879,11 +1879,12 @@ mod tests {
             )
             .await?;
         assert_eq!(opened["thread"], json!("t1"));
-        let prompts = desk.prompts.lock().unwrap_or_else(|p| p.into_inner());
-        assert_eq!(prompts.len(), 1);
-        assert_eq!(prompts[0]["agent"], json!("cursor"));
-        assert_eq!(prompts[0]["fresh"], json!(true));
-        drop(prompts);
+        {
+            let prompts = desk.prompts.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(prompts.len(), 1);
+            assert_eq!(prompts[0]["agent"], json!("cursor"));
+            assert_eq!(prompts[0]["fresh"], json!(true));
+        }
 
         let both = registry
             .invoke(

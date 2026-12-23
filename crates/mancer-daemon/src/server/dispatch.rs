@@ -214,13 +214,15 @@ async fn launch_queued_job_async(parts: SharedParts, ask: crate::jobs::JobAsk) {
     brain.set_thread_id(&thread_id);
     if let Err(message) = agents::store_thread(
         &parts.roster,
-        &agent_name,
-        &thread_id,
-        Arc::clone(&brain),
-        "",
-        "",
-        &folder,
-        &[],
+        agents::ThreadWrite {
+            name: &agent_name,
+            id: &thread_id,
+            brain: Arc::clone(&brain),
+            preview: "",
+            updated_at: "",
+            folder: &folder,
+            lines: &[],
+        },
     ) {
         report_job_start_failure(&parts.hub, &parts.jobs, ask.run, &ask.name, &message);
         return;
@@ -942,12 +944,14 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
             after,
             limit,
         } => thread_call(
-            hub,
-            conn_id,
-            id,
-            &session_id,
-            &parts.roster,
-            false,
+            ThreadCall {
+                hub,
+                conn_id,
+                id,
+                session: &session_id,
+                roster: &parts.roster,
+                busy: false,
+            },
             crate::thread_ops::ThreadOp::Log {
                 agent: agent_name(&target),
                 id: target.thread_id().to_string(),
@@ -964,12 +968,14 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
         } => {
             let busy = hub.is_source_busy(&target);
             thread_call(
-                hub,
-                conn_id,
-                id,
-                &session_id,
-                &parts.roster,
-                busy,
+                ThreadCall {
+                    hub,
+                    conn_id,
+                    id,
+                    session: &session_id,
+                    roster: &parts.roster,
+                    busy,
+                },
                 crate::thread_ops::ThreadOp::Rewind {
                     agent: agent_name(&target),
                     id: target.thread_id().to_string(),
@@ -985,12 +991,14 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
             parent,
             text,
         } => thread_call(
-            hub,
-            conn_id,
-            id,
-            &session_id,
-            &parts.roster,
-            false,
+            ThreadCall {
+                hub,
+                conn_id,
+                id,
+                session: &session_id,
+                roster: &parts.roster,
+                busy: false,
+            },
             crate::thread_ops::ThreadOp::Comment {
                 agent: agent_name(&target),
                 id: target.thread_id().to_string(),
@@ -1004,12 +1012,14 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
             session_id,
             target,
         } => thread_call(
-            hub,
-            conn_id,
-            id,
-            &session_id,
-            &parts.roster,
-            false,
+            ThreadCall {
+                hub,
+                conn_id,
+                id,
+                session: &session_id,
+                roster: &parts.roster,
+                busy: false,
+            },
             crate::thread_ops::ThreadOp::Mount {
                 agent: agent_name(&target),
                 id: target.thread_id().to_string(),
@@ -1706,16 +1716,24 @@ fn agent_name(target: &TurnSource) -> String {
     }
 }
 
-fn thread_call(
-    hub: &Arc<Hub>,
+struct ThreadCall<'a> {
+    hub: &'a Arc<Hub>,
     conn_id: ConnId,
     id: u64,
-    session: &SessionId,
-    roster: &Arc<Mutex<crate::agents::Roster>>,
+    session: &'a SessionId,
+    roster: &'a Arc<Mutex<crate::agents::Roster>>,
     busy: bool,
-    op: crate::thread_ops::ThreadOp,
-    target: TurnSource,
-) {
+}
+
+fn thread_call(call: ThreadCall<'_>, op: crate::thread_ops::ThreadOp, target: TurnSource) {
+    let ThreadCall {
+        hub,
+        conn_id,
+        id,
+        session,
+        roster,
+        busy,
+    } = call;
     if let Err((code, message)) = hub.check_session(conn_id, session) {
         hub.send_error(conn_id, Some(id), code, message);
         return;

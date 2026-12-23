@@ -145,11 +145,12 @@ mod tests {
     fn a_ping_wakes_the_listener() {
         let dir = std::env::temp_dir().join(format!("mancer-window-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("{error:?}"));
         let path = dir.join("window.sock");
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let woke = flag.clone();
-        listen(&path, move || woke.store(true, Ordering::Release)).unwrap();
+        listen(&path, move || woke.store(true, Ordering::Release))
+            .unwrap_or_else(|error| panic!("{error:?}"));
         assert!(ping(&path));
         let mut seen = false;
         for _ in 0..20 {

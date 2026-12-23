@@ -328,6 +328,27 @@ impl ChiefHost {
         self.open_thread(Some(&tid), folder.as_deref())
     }
 
+    /// Opens a chief thread and attaches the live model catalog for the desk picker.
+    pub(crate) async fn open_thread_with_catalog(
+        &self,
+        thread_id: Option<&str>,
+        folder: Option<&str>,
+    ) -> OpenedThread {
+        let mut opened = self.open_thread(thread_id, folder);
+        let list = resolve_model_list_best_effort(
+            &self.http,
+            &self.settings,
+            (!opened.model.trim().is_empty()).then_some(opened.model.as_str()),
+            (!opened.thinking.trim().is_empty()).then_some(opened.thinking.as_str()),
+        )
+        .await;
+        opened.model = list.current;
+        opened.thinking = list.thinking;
+        opened.levels = list.levels;
+        opened.models = list.models;
+        opened
+    }
+
     pub(crate) fn delete_thread(&self, thread_id: &str) -> DeletedThread {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.threads.remove(thread_id);
@@ -992,45 +1013,53 @@ mod tests {
 
             let sse = if has_tools {
                 let call_id = format!("call_repeat_{round}");
-                let chunk = json!({
-                    "id": format!("chatcmpl_{round}"),
-                    "object": "chat.completion.chunk",
-                    "created": 0,
-                    "model": "gpt-6-luna",
-                    "choices": [{
-                        "index": 0,
-                        "delta": {
-                            "role": "assistant",
-                            "tool_calls": [{
-                                "index": 0,
-                                "id": call_id,
-                                "type": "function",
-                                "function": {
-                                    "name": "sessions_list",
-                                    "arguments": "{}"
-                                }
+                let events = [
+                    json!({"type":"response.created","response":{"id": format!("resp_{round}")}}),
+                    json!({
+                        "type":"response.function_call_arguments.done",
+                        "call_id": call_id,
+                        "name":"sessions_list",
+                        "arguments":"{}"
+                    }),
+                    json!({
+                        "type":"response.completed",
+                        "response":{
+                            "id": format!("resp_{round}"),
+                            "usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7},
+                            "output":[{
+                                "type":"function_call",
+                                "call_id": call_id,
+                                "name":"sessions_list",
+                                "arguments":"{}"
                             }]
-                        },
-                        "finish_reason": "tool_calls"
-                    }]
-                });
-                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                        }
+                    }),
+                ];
+                events
+                    .into_iter()
+                    .map(|event| format!("data: {event}\n\n"))
+                    .collect::<String>()
             } else {
-                let chunk = json!({
-                    "id": format!("chatcmpl_{round}"),
-                    "object": "chat.completion.chunk",
-                    "created": 0,
-                    "model": "gpt-6-luna",
-                    "choices": [{
-                        "index": 0,
-                        "delta": {
-                            "role": "assistant",
-                            "content": "Hey! What can I help you with?"
-                        },
-                        "finish_reason": "stop"
-                    }]
-                });
-                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                let events = [
+                    json!({"type":"response.created","response":{"id": format!("resp_{round}")}}),
+                    json!({"type":"response.output_text.delta","delta":"Hey! What can I help you with?"}),
+                    json!({
+                        "type":"response.completed",
+                        "response":{
+                            "id": format!("resp_{round}"),
+                            "usage":{"input_tokens":3,"output_tokens":8,"total_tokens":11},
+                            "output":[{
+                                "type":"message",
+                                "role":"assistant",
+                                "content":[{"type":"output_text","text":"Hey! What can I help you with?"}]
+                            }]
+                        }
+                    }),
+                ];
+                events
+                    .into_iter()
+                    .map(|event| format!("data: {event}\n\n"))
+                    .collect::<String>()
             };
 
             ResponseTemplate::new(200)
@@ -1053,7 +1082,7 @@ mod tests {
 
         let calls = Arc::new(AtomicUsize::new(0));
         Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
+            .and(path("/v1/responses"))
             .respond_with(LoopingSessionsResponder {
                 calls: Arc::clone(&calls),
             })
@@ -1261,7 +1290,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
+            .and(path("/v1/responses"))
             .respond_with(ResponseTemplate::new(400).set_body_string("rejected"))
             .mount(&server)
             .await;
@@ -1305,7 +1334,7 @@ mod tests {
         let err = chief
             .run_prompt("main", prompt, None, false, None, CancellationToken::new())
             .await
-            .expect_err("the model call must fail");
+            .map_or_else(|error| error, |_| panic!("the model call must fail"));
         let opened = chief.open_thread(None, None);
         assert_eq!(opened.lines.len(), 2);
         assert_eq!(opened.lines[0].text, prompt);
@@ -1329,7 +1358,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
+            .and(path("/v1/responses"))
             .respond_with(ResponseTemplate::new(400).set_body_string("rejected"))
             .mount(&server)
             .await;

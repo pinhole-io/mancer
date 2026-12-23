@@ -590,16 +590,26 @@ pub(crate) async fn start_fresh(
     }
 }
 
-pub(crate) fn store_thread(
-    roster: &Mutex<Roster>,
-    name: &str,
-    id: &str,
-    brain: Arc<Brain>,
-    preview: &str,
-    updated_at: &str,
-    folder: &Path,
-    lines: &[TranscriptLine],
-) -> Result<(), String> {
+pub(crate) struct ThreadWrite<'a> {
+    pub name: &'a str,
+    pub id: &'a str,
+    pub brain: Arc<Brain>,
+    pub preview: &'a str,
+    pub updated_at: &'a str,
+    pub folder: &'a Path,
+    pub lines: &'a [TranscriptLine],
+}
+
+pub(crate) fn store_thread(roster: &Mutex<Roster>, thread: ThreadWrite<'_>) -> Result<(), String> {
+    let ThreadWrite {
+        name,
+        id,
+        brain,
+        preview,
+        updated_at,
+        folder,
+        lines,
+    } = thread;
     if id.is_empty() {
         return Err("the thread did not open".to_string());
     }
@@ -2104,7 +2114,7 @@ mod tests {
 
     #[test]
     fn saved_threads_return_after_the_roster_reopens() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("temp dir: {error:?}"));
         let index = crate::thread_index::ThreadIndex::open(Some(dir.path()));
         index.upsert(StoredThread {
             agent: "harn".to_string(),
@@ -2132,13 +2142,15 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "harn");
         assert_eq!(rows[0].id, "t1");
-        let full = roster.saved_thread("harn", "t1").expect("saved thread");
+        let full = roster
+            .saved_thread("harn", "t1")
+            .unwrap_or_else(|| panic!("saved thread"));
         assert_eq!(full.lines[0].text, "hi");
     }
 
     #[test]
     fn a_saved_conversation_returns_the_newest_lines() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("temp dir: {error:?}"));
         let index = crate::thread_index::ThreadIndex::open(Some(dir.path()));
         let mut lines = Vec::new();
         for n in 0..30 {
@@ -2185,25 +2197,25 @@ mod tests {
         assert_eq!(
             roster
                 .conversation(None, "missing")
-                .expect_err("missing thread"),
+                .map_or_else(|error| error, |_| panic!("missing thread")),
             "unknown thread"
         );
         let ambiguous = roster
             .conversation(None, "t1")
-            .expect_err("two agents share the id");
+            .map_or_else(|error| error, |_| panic!("two agents share the id"));
         assert!(
             ambiguous.contains("claude-code") && ambiguous.contains("harn"),
             "{ambiguous}"
         );
         let value = roster
             .conversation(Some("harn"), "t1")
-            .expect("harn thread");
+            .unwrap_or_else(|error| panic!("harn thread: {error:?}"));
         assert_eq!(value["agent"], "harn");
         assert_eq!(value["thread_id"], "t1");
         assert_eq!(value["title"], "New thread");
         assert!(value["omitted"].as_u64().unwrap_or(0) > 0);
-        let shown = value["lines"].as_array().expect("lines");
-        let last = shown.last().expect("newest line");
+        let shown = value["lines"].as_array().unwrap_or_else(|| panic!("lines"));
+        let last = shown.last().unwrap_or_else(|| panic!("newest line"));
         assert_eq!(last["role"], "assistant");
         assert_eq!(last["text"], "assistant 29");
         assert!(

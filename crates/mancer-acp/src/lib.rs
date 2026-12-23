@@ -1867,7 +1867,7 @@ mod tests {
                 ToolCall::new("call-1", "Edit main").content(vec![ToolCallContent::from(diff)]),
             ),
         );
-        let update = note_to_update(&note).expect("update");
+        let update = note_to_update(&note).unwrap_or_else(|| panic!("update"));
         assert_eq!(update.changes.len(), 1);
         assert_eq!(update.changes[0].path, "/work/src/main.rs");
         assert!(
@@ -1895,7 +1895,7 @@ mod tests {
                 ),
             ])),
         );
-        let update = note_to_update(&note).expect("update");
+        let update = note_to_update(&note).unwrap_or_else(|| panic!("update"));
         assert_eq!(update.kind, crate::UpdateKind::Plan);
         assert_eq!(update.plan.len(), 2);
         assert_eq!(update.plan[0].content, "Add the route");
@@ -1921,7 +1921,7 @@ mod tests {
                 "# Test plan\n\nShip it.\n",
             ))),
         );
-        note_to_update(&note).expect("markdown plan")
+        note_to_update(&note).unwrap_or_else(|| panic!("markdown plan"))
     }
 
     fn checklist_plan() -> crate::AgentUpdate {
@@ -1936,7 +1936,7 @@ mod tests {
                 )],
             ))),
         );
-        note_to_update(&note).expect("checklist")
+        note_to_update(&note).unwrap_or_else(|| panic!("checklist"))
     }
 
     #[test]
@@ -1950,7 +1950,7 @@ mod tests {
                 }),
             )),
         );
-        let update = note_to_update(&note).expect("update");
+        let update = note_to_update(&note).unwrap_or_else(|| panic!("update"));
         assert_eq!(update.plan_title, "Test plan");
         assert!(update.plan_body.contains("Ship it."));
         assert!(update.replace_body);
@@ -1969,7 +1969,7 @@ mod tests {
                 }),
             )),
         );
-        let update = note_to_update(&note).expect("update");
+        let update = note_to_update(&note).unwrap_or_else(|| panic!("update"));
         assert_eq!(update.plan_title, "Add the route");
         assert!(update.plan_body.contains("Ship the route."));
         assert_eq!(update.plan.len(), 1);
@@ -1987,7 +1987,7 @@ mod tests {
                 }),
             )),
         );
-        let update = note_to_update(&note).expect("update");
+        let update = note_to_update(&note).unwrap_or_else(|| panic!("update"));
         assert_eq!(update.plan_title, "Test Plan (scratch)");
         assert!(update.plan_body.contains("Do not implement it."));
     }
@@ -2003,7 +2003,7 @@ mod tests {
                 }),
             )),
         );
-        let update = note_to_update(&note).expect("update");
+        let update = note_to_update(&note).unwrap_or_else(|| panic!("update"));
         assert!(update.plan_body.is_empty());
         assert!(!update.replace_body);
     }
@@ -2011,16 +2011,17 @@ mod tests {
     #[test]
     fn a_plan_file_update_reads_the_plan_directory() {
         let dir = std::env::temp_dir().join(".cursor").join("plans");
-        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("dir: {error:?}"));
         let path = dir.join("route.md");
-        std::fs::write(&path, "# Route\n\nShip it.\n").expect("write");
+        std::fs::write(&path, "# Route\n\nShip it.\n")
+            .unwrap_or_else(|error| panic!("write: {error:?}"));
         let note = SessionNotification::new(
             "s",
             SessionUpdate::PlanUpdate(PlanUpdate::new(PlanUpdateContent::Markdown(
                 PlanMarkdown::new("plan-mode", "").path(path.clone()),
             ))),
         );
-        let update = note_to_update(&note).expect("file plan");
+        let update = note_to_update(&note).unwrap_or_else(|| panic!("file plan"));
         assert_eq!(update.plan_title, "Route");
         assert!(update.plan_body.contains("Ship it."));
         let _ = std::fs::remove_file(path);
@@ -2053,7 +2054,7 @@ mod tests {
             "s",
             SessionUpdate::PlanRemoved(PlanRemoved::new("plan-mode")),
         ))
-        .expect("removed");
+        .unwrap_or_else(|| panic!("removed"));
         let plan = crate::desk::plan_from(&[markdown_plan(), checklist_plan(), removed]);
         assert!(plan.body.is_empty());
         assert_eq!(plan.steps.len(), 1);
@@ -2066,7 +2067,7 @@ mod tests {
             "s",
             SessionUpdate::Plan(Plan::new(vec![])),
         ))
-        .expect("clear");
+        .unwrap_or_else(|| panic!("clear"));
         assert!(!clear.replace_body);
         assert!(!clear.replace_steps);
         let plan = crate::desk::plan_from(&[markdown_plan(), checklist_plan(), clear]);
@@ -2082,7 +2083,7 @@ mod tests {
                 ToolCallContent::from(ContentBlock::Text(TextContent::new("hello"))),
             ])),
         );
-        let update = note_to_update(&note).expect("update");
+        let update = note_to_update(&note).unwrap_or_else(|| panic!("update"));
         assert!(update.changes.is_empty());
         assert!(update.tool_output.contains("hello"));
     }
@@ -2101,7 +2102,7 @@ mod tests {
             ])),
         );
         assert!(note_to_update(&note).is_none());
-        let list = commands_from(&note).expect("command list");
+        let list = commands_from(&note).unwrap_or_else(|| panic!("command list"));
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, "compact");
         assert_eq!(list[0].description, "Summarize this conversation");
@@ -2140,8 +2141,8 @@ mod tests {
                 ]
             }
         }))
-        .expect("command update");
-        let list = commands_from(&note).expect("command list");
+        .unwrap_or_else(|error| panic!("command update: {error:?}"));
+        let list = commands_from(&note).unwrap_or_else(|| panic!("command list"));
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, "compact");
         assert_eq!(list[0].hint, "");

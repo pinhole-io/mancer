@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use mancer_protocol::TurnSource;
 use porque::config::PorqueConfig;
+use porque::local_stack::StackReport;
 use porque::turn::TurnContextPacket;
 use porque::{AgentScope, AppState};
 use uuid::Uuid;
@@ -14,8 +15,9 @@ const MANCER_PORQUE_NAMESPACE: Uuid = Uuid::from_u128(0x6d61_6e63_6572_4d45_8d4f
 /// A missing database must not stall the desk. The daemon runs without memory.
 const OPEN_WAIT: Duration = Duration::from_secs(2);
 
-pub(crate) async fn open() -> Option<Arc<AppState>> {
-    let config = PorqueConfig::from_env_for_external_agent().ok()?;
+pub(crate) async fn open(stack: &StackReport) -> Option<Arc<AppState>> {
+    let mut config = PorqueConfig::from_env_for_external_agent().ok()?;
+    stack.apply_unset_urls(&mut config);
     let opened = tokio::time::timeout(OPEN_WAIT, AppState::build(config)).await;
     match opened {
         Ok(Ok(state)) => Some(Arc::new(state)),

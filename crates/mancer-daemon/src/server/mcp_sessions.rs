@@ -209,13 +209,15 @@ async fn run_mcp_prompt(
         brain.set_thread_id(&thread);
         agents::store_thread(
             &desk.roster,
-            &agent,
-            &thread,
-            Arc::clone(&brain),
-            "",
-            "",
-            &base_folder,
-            &[],
+            agents::ThreadWrite {
+                name: &agent,
+                id: &thread,
+                brain: Arc::clone(&brain),
+                preview: "",
+                updated_at: "",
+                folder: &base_folder,
+                lines: &[],
+            },
         )?;
         if let Some(row) = review.as_ref().and_then(|value| value.get("id"))
             && let Some(id) = row.as_str()

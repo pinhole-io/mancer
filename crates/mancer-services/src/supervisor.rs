@@ -805,13 +805,18 @@ async fn stop_child(child: &mut Child) {
 }
 
 fn signal_group(pid: u32, signal: i32) {
-    // Safety: `pid` leads a process group this supervisor created with `process_group(0)`.
-    // A negative process id signals that group and no other group.
-    let _ = unsafe { kill(-(pid as i32), signal) };
-}
-
-unsafe extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
+    let Ok(raw) = i32::try_from(pid) else {
+        return;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return;
+    };
+    let sig = if signal == 9 {
+        rustix::process::Signal::KILL
+    } else {
+        rustix::process::Signal::TERM
+    };
+    let _ = rustix::process::kill_process_group(pid, sig);
 }
 
 fn set_state(shared: &Shared, id: &str, generation: u64, state: State) {

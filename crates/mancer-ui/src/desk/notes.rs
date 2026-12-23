@@ -1754,7 +1754,7 @@ mod tests {
             }],
         };
         let entries = history_entries(Vec::new(), &[record]);
-        let Entry::Tool(card) = entries.first().expect("card") else {
+        let Entry::Tool(card) = entries.first().unwrap_or_else(|| panic!("card")) else {
             panic!("the record was not a tool card");
         };
         assert_eq!(card.id, "call-9");
@@ -1787,7 +1787,7 @@ mod tests {
         };
         let entries = history_entries(Vec::new(), &[call, result]);
         assert_eq!(entries.len(), 1);
-        let Entry::Tool(card) = entries.first().expect("card") else {
+        let Entry::Tool(card) = entries.first().unwrap_or_else(|| panic!("card")) else {
             panic!("the write was split");
         };
         assert_eq!(card.id, "agent-abc-call-1");

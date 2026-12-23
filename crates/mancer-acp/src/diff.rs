@@ -309,7 +309,7 @@ mod tests {
             "old_string": "alpha\n",
             "new_string": "beta\n"
         });
-        let change = structured_change(Some(&value)).expect("change");
+        let change = structured_change(Some(&value)).unwrap_or_else(|| panic!("change"));
         assert_eq!(change.path, "src/lib.rs");
         assert!(change.diff.contains("-alpha"), "{}", change.diff);
         assert!(change.diff.contains("+beta"), "{}", change.diff);

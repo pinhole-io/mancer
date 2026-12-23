@@ -195,10 +195,10 @@ impl MancerWorkspace {
         });
         desk.update(cx, |desk, cx| {
             let area = dock_area.read(cx);
-            desk.code_open = has_folder && panel_is_showing(&area, FilesPanel::NAME, cx);
-            desk.git_open = has_folder && panel_is_showing(&area, GitPanel::NAME, cx);
+            desk.code_open = has_folder && panel_is_showing(area, FilesPanel::NAME, cx);
+            desk.git_open = has_folder && panel_is_showing(area, GitPanel::NAME, cx);
             desk.terminal_open =
-                has_terminal_folder && panel_is_showing(&area, TerminalPanel::NAME, cx);
+                has_terminal_folder && panel_is_showing(area, TerminalPanel::NAME, cx);
             if desk.code_open {
                 desk.sync_code_folder();
             }
@@ -808,11 +808,11 @@ impl Render for SurfaceList {
         };
         let diff_on = {
             let area = dock.read(cx);
-            find_panel_by_name(&area, DiffPanel::NAME, cx).is_some()
+            find_panel_by_name(area, DiffPanel::NAME, cx).is_some()
         };
         let browser_on = {
             let area = dock.read(cx);
-            find_panel_by_name(&area, BrowserPanel::NAME, cx).is_some()
+            find_panel_by_name(area, BrowserPanel::NAME, cx).is_some()
         };
 
         let hovered = self.hovered;
@@ -1213,7 +1213,7 @@ impl MancerWorkspace {
     fn show_surface(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let id = {
             let area = self.dock_area.read(cx);
-            find_panel_by_name(&area, name, cx)
+            find_panel_by_name(area, name, cx)
         };
         if let Some(id) = id {
             self.dock_area.update(cx, |area, cx| {
@@ -1355,10 +1355,12 @@ fn apply_workspace_panels(
     let desk_files = desk.clone();
     sync_panel(
         area,
-        code,
-        FilesPanel::NAME,
-        DockPlacement::Right,
-        px(RIGHT_DOCK_WIDTH),
+        PanelSlot {
+            want: code,
+            name: FilesPanel::NAME,
+            placement: DockPlacement::Right,
+            size: px(RIGHT_DOCK_WIDTH),
+        },
         move |cx| cx.new(|cx| FilesPanel::new(desk_files.clone(), cx)),
         window,
         cx,
@@ -1366,10 +1368,12 @@ fn apply_workspace_panels(
     let desk_git = desk.clone();
     sync_panel(
         area,
-        git,
-        GitPanel::NAME,
-        DockPlacement::Right,
-        px(RIGHT_DOCK_WIDTH),
+        PanelSlot {
+            want: git,
+            name: GitPanel::NAME,
+            placement: DockPlacement::Right,
+            size: px(RIGHT_DOCK_WIDTH),
+        },
         move |cx| cx.new(|cx| GitPanel::new(desk_git.clone(), cx)),
         window,
         cx,
@@ -1377,28 +1381,40 @@ fn apply_workspace_panels(
     let desk_term = desk.clone();
     sync_panel(
         area,
-        terminal,
-        TerminalPanel::NAME,
-        DockPlacement::Bottom,
-        px(BOTTOM_DOCK_HEIGHT),
+        PanelSlot {
+            want: terminal,
+            name: TerminalPanel::NAME,
+            placement: DockPlacement::Bottom,
+            size: px(BOTTOM_DOCK_HEIGHT),
+        },
         move |cx| cx.new(|cx| TerminalPanel::new(desk_term.clone(), cx)),
         window,
         cx,
     );
 }
 
-fn sync_panel<P>(
-    area: &mut DockArea,
+struct PanelSlot {
     want: bool,
-    name: &str,
+    name: &'static str,
     placement: DockPlacement,
     size: Pixels,
+}
+
+fn sync_panel<P>(
+    area: &mut DockArea,
+    slot: PanelSlot,
     make: impl FnOnce(&mut Context<DockArea>) -> Entity<P>,
     window: &mut Window,
     cx: &mut Context<DockArea>,
 ) where
     P: Panel,
 {
+    let PanelSlot {
+        want,
+        name,
+        placement,
+        size,
+    } = slot;
     let present = find_panel_by_name(area, name, cx).is_some();
     if want && !present {
         let panel = make(cx);

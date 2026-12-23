@@ -5,6 +5,8 @@ mod support;
 
 use std::fs;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use kevin::testing::MockServer as KevinMockServer;
@@ -19,7 +21,7 @@ use support::{
     sse_text_reply, sse_tool_call, stub_agent, write_file,
 };
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer as WireMockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer as WireMockServer, Request, Respond, ResponseTemplate};
 
 #[test]
 fn allow_and_a_second_start_on_same_connection_is_rejected() -> Result<(), String> {
@@ -456,6 +458,81 @@ fn review_toss_discards_unmerged_worktree_over_socket() -> Result<(), String> {
     Ok(())
 }
 
+struct BotWriteResponder {
+    calls: Arc<AtomicUsize>,
+}
+
+impl Respond for BotWriteResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: serde_json::Value = request.body_json().unwrap_or(serde_json::Value::Null);
+        let instruction = body
+            .pointer("/input/0/content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let text = if body.get("tools").is_none() {
+            let payload = if instruction.starts_with("Return one JSON spec.") {
+                json!({
+                    "goal": "Write hello.txt in /workspace",
+                    "done": "The file exists with the requested content"
+                })
+            } else if instruction.starts_with("Return one JSON plan.") {
+                json!({
+                    "tasks": [{
+                        "id": "write",
+                        "requirements": ["goal"],
+                        "verification": "file written",
+                        "resources": [],
+                        "depends_on": [],
+                        "parallel": false
+                    }]
+                })
+            } else {
+                json!({
+                    "proposed": "light",
+                    "facts": {
+                        "code_change": false,
+                        "side_effect": false,
+                        "irreversible": false,
+                        "multi_requirement": false,
+                        "multi_system": false
+                    },
+                    "intent": {
+                        "goal": true,
+                        "constraints": true,
+                        "done": true,
+                        "out_of_scope": true
+                    },
+                    "clarify_blocked": false,
+                    "unfamiliar": false,
+                    "explore_requested": false,
+                    "clarify_stalled": false,
+                    "spec_approved": true,
+                    "plan_approved": true,
+                    "user_accepted": true
+                })
+            };
+            sse_text_reply(&payload.to_string())
+        } else {
+            let round = self.calls.fetch_add(1, Ordering::SeqCst);
+            if round == 0 {
+                sse_tool_call(
+                    "call-1",
+                    "vm_write",
+                    &json!({
+                        "path": "/workspace/hello.txt",
+                        "content": "hello from coven bot\n"
+                    }),
+                )
+            } else {
+                sse_text_reply("Wrote /workspace/hello.txt inside microVM.")
+            }
+        };
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(text)
+    }
+}
+
 #[test]
 fn end_to_end_bot_save_open_prompt_and_live_view_over_socket() -> Result<(), String> {
     let mock_rt = tokio::runtime::Builder::new_multi_thread()
@@ -483,30 +560,10 @@ fn end_to_end_bot_save_open_prompt_and_live_view_over_socket() -> Result<(), Str
             .await;
 
         Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(sse_tool_call(
-                        "call-1",
-                        "vm_write",
-                        &json!({
-                            "path": "/workspace/hello.txt",
-                            "content": "hello from coven bot\n"
-                        }),
-                    )),
-            )
-            .up_to_n_times(1)
-            .mount(&openai_mock)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(sse_text_reply("Wrote /workspace/hello.txt inside microVM.")),
-            )
+            .and(path("/v1/responses"))
+            .respond_with(BotWriteResponder {
+                calls: Arc::new(AtomicUsize::new(0)),
+            })
             .mount(&openai_mock)
             .await;
 
