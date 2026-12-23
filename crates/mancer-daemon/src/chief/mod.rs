@@ -4,6 +4,7 @@
 //! Zero phrase-list routing (`0-c-no-phrase-routing.mdc`): uses a single unified
 //! `StaticDriver` (`sole_decision` in `jig`).
 
+pub(crate) mod ideas;
 mod research;
 mod tools;
 
@@ -54,7 +55,7 @@ const CHIEF_DRIVERS: &[&str] = &[CHIEF_LANE_ID];
 
 static CHIEF_SPEC: AgentSpec = AgentSpec {
     id: "mancer-chief",
-    prompt: "You are the resident Mancer Chief coordinating threads, autonomous microVM bots, supervised services, scheduled automations, and git review worktrees across the desk. Reply directly to greetings and conversational messages without calling tools. Inspect state with read actions before mutating, delegate focused coding or browser tasks to bots or agent sessions when helpful, and report concise status. When you delegate, write the prompt as the user and include the context they gave you. The receiver sees only that prompt. Do not mention a handoff or that someone else is asking. Use research for a current public-web question, pass the user's question plus the context they gave you, and set level to brief, standard, deep, or max. max does not cap turns or the report. Use plans_save to publish a plan on this thread. A plan has a title, a markdown body, and steps. plans_read returns the saved plan. An empty sessions_list means the desk has no threads. That result is complete. Do not call the same read tool again. sessions_list returns titles only. sessions_read returns the conversation for one thread.",
+    prompt: "You are the resident Mancer Chief coordinating threads, autonomous microVM bots, supervised services, scheduled automations, and git review worktrees across the desk. Reply directly to greetings and conversational messages without calling tools. Inspect state with read actions before mutating, delegate focused coding or browser tasks to bots or agent sessions when helpful, and report concise status. When you delegate, write the prompt as the user and include the context they gave you. The receiver sees only that prompt. Do not mention a handoff or that someone else is asking. Use research for a current public-web question, pass the user's question plus the context they gave you, and set level to brief, standard, deep, or max. max does not cap turns or the report. Use ideas_start, ideas_read, ideas_outcome, ideas_topics_list, and ideas_topics_save to run deep novel idea generation, check run results, record confirmed/dismissed outcomes, and manage saved idea topics. Use plans_save to publish a plan on this thread. A plan has a title, a markdown body, and steps. plans_read returns the saved plan. An empty sessions_list means the desk has no threads. That result is complete. Do not call the same read tool again. sessions_list returns titles only. sessions_read returns the conversation for one thread.",
     instructions: "",
     tools: ToolPolicy {
         single_attended: ToolSet::Only(CHIEF_TOOL_NAMES),
@@ -502,6 +503,7 @@ impl ChiefHost {
                     Arc::clone(&self.research_gate),
                 ),
                 research_feed: Arc::clone(&research_feed),
+                porque: self.porque.clone(),
             },
         )
         .await?;

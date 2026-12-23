@@ -1029,6 +1029,12 @@ fn hold_review(board: &mut Board, lua: &Runtime, known: &[String]) {
     if !creators.is_empty() {
         board.hold_fresh(&creators, known);
     }
+    if !known
+        .iter()
+        .any(|name| name == super::chief::ideas::WEEKLY_IDEAS_JOB_NAME)
+    {
+        let _ = board.pause(super::chief::ideas::WEEKLY_IDEAS_JOB_NAME);
+    }
 }
 
 fn now_unix() -> u64 {
@@ -1375,6 +1381,40 @@ mod tests {
         let host = JobHost::open(&lua, Some(dir.clone()))?;
         let listed = host.run(&lua, JobOp::List)?;
         assert_eq!(listed["jobs"][0]["paused"], false);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn weekly_ideas_automation_starts_paused_until_resumed() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("mancer-weekly-ideas-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crate::config_seed::prepare_config_dir(&dir).map_err(|error| error.to_string())?;
+        let lua = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
+            .map_err(|error| error.to_string())?;
+        let host = JobHost::open(&lua, Some(dir.clone()))?;
+        let listed = host.run(&lua, JobOp::List)?;
+        let jobs = listed["jobs"].as_array().ok_or("missing jobs array")?;
+        let weekly = jobs
+            .iter()
+            .find(|job| job["name"] == crate::chief::ideas::WEEKLY_IDEAS_JOB_NAME)
+            .ok_or("missing weekly-ideas job")?;
+        assert_eq!(weekly["paused"], true);
+        assert_eq!(weekly["when"], "0 9 * * 1");
+
+        host.run(
+            &lua,
+            JobOp::Resume(crate::chief::ideas::WEEKLY_IDEAS_JOB_NAME.to_string()),
+        )?;
+        let host = JobHost::open(&lua, Some(dir.clone()))?;
+        let listed = host.run(&lua, JobOp::List)?;
+        let weekly = listed["jobs"]
+            .as_array()
+            .ok_or("missing jobs array")?
+            .iter()
+            .find(|job| job["name"] == crate::chief::ideas::WEEKLY_IDEAS_JOB_NAME)
+            .ok_or("missing weekly-ideas job")?;
+        assert_eq!(weekly["paused"], false);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

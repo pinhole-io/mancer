@@ -102,6 +102,15 @@ export PATH="$PWD/target/debug:$PATH"
 
 The window shows the transcript, a composer, and Allow / Deny when a permission is waiting.
 
+## Chief ideas and background runs
+
+The Chief exposes `ideas_start`, `ideas_read`, `ideas_outcome`, `ideas_topics_list`, and `ideas_topics_save` through `harn`'s shared `ideas` adapters.
+
+- Saved topics persist in Porque as active goals with `goal_type = "idea_topic"`.
+- `ideas_start` with `background = true` picks the longest-waiting saved topic, or proposes one from recent and contested memories when none are saved.
+- `examples/config/automations/weekly-ideas.lua` schedules a weekly Chief run (`0 9 * * 1`) and starts paused by default until you resume it.
+- Scheduled background runs stop unless `config.lua` has an explicit `schedule` allow rule for `chief.ideas.start`.
+
 ## Checks
 
 ```bash

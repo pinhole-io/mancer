@@ -24,6 +24,12 @@ pub const CHIEF_TOOLS: &[&str] = &[
     "reviews_diff",
     "plans_read",
     "plans_save",
+    "research",
+    "ideas_start",
+    "ideas_read",
+    "ideas_outcome",
+    "ideas_topics_list",
+    "ideas_topics_save",
 ];
 
 pub const DEFAULT_MAX_ROUNDS: u32 = 16;

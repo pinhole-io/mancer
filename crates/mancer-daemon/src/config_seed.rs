@@ -14,6 +14,8 @@ use crate::DaemonError;
 const DEFAULT_CONFIG_LUA: &str = include_str!("../../../examples/config/config.lua");
 const DEFAULT_AGENTS_LUA: &str = include_str!("../../../examples/config/agents.lua");
 const DEFAULT_MEMORY_LUA: &str = include_str!("../../../examples/config/middleware/memory.lua");
+const DEFAULT_WEEKLY_IDEAS_LUA: &str =
+    include_str!("../../../examples/config/automations/weekly-ideas.lua");
 
 /// Create `dir` when it is missing, then write the starter files.
 ///
@@ -50,6 +52,10 @@ fn write_defaults(dir: &Path) -> Result<(), DaemonError> {
     write_new(
         &dir.join("middleware").join("memory.lua"),
         DEFAULT_MEMORY_LUA,
+    )?;
+    write_new(
+        &dir.join("automations").join("weekly-ideas.lua"),
+        DEFAULT_WEEKLY_IDEAS_LUA,
     )?;
     Ok(())
 }

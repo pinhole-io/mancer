@@ -2792,9 +2792,8 @@ mod tests {
         append_reply, append_thinking, clean_phase_note, clip_preview, describe, has_conversation,
         humanize_agent_name, lightbox_target, link_bare_markdown_images, live_feed_lines,
         memory_mark, plain_message_html, plain_tool, reply_shows_actions, safe_text_view_link,
-        step_list_scroll_limit,
-        sub_agent_card, sub_agent_status_label, sub_agent_summary_card, tool_body_lines,
-        tool_card_label, tool_text_lines, transcript_blocks, visible_tool_line,
+        step_list_scroll_limit, sub_agent_card, sub_agent_status_label, sub_agent_summary_card,
+        tool_body_lines, tool_card_label, tool_text_lines, transcript_blocks, visible_tool_line,
     };
 
     #[test]
@@ -3036,7 +3035,10 @@ mod tests {
 
         // Background steps from an already-spawned agent fold into its existing card
         // above the reply, so the reply keeps streaming smoothly at the bottom.
-        lines.push(named_card("agent-29-call-12", "swarm-readme: Read README.md"));
+        lines.push(named_card(
+            "agent-29-call-12",
+            "swarm-readme: Read README.md",
+        ));
         append_reply(&mut lines, true, " — three chunks.");
         if !matches!(&lines[4], Entry::Reply(text) if text == "Wave two is launched — three chunks.")
         {
@@ -3045,12 +3047,7 @@ mod tests {
 
         let blocks = transcript_blocks(&lines);
         let labels: Vec<String> = blocks.iter().map(block_label).collect();
-        let expected = [
-            "line 0",
-            "agent 88 @2 []",
-            "agent 29 @3 [5]",
-            "line 4",
-        ];
+        let expected = ["line 0", "agent 88 @2 []", "agent 29 @3 [5]", "line 4"];
         if labels != expected {
             return Err(format!("blocks were {labels:?}"));
         }

@@ -22,6 +22,10 @@ use crate::server::Hub;
 use crate::server::approvals::{ApprovalSpec, evaluate_approval_async};
 use crate::services::{self, ServiceHost, ServiceOp};
 
+use super::ideas::{
+    exec_ideas_outcome, exec_ideas_read, exec_ideas_start, exec_ideas_topics_list,
+    exec_ideas_topics_save,
+};
 use super::research::{self, ResearchFeed, ResearchSession};
 
 const BOT_ID_DESC: &str = "Bot identifier slug (1-32 lowercase chars of a-z, 0-9, and '-'; cannot be 'chief', 'owner', or 'mine').";
@@ -50,6 +54,11 @@ pub(super) const CHIEF_TOOL_NAMES: &[&str] = &[
     "plans_read",
     "plans_save",
     "research",
+    "ideas_start",
+    "ideas_read",
+    "ideas_outcome",
+    "ideas_topics_list",
+    "ideas_topics_save",
 ];
 
 #[derive(Clone)]
@@ -66,6 +75,7 @@ pub(super) struct ChiefToolContext {
     pub(super) state_path: PathBuf,
     pub(super) research: ResearchSession,
     pub(super) research_feed: Arc<ResearchFeed>,
+    pub(super) porque: Option<Arc<porque::AppState>>,
 }
 
 pub(super) async fn register_chief_tools(
@@ -121,10 +131,15 @@ enum ChiefToolKind {
     PlansRead,
     PlansSave,
     Research,
+    IdeasStart,
+    IdeasRead,
+    IdeasOutcome,
+    IdeasTopicsList,
+    IdeasTopicsSave,
 }
 
 impl ChiefToolKind {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 28] = [
         Self::BotsList,
         Self::BotsStatus,
         Self::BotsCreate,
@@ -148,6 +163,11 @@ impl ChiefToolKind {
         Self::PlansRead,
         Self::PlansSave,
         Self::Research,
+        Self::IdeasStart,
+        Self::IdeasRead,
+        Self::IdeasOutcome,
+        Self::IdeasTopicsList,
+        Self::IdeasTopicsSave,
     ];
 
     fn name(self) -> &'static str {
@@ -175,6 +195,11 @@ impl ChiefToolKind {
             Self::PlansRead => "plans_read",
             Self::PlansSave => "plans_save",
             Self::Research => "research",
+            Self::IdeasStart => "ideas_start",
+            Self::IdeasRead => "ideas_read",
+            Self::IdeasOutcome => "ideas_outcome",
+            Self::IdeasTopicsList => "ideas_topics_list",
+            Self::IdeasTopicsSave => "ideas_topics_save",
         }
     }
 
@@ -191,6 +216,8 @@ impl ChiefToolKind {
                 | Self::ReviewsList
                 | Self::ReviewsDiff
                 | Self::PlansRead
+                | Self::IdeasRead
+                | Self::IdeasTopicsList
         )
     }
 }
@@ -579,6 +606,93 @@ impl Tool for ChiefTool {
             .with_description(
                 "Research a current public-web question. Pass the user's question and the context they gave you. Set level to brief, standard, deep, or max.",
             ),
+            ChiefToolKind::IdeasStart => ToolSpec::new(
+                "ideas_start",
+                tool_schema(
+                    vec![
+                        (
+                            "topic",
+                            prop_str(
+                                "Topic or problem statement to generate novel ideas for. Omit when background=true to select a saved or proposed topic.",
+                            ),
+                        ),
+                        (
+                            "background",
+                            json!({
+                                "type": "boolean",
+                                "description": "When true and topic is omitted, pick the longest-waiting saved topic or propose one from recent and contested memories."
+                            }),
+                        ),
+                    ],
+                    &[],
+                ),
+            )
+            .with_description(
+                "Start a deep background ideas generation run and return its run_id immediately.",
+            ),
+            ChiefToolKind::IdeasRead => ToolSpec::new(
+                "ideas_read",
+                tool_schema(
+                    vec![
+                        (
+                            "run_id",
+                            prop_str("UUID of an ideas run to inspect. Omit to list recent runs."),
+                        ),
+                        (
+                            "limit",
+                            json!({
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 50,
+                                "description": "Maximum number of runs to return when run_id is omitted (default 10)."
+                            }),
+                        ),
+                    ],
+                    &[],
+                ),
+            )
+            .with_description(
+                "Read progress and selected ideas for one ideas run, or list recent ideas runs.",
+            ),
+            ChiefToolKind::IdeasOutcome => ToolSpec::new(
+                "ideas_outcome",
+                tool_schema(
+                    vec![
+                        ("idea_id", prop_str("UUID of the generated idea to update.")),
+                        (
+                            "outcome",
+                            prop_str_enum(
+                                &["confirmed", "dismissed", "tested_ok", "tested_failed"],
+                                "User feedback or confirmation status for the idea.",
+                            ),
+                        ),
+                        ("note", prop_str("Optional note explaining the outcome.")),
+                    ],
+                    &["idea_id", "outcome"],
+                ),
+            )
+            .with_description("Record user outcome or confirmation for a generated idea."),
+            ChiefToolKind::IdeasTopicsList => {
+                ToolSpec::new("ideas_topics_list", tool_schema(vec![], &[]))
+                    .with_description("List saved idea topics stored as Porque goals, oldest first.")
+            }
+            ChiefToolKind::IdeasTopicsSave => ToolSpec::new(
+                "ideas_topics_save",
+                tool_schema(
+                    vec![
+                        ("topic", prop_str("Idea topic statement to save or archive.")),
+                        (
+                            "active",
+                            json!({
+                                "type": "boolean",
+                                "description": "True (default) to save or keep active; false to archive the saved topic."
+                            }),
+                        ),
+                    ],
+                    &["topic"],
+                ),
+            )
+            .with_description("Save or archive an idea topic as a Porque goal."),
         }
     }
 
@@ -641,6 +755,13 @@ impl Tool for ChiefTool {
                 ChiefToolKind::PlansRead => exec_plans_read(&self.ctx),
                 ChiefToolKind::PlansSave => exec_plans_save(&self.ctx, &arguments),
                 ChiefToolKind::Research => research::exec_research(&self.ctx, &arguments).await,
+                ChiefToolKind::IdeasStart => exec_ideas_start(&self.ctx, &arguments).await,
+                ChiefToolKind::IdeasRead => exec_ideas_read(&self.ctx, &arguments).await,
+                ChiefToolKind::IdeasOutcome => exec_ideas_outcome(&self.ctx, &arguments).await,
+                ChiefToolKind::IdeasTopicsList => exec_ideas_topics_list(&self.ctx).await,
+                ChiefToolKind::IdeasTopicsSave => {
+                    exec_ideas_topics_save(&self.ctx, &arguments).await
+                }
             };
             let value = outcome.map_err(|msg| {
                 ToolInvokeError::handler(msg, Some("chief_tool_error".to_owned()))
@@ -663,7 +784,7 @@ impl Tool for ChiefTool {
     }
 }
 
-async fn require_chief_approval(
+pub(super) async fn require_chief_approval(
     ctx: &ChiefToolContext,
     action: &str,
     title: &str,
@@ -1147,7 +1268,7 @@ fn exec_reviews_diff(ctx: &ChiefToolContext, args: &Value) -> Result<Value, Stri
     review::run(&root, ReviewOp::Diff(id))
 }
 
-fn req_str(args: &Value, key: &str, expected: &str) -> Result<String, String> {
+pub(super) fn req_str(args: &Value, key: &str, expected: &str) -> Result<String, String> {
     let Some(val) = args.get(key).and_then(Value::as_str) else {
         return Err(format!(
             "missing required string field `{key}` ({expected})"
@@ -1159,7 +1280,7 @@ fn req_str(args: &Value, key: &str, expected: &str) -> Result<String, String> {
     Ok(val.to_string())
 }
 
-fn opt_str(args: &Value, key: &str) -> Option<String> {
+pub(super) fn opt_str(args: &Value, key: &str) -> Option<String> {
     args.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -1200,7 +1321,7 @@ fn opt_body(args: &Value, key: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn opt_bool(args: &Value, key: &str) -> Result<bool, String> {
+pub(super) fn opt_bool(args: &Value, key: &str) -> Result<bool, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(val)) => Ok(*val),
@@ -1299,6 +1420,7 @@ mod tests {
             state_path: dir.join("chief-state.json"),
             research: ResearchSession::inert(),
             research_feed,
+            porque: None,
         })
     }
 
@@ -1351,6 +1473,11 @@ mod tests {
             ("plans_read", &[]),
             ("plans_save", &["body"]),
             ("research", &["query"]),
+            ("ideas_start", &[]),
+            ("ideas_read", &[]),
+            ("ideas_outcome", &["idea_id", "outcome"]),
+            ("ideas_topics_list", &[]),
+            ("ideas_topics_save", &["topic"]),
         ];
 
         let delegate = by_name
@@ -1913,6 +2040,49 @@ mod tests {
         assert!(
             !message.contains("OPENAI_API_KEY"),
             "a deny must not reach the graph, got {message}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn background_ideas_start_requires_saved_lua_rule()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let mut ctx = test_context(tmp.path()).await?;
+        ctx.thread_id = "job-42".to_string();
+        let registry = ToolRegistry::new();
+        register_chief_tools(&registry, None, ctx).await?;
+
+        let Err(err) = registry
+            .invoke("ideas_start", json!({ "background": true }))
+            .await
+        else {
+            return Err("background ideas_start without saved rule must stop".into());
+        };
+        assert!(
+            err.to_string().contains("saved approval rule"),
+            "unexpected error: {err}"
+        );
+
+        let dir_with_rule = tempfile::tempdir()?;
+        std::fs::write(
+            dir_with_rule.path().join("config.lua"),
+            "mancer.permissions({ preset = \"balanced\" })\nmancer.permissions.for_source(\"schedule\", {\n  rules = { { kind = \"execute\", command = \"^chief%.ideas%.start$\", decide = \"allow\" } },\n})\n",
+        )?;
+        let mut ctx_allowed = test_context_in(tmp.path(), Some(dir_with_rule.path())).await?;
+        ctx_allowed.thread_id = "job-42".to_string();
+        let registry_allowed = ToolRegistry::new();
+        register_chief_tools(&registry_allowed, None, ctx_allowed).await?;
+
+        let Err(err) = registry_allowed
+            .invoke("ideas_start", json!({ "background": true }))
+            .await
+        else {
+            return Err("porque is None so it reaches porque availability check".into());
+        };
+        assert!(
+            err.to_string().contains("porque"),
+            "saved rule should allow past approval gate into porque check, got: {err}"
         );
         Ok(())
     }

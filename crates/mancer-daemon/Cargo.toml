@@ -12,7 +12,7 @@ charlotte = { path = "../../../charlotte", default-features = false, features = 
 clap.workspace = true
 coven = { path = "../../../coven/crates/coven" }
 coven-tools = { path = "../../../coven/crates/coven-tools" }
-harn = { path = "../../../harn/crates/harn", features = ["porque"] }
+harn = { path = "../../../harn/crates/harn", features = ["ideas"] }
 jig = { path = "../../../jig" }
 kevin = { path = "../../../kevin/crates/kevin" }
 lockbox = { path = "../../../lockbox" }
