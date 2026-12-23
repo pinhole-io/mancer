@@ -14,7 +14,9 @@ The client links `mancer-protocol` only. It does not link the daemon.
 
 ## Requirements
 
-- Rust 1.94 (`rust-toolchain.toml` pins the channel)
+- Rust 1.100.1 (`rust-toolchain.toml` pins the channel)
+- `sccache` on `PATH`
+- `mold` on Linux
 - Linux with a Unix socket
 - A display, when you open the window
 

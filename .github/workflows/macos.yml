@@ -86,6 +86,8 @@ jobs:
           toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
+      - uses: mozilla-actions/sccache-action@v0.0.9
+
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
         with:

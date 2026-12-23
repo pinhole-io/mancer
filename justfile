@@ -33,7 +33,7 @@ default *args: searxng
     }
     if socket_accepts "$MANCER_SOCKET"; then
         echo "mancerd is already listening; opening the window" >&2
-        cargo build -p mancer-ui
+        cargo build --locked -p mancer-ui
         "${bin_dir}/mancer"
         exit 0
     fi
@@ -55,7 +55,7 @@ default *args: searxng
             kevin_bin="${PWD}/../kevin/target/debug/kevind"
         fi
         echo "starting kevind; log: $kevin_log" >&2
-        cargo build --manifest-path "${PWD}/../kevin/Cargo.toml" -p kevind
+        cargo build --locked --manifest-path "${PWD}/../kevin/Cargo.toml" -p kevind
         export PATH="${HOME}/.local/bin:${PATH}"
         : >"$kevin_log"
         chmod 600 "$kevin_log"
@@ -77,8 +77,8 @@ default *args: searxng
         fi
     fi
     echo "starting mancerd; log: $log" >&2
-    cargo build --manifest-path "${PWD}/../harn/Cargo.toml" -p harn --bin harn --features harn/porque,harn/charlotte
-    cargo build -p mancer-stub-agent -p mancer-mcp -p mancer-daemon -p mancer-ui
+    cargo build --locked --manifest-path "${PWD}/../harn/Cargo.toml" -p harn --bin harn --features harn/porque,harn/charlotte
+    cargo build --locked -p mancer-stub-agent -p mancer-mcp -p mancer-daemon -p mancer-ui
     "${bin_dir}/mancerd" --config "$MANCER_CONFIG" --socket "$MANCER_SOCKET" {{args}} >>"$log" 2>&1 &
     daemon_pid=$!
     cleanup() {
@@ -150,8 +150,8 @@ daemon *args: searxng
     # The agent runs this harn binary, not the copy in ~/.cargo/bin.
     export PATH="${harn_dir}:${bin_dir}:${PATH}"
     export KEVIN_SOCKET="${KEVIN_SOCKET:-${XDG_RUNTIME_DIR:-${HOME:-.}}/kevin/kevin.sock}"
-    cargo build --manifest-path "${PWD}/../harn/Cargo.toml" -p harn --bin harn --features harn/porque,harn/charlotte
-    cargo build -p mancer-stub-agent -p mancer-mcp -p mancer-daemon
+    cargo build --locked --manifest-path "${PWD}/../harn/Cargo.toml" -p harn --bin harn --features harn/porque,harn/charlotte
+    cargo build --locked -p mancer-stub-agent -p mancer-mcp -p mancer-daemon
     exec "${bin_dir}/mancerd" --config "$MANCER_CONFIG" {{args}}
 
 # Open the window.
@@ -162,7 +162,7 @@ ui:
 install:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo build --release -p mancer-daemon -p mancer-mcp -p mancer-ui
+    cargo build --locked --release -p mancer-daemon -p mancer-mcp -p mancer-ui
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
         bin_dir="${CARGO_TARGET_DIR}/release"
     else
