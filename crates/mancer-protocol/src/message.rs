@@ -11,7 +11,19 @@ pub const METHOD_START: &str = "session/start";
 pub const METHOD_PROMPT: &str = "session/prompt";
 pub const METHOD_CANCEL: &str = "session/cancel";
 pub const METHOD_DECIDE: &str = "session/decide";
+pub const METHOD_ANSWER: &str = "session/answer";
 pub const METHOD_APPROVAL_LIST: &str = "approval/list";
+pub const METHOD_QUESTION_LIST: &str = "question/list";
+/// Harn rejects a longer `ask_user` prompt.
+pub const MAX_QUESTION_PROMPT: usize = 16 * 1024;
+/// Harn rejects a longer `ask_user` answer.
+pub const MAX_QUESTION_ANSWER: usize = 16 * 1024;
+/// Harn rejects more select options than this.
+pub const MAX_QUESTION_CHOICES: usize = 64;
+/// Harn rejects a longer select value.
+pub const MAX_QUESTION_CHOICE_VALUE: usize = 256;
+/// Harn rejects a longer select label.
+pub const MAX_QUESTION_CHOICE_LABEL: usize = 4 * 1024;
 pub const METHOD_THREADS: &str = "session/threads";
 pub const METHOD_OPEN: &str = "session/open";
 pub const METHOD_MODELS: &str = "session/models";
@@ -533,6 +545,81 @@ pub struct ApprovalList {
     pub approvals: Vec<PermissionRequest>,
 }
 
+/// One choice on a boolean or select `ask_user` question.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionChoice {
+    pub value: String,
+    pub label: String,
+}
+
+/// One `ask_user` question. The turn waits until the user answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionRequest {
+    pub id: RequestId,
+    pub source: RequestSource,
+    pub prompt: String,
+    /// Empty for a text question. Two or more entries for boolean or select.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<QuestionChoice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionList {
+    pub questions: Vec<QuestionRequest>,
+}
+
+/// The user's reply to a waiting text question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuestionAnswer {
+    Text(String),
+    Cancel,
+}
+
+/// Returns whether `prompt` is a question the desk may show.
+#[must_use]
+pub fn valid_question_prompt(prompt: &str) -> bool {
+    !prompt.is_empty() && prompt.len() <= MAX_QUESTION_PROMPT && !prompt.as_bytes().contains(&0)
+}
+
+/// Returns whether `answer` is a text reply Harn will accept.
+#[must_use]
+pub fn valid_question_answer(answer: &str) -> bool {
+    !answer.is_empty()
+        && answer.len() <= MAX_QUESTION_ANSWER
+        && !answer.as_bytes().contains(&0)
+        && !answer.chars().any(char::is_control)
+}
+
+/// Returns whether `label` is a choice label the desk may show.
+#[must_use]
+pub fn valid_question_choice_label(label: &str) -> bool {
+    !label.is_empty() && label.len() <= MAX_QUESTION_CHOICE_LABEL && !label.as_bytes().contains(&0)
+}
+
+/// Returns whether `choices` is a boolean or select list the desk may show.
+#[must_use]
+pub fn valid_question_choices(choices: &[QuestionChoice]) -> bool {
+    if choices.len() < 2 || choices.len() > MAX_QUESTION_CHOICES {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    choices.iter().all(|choice| {
+        valid_question_answer(&choice.value)
+            && choice.value.len() <= MAX_QUESTION_CHOICE_VALUE
+            && valid_question_choice_label(&choice.label)
+            && seen.insert(choice.value.as_str())
+    })
+}
+
+/// Returns whether `answer` is valid for this waiting question.
+#[must_use]
+pub fn valid_question_reply(choices: &[QuestionChoice], answer: &str) -> bool {
+    if choices.is_empty() {
+        return valid_question_answer(answer);
+    }
+    valid_question_choices(choices) && choices.iter().any(|choice| choice.value == answer)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadRow {
     pub target: TurnSource,
@@ -651,10 +738,16 @@ pub struct SlashCommand {
 }
 
 /// Context window usage reported by the agent for one thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextUsage {
     pub used: u64,
     pub size: u64,
+    /// Last-call prompt tokens. Absent when the agent did not report them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<u64>,
+    /// Last-call cached prompt tokens. Absent when the agent did not report them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1227,6 +1320,12 @@ pub enum ServerNotice {
         source: TurnSource,
         used: u64,
         size: u64,
+        /// Last-call prompt tokens. Absent when the agent did not report them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<u64>,
+        /// Last-call cached prompt tokens. Absent when the agent did not report them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached: Option<u64>,
     },
     TurnEnded {
         source: TurnSource,
@@ -1242,6 +1341,12 @@ pub enum ServerNotice {
     ApprovalResolved {
         request_id: RequestId,
         decision: Decision,
+    },
+    QuestionRequested {
+        request: QuestionRequest,
+    },
+    QuestionResolved {
+        request_id: RequestId,
     },
     BotChanged {
         bot: BotSummary,
@@ -1536,6 +1641,8 @@ mod tests {
             },
             used: 68_000,
             size: 200_000,
+            prompt: Some(16_950),
+            cached: Some(15_104),
         };
         let encoded = serde_json::to_string(&notice)?;
         let decoded: ServerNotice = serde_json::from_str(&encoded)?;
@@ -1554,6 +1661,21 @@ mod tests {
             Some(super::ContextUsage {
                 used: 68_000,
                 size: 200_000,
+                prompt: None,
+                cached: None,
+            })
+        );
+
+        let with_cache: super::OpenedThread = serde_json::from_str(
+            r#"{"target":{"kind":"agent","agent":"harn","thread_id":"t1"},"model":"m","thinking":"none","lines":[],"usage":{"used":16950,"size":1000000,"prompt":16950,"cached":15104}}"#,
+        )?;
+        assert_eq!(
+            with_cache.usage,
+            Some(super::ContextUsage {
+                used: 16_950,
+                size: 1_000_000,
+                prompt: Some(16_950),
+                cached: Some(15_104),
             })
         );
         Ok(())

@@ -64,7 +64,7 @@ markdown = { opt-level = 3 }
 xml5ever = { opt-level = 3 }
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 debug = "line-tables-only"
 strip = "symbols"

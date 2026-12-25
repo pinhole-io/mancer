@@ -9,6 +9,7 @@ mod guide;
 mod image_http;
 mod instance;
 mod mention;
+mod notify;
 mod prefs;
 mod session;
 mod theme;

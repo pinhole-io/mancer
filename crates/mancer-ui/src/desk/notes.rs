@@ -4,8 +4,8 @@ use base64::Engine;
 use gpui::{Context, SharedString};
 use mancer_protocol::{
     BotId, BotPresence, BotSummary, ContextUsage, Decision, FileChange, LineRole, LiveViewOpened,
-    LogKind, LogRecord, MemoryMarker, OpenTarget, OpenedThread, PermissionRequest, RequestId,
-    ServerNotice, ServiceStatus, SlashCommand, ThreadRow, TranscriptLine, TurnSource,
+    LogKind, LogRecord, MemoryMarker, OpenTarget, OpenedThread, PermissionRequest, QuestionRequest,
+    RequestId, ServerNotice, ServiceStatus, SlashCommand, ThreadRow, TranscriptLine, TurnSource,
     valid_host_folder,
 };
 
@@ -14,8 +14,8 @@ use crate::session::{Link, Loaded, Note};
 use super::actions::capped_lines;
 use super::settings::{Pane, Section};
 use super::transcript::{
-    ToolCard, ToolFace, append_reply, append_thinking, has_conversation, plain_tool,
-    tool_group_start,
+    ToolCard, ToolFace, append_reply, append_thinking, ask_user_body_is_result, has_conversation,
+    is_ask_user_title, plain_tool, tool_group_start,
 };
 use super::*;
 
@@ -54,6 +54,7 @@ impl Desk {
                 }
                 Note::Notice(notice) => self.notice(notice, cx),
                 Note::Approvals(list) => self.replace_approvals(list),
+                Note::Questions(list) => self.replace_questions(list),
                 Note::Decided {
                     request_id,
                     decision,
@@ -65,9 +66,17 @@ impl Desk {
                     self.deciding.remove(&request_id);
                     self.push_note(message);
                 }
+                Note::Answered { request_id } => self.resolve_question(&request_id),
+                Note::AnswerFailed {
+                    request_id,
+                    message,
+                } => {
+                    self.answering.remove(&request_id);
+                    self.push_note(message);
+                }
                 Note::PromptDone { target } => {
                     if self.runs.contains_key(&target) {
-                        self.on_turn_ended(target);
+                        self.on_turn_ended(target, cx);
                     } else {
                         self.link.refresh();
                     }
@@ -81,8 +90,11 @@ impl Desk {
                     } else {
                         self.push_note(message);
                     }
+                    self.notify_turn_failed(&target, cx);
                 }
                 Note::Cancelled { target } => {
+                    self.turn_outcomes
+                        .insert(target.clone(), TurnOutcome::Cancelled);
                     if let Some(mut run) = self.runs.remove(&target) {
                         run.tools.settle();
                         if run.parked && run.seeded_from_history {
@@ -361,9 +373,18 @@ impl Desk {
                 self.lua_issues = issues;
                 cx.notify();
             }
-            ServerNotice::TurnStarted { source, text } => self.on_turn_started(source, &text),
-            ServerNotice::Assistant { source, text } => self.on_assistant_chunk(source, &text),
-            ServerNotice::Thinking { source, text } => self.on_thinking_chunk(source, &text),
+            ServerNotice::TurnStarted { source, text } => {
+                self.turn_outcomes.remove(&source);
+                self.on_turn_started(source, &text);
+            }
+            ServerNotice::Assistant { source, text } => {
+                self.turn_outcomes.remove(&source);
+                self.on_assistant_chunk(source, &text);
+            }
+            ServerNotice::Thinking { source, text } => {
+                self.turn_outcomes.remove(&source);
+                self.on_thinking_chunk(source, &text);
+            }
             ServerNotice::Tool {
                 source,
                 id,
@@ -371,9 +392,12 @@ impl Desk {
                 input,
                 output,
                 changes,
-            } => self.on_tool_chunk(source, id, text, input, output, changes),
+            } => {
+                self.turn_outcomes.remove(&source);
+                self.on_tool_chunk(source, id, text, input, output, changes);
+            }
             ServerNotice::Memory { source, marker, .. } => self.on_memory_chunk(source, marker),
-            ServerNotice::TurnEnded { source } => self.on_turn_ended(source),
+            ServerNotice::TurnEnded { source } => self.on_turn_ended(source, cx),
             ServerNotice::Error { source, message } => {
                 if let Some(source) = source {
                     if self.thread.target.as_ref() == Some(&source) {
@@ -384,19 +408,40 @@ impl Desk {
                     } else {
                         self.push_note(message);
                     }
+                    self.notify_turn_failed(&source, cx);
                 } else {
                     self.push_note(message);
                 }
             }
             ServerNotice::PermissionRequested { request } => {
                 self.deciding.remove(&request.id);
+                let title = request
+                    .source
+                    .as_turn_source()
+                    .as_ref()
+                    .and_then(|source| self.thread_title_for(source));
+                let notice = crate::notify::build_permission_notice(&request, title, &self.bots);
                 self.approvals
                     .insert(ApprovalKey(request.id.clone()), request);
+                self.emit_system_notice(notice, cx);
             }
             ServerNotice::ApprovalResolved {
                 request_id,
                 decision,
             } => self.resolve_approval(&request_id, decision),
+            ServerNotice::QuestionRequested { request } => {
+                self.answering.remove(&request.id);
+                let title = request
+                    .source
+                    .as_turn_source()
+                    .as_ref()
+                    .and_then(|source| self.thread_title_for(source));
+                let notice = crate::notify::build_question_notice(&request, title, &self.bots);
+                self.questions
+                    .insert(super::QuestionKey(request.id.clone()), request);
+                self.emit_system_notice(notice, cx);
+            }
+            ServerNotice::QuestionResolved { request_id } => self.resolve_question(&request_id),
             ServerNotice::BotChanged { bot } => {
                 upsert_bot(&mut self.bots, &mut self.takeovers, bot);
             }
@@ -407,6 +452,14 @@ impl Desk {
                 view_url,
                 ws_url,
             } => {
+                let target = TurnSource::Bot {
+                    bot_id: bot_id.clone(),
+                    thread_id: if thread_id.is_empty() {
+                        super::bots::MAIN_THREAD_ID.to_string()
+                    } else {
+                        thread_id.clone()
+                    },
+                };
                 record_takeover_requested(
                     &mut self.bots,
                     &mut self.takeovers,
@@ -416,6 +469,14 @@ impl Desk {
                     view_url,
                     ws_url,
                 );
+                let title = self.thread_title_for(&target);
+                let notice = crate::notify::build_thread_notice(
+                    crate::notify::NoticeKind::Takeover,
+                    &target,
+                    title,
+                    &self.bots,
+                );
+                self.emit_system_notice(notice, cx);
             }
             ServerNotice::Job { .. } => self.link.jobs(),
             ServerNotice::Review { .. } => {
@@ -451,9 +512,23 @@ impl Desk {
                 self.store_commands(&source, commands);
                 cx.notify();
             }
-            ServerNotice::Usage { source, used, size } => {
+            ServerNotice::Usage {
+                source,
+                used,
+                size,
+                prompt,
+                cached,
+            } => {
                 if size > 0 {
-                    self.usages.insert(source, ContextUsage { used, size });
+                    self.usages.insert(
+                        source,
+                        ContextUsage {
+                            used,
+                            size,
+                            prompt,
+                            cached,
+                        },
+                    );
                     cx.notify();
                 }
             }
@@ -551,9 +626,70 @@ impl Desk {
         self.turn_router().on_memory_chunk(source, marker);
     }
 
-    fn on_turn_ended(&mut self, source: TurnSource) {
-        self.turn_router().on_turn_ended(source);
+    fn on_turn_ended(&mut self, source: TurnSource, cx: &mut Context<Self>) {
+        let should_notify = !self.turn_outcomes.contains_key(&source);
+        if should_notify {
+            self.turn_outcomes.insert(source.clone(), TurnOutcome::Done);
+        }
+        self.turn_router().on_turn_ended(source.clone());
         self.link.refresh();
+        if should_notify {
+            let title = self.thread_title_for(&source);
+            let notice = crate::notify::build_thread_notice(
+                crate::notify::NoticeKind::Finished,
+                &source,
+                title,
+                &self.bots,
+            );
+            self.emit_system_notice(notice, cx);
+        }
+    }
+
+    fn notify_turn_failed(&mut self, source: &TurnSource, cx: &mut Context<Self>) {
+        if self.turn_outcomes.contains_key(source) {
+            return;
+        }
+        self.turn_outcomes
+            .insert(source.clone(), TurnOutcome::Failed);
+        let title = self.thread_title_for(source);
+        let notice = crate::notify::build_thread_notice(
+            crate::notify::NoticeKind::Failed,
+            source,
+            title,
+            &self.bots,
+        );
+        self.emit_system_notice(notice, cx);
+    }
+
+    fn emit_system_notice(&self, notice: crate::notify::SystemNotice, cx: &mut Context<Self>) {
+        if crate::notify::thread_is_focused(
+            self.window_active,
+            self.thread.target.as_ref(),
+            notice.target.as_ref(),
+        ) {
+            return;
+        }
+        cx.emit(DeskEvent::SystemNotice(notice));
+    }
+
+    fn thread_title_for(&self, source: &TurnSource) -> Option<&str> {
+        let open = (self.thread.target.as_ref() == Some(source))
+            .then_some(self.preview.as_str())
+            .filter(|title| real_title(title));
+        let run = self
+            .runs
+            .get(source)
+            .map(|run| run.title.as_str())
+            .filter(|title| real_title(title));
+        let seen = self
+            .thread
+            .seen
+            .get(source)
+            .map(|seen| seen.title.as_str())
+            .filter(|title| real_title(title));
+        let listed = crate::notify::thread_title_from_rows(&self.thread.threads, source)
+            .filter(|title| real_title(title));
+        open.or(run).or(seen).or(listed)
     }
 
     fn replace_approvals(&mut self, list: Vec<PermissionRequest>) {
@@ -562,6 +698,25 @@ impl Desk {
 
     fn resolve_approval(&mut self, request_id: &RequestId, decision: Decision) {
         self.turn_router().resolve_approval(request_id, decision);
+    }
+
+    fn replace_questions(&mut self, list: Vec<QuestionRequest>) {
+        self.questions.clear();
+        for request in list {
+            self.questions
+                .insert(super::QuestionKey(request.id.clone()), request);
+        }
+        self.answering
+            .retain(|id| self.questions.contains_key(&super::QuestionKey(id.clone())));
+    }
+
+    fn resolve_question(&mut self, request_id: &RequestId) {
+        self.answering.remove(request_id);
+        self.questions
+            .remove(&super::QuestionKey(request_id.clone()));
+        if self.question_input_id.as_ref() == Some(request_id) {
+            self.question_input_id = None;
+        }
     }
 
     fn on_bot_deleted(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
@@ -684,6 +839,7 @@ impl Desk {
         let quiet = self.quiet_delete.as_ref() == Some(&target);
         self.thread.threads.retain(|row| row.target != target);
         self.thread.seen.remove(&target);
+        self.turn_outcomes.remove(&target);
         self.commands.remove(&target);
         self.plans.remove(&target);
         self.usages.remove(&target);
@@ -710,6 +866,7 @@ impl Desk {
     pub(super) fn cleared(&mut self, previous: TurnSource, opened: OpenedThread) {
         self.runs.remove(&previous);
         self.thread.seen.remove(&previous);
+        self.turn_outcomes.remove(&previous);
         self.commands.remove(&previous);
         self.plans.remove(&previous);
         self.usages.remove(&previous);
@@ -1620,10 +1777,24 @@ fn merge_tool_card(card: &mut ToolCard, record: &LogRecord) {
         card.title = title;
     }
     if let Some(body) = tool_body_after_title(&record.text) {
-        card.output = body;
+        if is_ask_user_title(&card.title) {
+            store_ask_user_body(card, body);
+        } else {
+            card.output = body;
+        }
     }
     if !record.changes.is_empty() {
         card.changes = record.changes.clone();
+    }
+}
+
+fn store_ask_user_body(card: &mut ToolCard, body: String) {
+    if ask_user_body_is_result(&body) {
+        card.output = body;
+    } else if card.input.is_empty() {
+        card.input = body;
+    } else {
+        card.output = body;
     }
 }
 
@@ -1656,13 +1827,19 @@ fn tool_history_entry(record: &LogRecord) -> Entry {
     } else {
         record.tool_id.clone()
     };
-    Entry::Tool(ToolCard {
+    let mut card = ToolCard {
         id,
         title,
         input: String::new(),
         output: String::new(),
         changes: record.changes.clone(),
-    })
+    };
+    if is_ask_user_title(&card.title)
+        && let Some(body) = tool_body_after_title(&record.text)
+    {
+        store_ask_user_body(&mut card, body);
+    }
+    Entry::Tool(card)
 }
 
 fn user_entry(text: &str) -> Option<Entry> {
@@ -1761,6 +1938,40 @@ mod tests {
         assert_eq!(card.title, "Edit src/main.rs");
         assert_eq!(card.changes.len(), 1);
         assert!(card.changes[0].diff.contains("+new"));
+    }
+
+    #[test]
+    fn a_reopened_ask_user_card_keeps_the_options_and_the_answer() {
+        let call = LogRecord {
+            seq: 6,
+            actor: "harn".into(),
+            kind: LogKind::Tool,
+            text: "ask_user\n{\n  \"kind\": \"select\",\n  \"options\": [\n    {\"value\": \"red\", \"label\": \"Red\"},\n    {\"value\": \"green\", \"label\": \"Green\"},\n    {\"value\": \"blue\", \"label\": \"Blue\"}\n  ],\n  \"prompt\": \"Pick a color\"\n}".into(),
+            tool_id: "call-3".into(),
+            paths: Vec::new(),
+            commit: String::new(),
+            parent: 0,
+            changes: Vec::new(),
+        };
+        let result = LogRecord {
+            seq: 7,
+            text: "ask_user\n{\"ok\":true,\"kind\":\"select\",\"value\":\"green\"}".into(),
+            ..call.clone()
+        };
+        let entries = history_entries(Vec::new(), &[call, result]);
+        assert_eq!(entries.len(), 1);
+        let Entry::Tool(card) = entries.first().unwrap_or_else(|| panic!("card")) else {
+            panic!("the question was split");
+        };
+        assert_eq!(card.title, "ask_user");
+        assert!(card.input.contains("\"label\": \"Green\""));
+        assert!(card.output.contains("\"value\":\"green\""));
+        let Some(view) = super::super::transcript::ask_user_view(card) else {
+            panic!("the reopened card had no question view");
+        };
+        assert_eq!(view.prompt, "Pick a color");
+        assert_eq!(view.answer.as_deref(), Some("Green"));
+        assert_eq!(view.choices.len(), 3);
     }
 
     #[test]

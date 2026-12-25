@@ -597,11 +597,6 @@ impl JobHost {
 
     pub(crate) fn set_jobs_enabled(&self, on: bool) {
         self.jobs_off.store(!on, Ordering::Relaxed);
-        if on {
-            self.resume_all();
-        } else {
-            self.pause_all();
-        }
     }
 
     pub(crate) fn jobs_enabled(&self) -> bool {
@@ -1325,6 +1320,28 @@ mod tests {
                 .is_empty()
         );
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_off_does_not_set_the_global_pause() -> Result<(), String> {
+        let lua = Runtime::open(None, Arc::new(InMemoryStore::default()))
+            .map_err(|error| error.to_string())?;
+        let host = JobHost::open(&lua, None)?;
+        host.set_jobs_enabled(false);
+        assert!(!host.jobs_enabled());
+        assert!(
+            !host.paused_all(),
+            "turning jobs off must not pause delegated prompts"
+        );
+        host.pause_all();
+        assert!(host.paused_all());
+        host.set_jobs_enabled(true);
+        assert!(host.jobs_enabled());
+        assert!(
+            host.paused_all(),
+            "turning jobs on must not resume an explicit pause"
+        );
         Ok(())
     }
 

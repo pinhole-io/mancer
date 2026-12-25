@@ -10,9 +10,9 @@ use mancer_protocol::{
     AgentConfig, AgentSection, AskMode, BotConfig, BotId, BotSummary, Client, Decision,
     FeatureFlags, FsEntry, FsFile, FsWritten, GitBranchList, GitCommitMessage, GitDiff, GitGraph,
     GitRepoInfo, GitStatus, JobList, JobSave, LiveViewOpened, LogRecord, MAX_LOG_PAGE, ModelList,
-    OpenTarget, OpenedThread, PermissionRequest, PromptRule, RequestId, ReviewRow, ServerNotice,
-    ServiceStatus, SessionId, SetupKey, ThreadLogPage, ThreadRow, TurnSource, WorkspacePlan,
-    WorktreeConfig, valid_host_folder,
+    OpenTarget, OpenedThread, PermissionRequest, PromptRule, QuestionAnswer, QuestionRequest,
+    RequestId, ReviewRow, ServerNotice, ServiceStatus, SessionId, SetupKey, ThreadLogPage,
+    ThreadRow, TurnSource, WorkspacePlan, WorktreeConfig, valid_host_folder,
 };
 
 pub(crate) struct Loaded {
@@ -26,9 +26,17 @@ pub(crate) enum Note {
     Status(String),
     Notice(ServerNotice),
     Approvals(Vec<PermissionRequest>),
+    Questions(Vec<QuestionRequest>),
     Decided {
         request_id: RequestId,
         decision: Decision,
+    },
+    Answered {
+        request_id: RequestId,
+    },
+    AnswerFailed {
+        request_id: RequestId,
+        message: String,
     },
     DecideFailed {
         request_id: RequestId,
@@ -169,7 +177,9 @@ pub(crate) enum Command {
         target: TurnSource,
     },
     Decide(RequestId, Decision),
+    Answer(RequestId, QuestionAnswer),
     Approvals,
+    Questions,
     Open {
         target: OpenTarget,
         folder: Option<String>,
@@ -400,9 +410,18 @@ impl Link {
         let _ = self.commands.send(Command::Decide(id, decision));
     }
 
+    pub(crate) fn answer(&self, id: RequestId, answer: QuestionAnswer) {
+        let _ = self.commands.send(Command::Answer(id, answer));
+    }
+
     #[allow(dead_code)]
     pub(crate) fn approvals(&self) {
         let _ = self.commands.send(Command::Approvals);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn questions(&self) {
+        let _ = self.commands.send(Command::Questions);
     }
 
     pub(crate) fn open(&self, target: OpenTarget, folder: Option<String>, ticket: u64) {
@@ -868,6 +887,14 @@ pub(crate) fn load_initial_session(
             let _ = notes.send(Note::CallFailed(error.to_string()));
         }
     }
+    match client.questions(session) {
+        Ok(questions) => {
+            let _ = notes.send(Note::Questions(questions));
+        }
+        Err(error) => {
+            let _ = notes.send(Note::CallFailed(error.to_string()));
+        }
+    }
     match client.config_get(session) {
         Ok(section) => {
             let _ = notes.send(Note::Agents(section));
@@ -968,6 +995,10 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
                 request_id,
                 message,
             },
+            Command::Answer(request_id, _) => Note::AnswerFailed {
+                request_id,
+                message,
+            },
             Command::Open { ticket, .. } => Note::OpenFailed { ticket, message },
             Command::BotSave(_) | Command::BotDelete(_) => Note::BotFailed(message),
             Command::TerminalOpen { .. }
@@ -1009,6 +1040,19 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
         }
         Command::Approvals => match client.approvals(&session) {
             Ok(rows) => Note::Approvals(rows),
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
+        Command::Answer(request_id, answer) => {
+            match client.answer(&session, &request_id, &answer) {
+                Ok(()) => Note::Answered { request_id },
+                Err(error) => Note::AnswerFailed {
+                    request_id,
+                    message: error.to_string(),
+                },
+            }
+        }
+        Command::Questions => match client.questions(&session) {
+            Ok(rows) => Note::Questions(rows),
             Err(error) => Note::CallFailed(error.to_string()),
         },
         Command::Open {

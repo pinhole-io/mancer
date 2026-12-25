@@ -22,6 +22,33 @@ pub fn default_socket_path() -> PathBuf {
     default_socket_dir().join("mancerd.sock")
 }
 
+/// First line a session proxy sends. The folder is the thread directory.
+pub const MCP_FOLDER_PREFIX: &str = "MANCER-FOLDER ";
+
+/// Encode the thread folder for one MCP connection.
+///
+/// The folder must be an absolute host path. A relative folder is omitted.
+#[must_use]
+pub fn mcp_folder_line(folder: &Path) -> Option<String> {
+    let text = folder.to_str()?;
+    if !crate::valid_host_folder(text) {
+        return None;
+    }
+    Some(format!("{MCP_FOLDER_PREFIX}{text}\n"))
+}
+
+/// Read a thread folder from the first MCP connection line.
+#[must_use]
+pub fn parse_mcp_folder_line(line: &str) -> Option<PathBuf> {
+    let folder = line
+        .strip_prefix(MCP_FOLDER_PREFIX)?
+        .trim_end_matches(['\r', '\n']);
+    if !crate::valid_host_folder(folder) {
+        return None;
+    }
+    Some(PathBuf::from(folder))
+}
+
 /// MCP socket beside the session socket. The same directory keeps the same owner.
 pub fn mcp_socket_path(session_socket: &Path) -> PathBuf {
     let parent = session_socket
@@ -68,4 +95,22 @@ pub(crate) fn set_mode(path: &Path, mode: u32) -> Result<(), ProtocolError> {
             source,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_line_round_trips_an_absolute_path() -> Result<(), String> {
+        let line = mcp_folder_line(Path::new("/home/nick/Documents/test3"))
+            .ok_or_else(|| "the folder line was omitted".to_string())?;
+        assert_eq!(
+            parse_mcp_folder_line(&line).as_deref(),
+            Some(Path::new("/home/nick/Documents/test3"))
+        );
+        assert!(parse_mcp_folder_line("MANCER-FOLDER relative").is_none());
+        assert!(mcp_folder_line(Path::new("relative")).is_none());
+        Ok(())
+    }
 }

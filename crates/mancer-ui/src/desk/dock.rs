@@ -38,12 +38,12 @@ use gpui_kit::{
     FocusHandle, Focusable, Global, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _, Subscription,
-    Task, Window, div, prelude::FluentBuilder as _, px, size,
+    Task, Window, anchored, div, point, prelude::FluentBuilder as _, px, size,
 };
 
 use super::pane::{
-    BAR_HEIGHT, MODEL_CHIP_LABEL_MAX, MODEL_MENU_WIDTH, chip_trigger, manage_models_link,
-    thread_actions,
+    BAR_HEIGHT, MODEL_CHIP_LABEL_MAX, MODEL_MENU_WIDTH, center_row, chip_trigger,
+    manage_models_link, thread_actions, thread_column,
 };
 use super::rail::{
     JobView, RailList, ReviewView, ServiceView, job_pane_body, review_diff_body, review_pane_body,
@@ -65,6 +65,8 @@ const THREADS_SPLIT_HEIGHT: f32 = 420.;
 const OPS_SPLIT_HEIGHT: f32 = 240.;
 
 pub(super) struct DeskGlobal(pub(super) Entity<Desk>);
+
+struct SystemNoticeTag;
 
 impl Global for DeskGlobal {}
 
@@ -327,6 +329,13 @@ impl MancerWorkspace {
                     open_or_focus_file(area, &desk, &path, window, cx);
                 });
             }
+            DeskEvent::OpenPreview(url) => {
+                let desk = self.desk.clone();
+                let url = url.clone();
+                self.dock_area.update(cx, |area, cx| {
+                    open_browser_at(area, &desk, &url, window, cx);
+                });
+            }
             DeskEvent::CloseDialog => {
                 window.close_dialog(cx);
             }
@@ -335,6 +344,27 @@ impl MancerWorkspace {
             }
             DeskEvent::NotifyError(message) => {
                 window.push_notification(Notification::error(message.clone()), cx);
+            }
+            DeskEvent::SystemNotice(notice) => {
+                let desk = self.desk.clone();
+                let target = notice.target.clone();
+                let item = Notification::new()
+                    .id1::<SystemNoticeTag>(SharedString::from(notice.id.clone()))
+                    .title(notice.title.clone())
+                    .message(notice.body.clone())
+                    .system()
+                    .on_click(move |_, window, cx| {
+                        window.activate_window();
+                        let _ = crate::instance::raise_via_compositor();
+                        if let Some(target) = target.clone() {
+                            desk.update(cx, |desk, cx| {
+                                desk.open_target(mancer_protocol::OpenTarget::from(target), None);
+                                cx.emit(DeskEvent::ShowChat);
+                                cx.notify();
+                            });
+                        }
+                    });
+                window.push_notification(item, cx);
             }
         }
         cx.notify();
@@ -731,6 +761,7 @@ impl Render for MancerWorkspace {
         let surface = surface_open.then(|| self.surface.clone());
         let setup = self.setup_layer(window, cx);
         let lightbox = self.lightbox_layer(window, cx);
+        let link_choice = self.link_choice_layer(window, cx);
 
         div()
             .relative()
@@ -777,6 +808,7 @@ impl Render for MancerWorkspace {
             )
             .children(setup)
             .children(lightbox)
+            .children(link_choice)
     }
 }
 
@@ -1126,6 +1158,131 @@ impl MancerWorkspace {
                 .into_any_element(),
         )
     }
+
+    /// Choice card after a link click. Preview opens the built-in browser.
+    fn link_choice_layer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (url, position, focus) = {
+            let desk = self.desk.read(cx);
+            let choice = desk.link_choice.clone()?;
+            (choice.url, choice.position, desk.link_choice_focus.clone())
+        };
+        window.defer(cx, move |window, cx| {
+            if !focus.contains_focused(window, cx) {
+                focus.focus(window, cx);
+            }
+        });
+        let desk_close_bg = self.desk.clone();
+        let desk_close_key = self.desk.clone();
+        let desk_preview = self.desk.clone();
+        let desk_browser = self.desk.clone();
+        let shown = clip_link_label(&url);
+
+        Some(
+            div()
+                .id("link-choice")
+                .track_focus(&self.desk.read(cx).link_choice_focus)
+                .absolute()
+                .inset_0()
+                .size_full()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    desk_close_bg.update(cx, |desk, cx| {
+                        desk.close_link_choice(cx);
+                    });
+                })
+                .on_key_down(move |event, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        desk_close_key.update(cx, |desk, cx| {
+                            desk.close_link_choice(cx);
+                        });
+                    }
+                })
+                .child(
+                    anchored()
+                        .position(position + point(px(8.), px(8.)))
+                        .snap_to_window()
+                        .child(
+                            div()
+                                .id("link-choice-card")
+                                .debug_selector(|| "link-choice-card".to_string())
+                                .occlude()
+                                .w(px(280.))
+                                .p_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .rounded(cx.theme().radius_lg)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().background)
+                                .shadow_lg()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(cx.theme().foreground)
+                                        .child("Open this link?"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .overflow_hidden()
+                                        .child(shown),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(|| "link-choice-preview".to_string())
+                                        .child(
+                                            button("link-choice-preview-btn")
+                                                .label("Open in preview")
+                                                .small()
+                                                .w_full()
+                                                .on_click(move |_, _, cx| {
+                                                    desk_preview.update(cx, |desk, cx| {
+                                                        desk.open_link_in_preview(cx);
+                                                    });
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(|| "link-choice-browser".to_string())
+                                        .child(
+                                            button("link-choice-browser-btn")
+                                                .label("Open in default browser")
+                                                .small()
+                                                .secondary()
+                                                .w_full()
+                                                .on_click(move |_, _, cx| {
+                                                    desk_browser.update(cx, |desk, cx| {
+                                                        desk.open_link_in_default_browser(cx);
+                                                    });
+                                                }),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+fn clip_link_label(url: &str) -> String {
+    const MAX: usize = 48;
+    if url.chars().count() <= MAX {
+        return url.to_string();
+    }
+    let mut out: String = url.chars().take(MAX.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn lightbox_image_source(url: &str) -> gpui_kit::ImageSource {
@@ -1580,6 +1737,27 @@ fn open_or_focus_browser(
     }
     let panel = cx.new(|cx| BrowserPanel::new(desk.clone(), window, cx));
     area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
+}
+
+fn open_browser_at(
+    area: &mut DockArea,
+    desk: &Entity<Desk>,
+    url: &str,
+    window: &mut Window,
+    cx: &mut Context<DockArea>,
+) {
+    open_or_focus_browser(area, desk, window, cx);
+    let Some(panel) = browser_panel_entity(area, cx) else {
+        return;
+    };
+    panel.update(cx, |panel, cx| panel.navigate(url, window, cx));
+}
+
+fn browser_panel_entity(area: &DockArea, cx: &App) -> Option<Entity<BrowserPanel>> {
+    let id = find_panel_by_name(area, BrowserPanel::NAME, cx)?;
+    let panel = area.panel(id)?;
+    let handle = PanelHandle::of(panel)?;
+    handle.view().downcast::<BrowserPanel>().ok()
 }
 
 fn open_or_focus_diff(
@@ -2472,7 +2650,8 @@ fn plan_text_view(
         .as_ref()
         .is_none_or(|(source, cached, _)| source != target || cached != body);
     if refresh {
-        let entity = cx.new(|cx| TextViewState::markdown(body, cx));
+        let rendered = super::transcript::prepare_markdown_links(body);
+        let entity = cx.new(|cx| TextViewState::markdown(&rendered, cx));
         desk.plan_view = Some((target.clone(), body.to_string(), entity.clone()));
         return Some(entity);
     }
@@ -2490,6 +2669,7 @@ fn plan_pane(
 ) -> AnyElement {
     let can_build = has_thread && !busy && (!plan.body.is_empty() || !plan.steps.is_empty());
     let body = if let Some(document) = document {
+        let desk = cx.entity();
         div()
             .id("plan-doc")
             .size_full()
@@ -2500,10 +2680,25 @@ fn plan_pane(
             .p_4()
             .gap_4()
             .child(
-                div()
-                    .w_full()
-                    .min_w(px(0.))
-                    .child(TextView::new(&document).selectable(true)),
+                div().w_full().min_w(px(0.)).child(
+                    TextView::new(&document)
+                        .selectable(true)
+                        .link(|link, _| super::transcript::safe_text_view_link(link))
+                        .on_link_click(move |url, event, _, cx| {
+                            if let Some(target) = super::transcript::lightbox_target(url.as_ref()) {
+                                desk.update(cx, |desk, cx| {
+                                    desk.open_image_lightbox(target, cx);
+                                });
+                            } else if let Some(clean) =
+                                crate::session::safe_browser_url(url.as_ref())
+                            {
+                                let position = event.position();
+                                desk.update(cx, |desk, cx| {
+                                    desk.offer_link_choice(clean, position, cx);
+                                });
+                            }
+                        }),
+                ),
             )
             .child(plan_rows(&plan.steps, cx, false))
             .into_any_element()
@@ -2516,7 +2711,17 @@ fn plan_pane(
         .flex_col()
         .bg(cx.theme().background)
         .child(plan_footer(cx, combo, model_label, can_build))
-        .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
+        .child(
+            div().flex_1().min_h(px(0.)).overflow_hidden().child(
+                center_row(
+                    thread_column()
+                        .h_full()
+                        .debug_selector(|| "plan-column".to_string())
+                        .child(body),
+                )
+                .h_full(),
+            ),
+        )
         .into_any_element()
 }
 
@@ -2615,24 +2820,31 @@ fn plan_rows(steps: &[mancer_protocol::PlanStep], cx: &App, fill: bool) -> AnyEl
             .p_4();
     }
     column = column.child(div().text_sm().text_color(muted).child(heading));
-    for step in steps {
+    for (index, step) in steps.iter().enumerate() {
         let (icon, mark, text) = match step.status.as_str() {
-            "completed" => (AssetIcon::CircleCheck, muted, muted),
-            "in_progress" => (AssetIcon::CircleDot, active, foreground),
-            _ => (AssetIcon::Circle, muted, foreground),
+            "completed" => (AssetIcon::SquareCheck, muted, muted),
+            "in_progress" => (AssetIcon::SquareDot, active, foreground),
+            _ => (AssetIcon::Square, foreground, foreground),
         };
         column = column.child(
             h_flex()
                 .w_full()
                 .items_start()
                 .gap_2()
-                .child(Icon::from(icon).small().text_color(mark))
+                .line_height(gpui_kit::relative(1.))
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(move || format!("plan-todo-check-{index}"))
+                        .child(Icon::from(icon).small().text_color(mark)),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
                         .text_sm()
                         .text_color(text)
+                        .debug_selector(move || format!("plan-todo-label-{index}"))
                         .child(step.content.clone()),
                 ),
         );
@@ -3469,8 +3681,8 @@ mod tests {
     use mancer_protocol::{GitRepoInfo, GitRepoKind, PlanStep, ReviewRow};
 
     use super::{
-        DeskGlobal, LAYOUT_VERSION, MancerWorkspace, load_layout_state, register_all_panels,
-        save_layout_state,
+        DeskGlobal, LAYOUT_VERSION, MancerWorkspace, browser_panel_entity, load_layout_state,
+        register_all_panels, save_layout_state,
     };
     use crate::desk::{Desk, DiffSource, ThreadPlan, ToggleCode, ToggleGit, ToggleTerminal};
     use crate::session::Link;
@@ -3790,6 +4002,74 @@ index 1111111..2222222 100644
             let center = panel_names(&area, DockPlacement::Center, cx);
             assert!(center.contains(&"mancer-plan"), "{center:?}");
         });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let bounds = cx
+            .debug_bounds("plan-column")
+            .unwrap_or_else(|| panic!("plan column is on screen"));
+        assert!(
+            bounds.size.width <= px(crate::desk::pane::THREAD_COLUMN_WIDTH + 1.),
+            "plan width {:?} is wider than the chat column",
+            bounds.size.width
+        );
+        assert!(
+            bounds.size.width > px(400.),
+            "plan width {:?} is too narrow",
+            bounds.size.width
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_todo_checkbox_sits_inline_with_its_label(cx: &mut TestAppContext) {
+        let (desk, _, cx) = init_test_workspace(cx);
+        let source = mancer_protocol::TurnSource::Agent {
+            agent: "claude-code".to_string(),
+            thread_id: "t1".to_string(),
+        };
+        cx.update(|_, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.thread.target = Some(source.clone());
+                desk.apply(
+                    vec![crate::session::Note::Notice(
+                        mancer_protocol::ServerNotice::Plan {
+                            source,
+                            entries: vec![mancer_protocol::PlanStep {
+                                content: "Commit the test plan to the registry".to_string(),
+                                priority: "medium".to_string(),
+                                status: "pending".to_string(),
+                            }],
+                            title: "Test plan".to_string(),
+                            body: "# Test plan\n\n## Goal\n\nShip it.\n".to_string(),
+                            replace_body: true,
+                            replace_steps: true,
+                        },
+                    )],
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let check = cx
+            .debug_bounds("plan-todo-check-0")
+            .unwrap_or_else(|| panic!("todo checkbox is on screen"));
+        let label = cx
+            .debug_bounds("plan-todo-label-0")
+            .unwrap_or_else(|| panic!("todo label is on screen"));
+        let check_mid = check.origin.y + check.size.height / 2.;
+        let label_mid = label.origin.y + label.size.height / 2.;
+        let delta = if check_mid > label_mid {
+            check_mid - label_mid
+        } else {
+            label_mid - check_mid
+        };
+        assert!(
+            delta <= px(1.),
+            "checkbox center {check_mid:?} is not inline with label center {label_mid:?}"
+        );
     }
 
     #[gpui_kit::test]
@@ -3860,6 +4140,104 @@ index 1111111..2222222 100644
         cx.update(|_, cx| {
             let center = panel_names(&area, DockPlacement::Center, cx);
             assert!(center.contains(&"mancer-browser"), "{center:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_link_click_asks_for_preview_or_the_default_browser(cx: &mut TestAppContext) {
+        let (desk, _workspace, cx) = init_test_workspace(cx);
+        cx.update(|_, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.offer_link_choice(
+                    "http://127.0.0.1:41000/".to_string(),
+                    gpui_kit::point(px(48.), px(96.)),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            cx.debug_bounds("link-choice-card").is_some(),
+            "link choice card is on screen"
+        );
+        assert!(cx.debug_bounds("link-choice-preview").is_some());
+        assert!(cx.debug_bounds("link-choice-browser").is_some());
+        cx.update(|_, cx| {
+            assert_eq!(
+                desk.read(cx)
+                    .link_choice
+                    .as_ref()
+                    .map(|choice| choice.url.as_str()),
+                Some("http://127.0.0.1:41000/")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn preview_choice_opens_the_built_in_browser_at_the_link(cx: &mut TestAppContext) {
+        let (desk, workspace, cx) = init_test_workspace(cx);
+        let area = workspace.read_with(cx, |ws, _| ws.dock_area.clone());
+        cx.update(|_, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.offer_link_choice(
+                    "http://127.0.0.1:41000/".to_string(),
+                    gpui_kit::point(px(48.), px(96.)),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let preview = cx
+            .debug_bounds("link-choice-preview")
+            .unwrap_or_else(|| panic!("preview choice is on screen"));
+        cx.simulate_click(preview.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.update(|_, cx| {
+            assert!(desk.read(cx).link_choice.is_none());
+            let center = panel_names(&area, DockPlacement::Center, cx);
+            assert!(center.contains(&"mancer-browser"), "{center:?}");
+            let panel = browser_panel_entity(area.read(cx), cx)
+                .unwrap_or_else(|| panic!("browser panel is open"));
+            assert_eq!(panel.read(cx).current_url(), "http://127.0.0.1:41000/");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn default_browser_choice_opens_the_system_browser(cx: &mut TestAppContext) {
+        let (desk, _workspace, cx) = init_test_workspace(cx);
+        cx.update(|_, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.offer_link_choice(
+                    "https://example.com/docs".to_string(),
+                    gpui_kit::point(px(48.), px(96.)),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let browser = cx
+            .debug_bounds("link-choice-browser")
+            .unwrap_or_else(|| panic!("default browser choice is on screen"));
+        cx.simulate_click(browser.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url(),
+            Some("https://example.com/docs".to_string())
+        );
+        cx.update(|_, cx| {
+            assert!(desk.read(cx).link_choice.is_none());
         });
     }
 
@@ -3989,5 +4367,242 @@ index 1111111..2222222 100644
 
         let _ = DockPlacement::Left;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn unfocused_thread_events_post_system_notifications_and_click_opens_thread(
+        cx: &mut TestAppContext,
+    ) {
+        use mancer_protocol::{
+            PermissionRequest, RequestId, RequestSource, ServerNotice, ThreadRow, ToolKind,
+            TurnSource,
+        };
+
+        cx.update(|cx| {
+            cx.set_app_identity("mancer", "Mancer");
+        });
+        let (desk, _workspace, cx) = init_test_workspace(cx);
+        let open = TurnSource::Agent {
+            agent: "harn".to_string(),
+            thread_id: "t-open".to_string(),
+        };
+        let other = TurnSource::Agent {
+            agent: "claude-code".to_string(),
+            thread_id: "t-other".to_string(),
+        };
+
+        cx.update(|_, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.window_active = true;
+                desk.thread.target = Some(open.clone());
+                desk.thread.threads = vec![
+                    ThreadRow {
+                        target: open.clone(),
+                        title: "Open thread".to_string(),
+                        updated_at: String::new(),
+                        folder: None,
+                        busy: false,
+                    },
+                    ThreadRow {
+                        target: other.clone(),
+                        title: "Background fix".to_string(),
+                        updated_at: String::new(),
+                        folder: None,
+                        busy: true,
+                    },
+                ];
+                // Initial approvals load must not notify.
+                desk.apply(
+                    vec![crate::session::Note::Approvals(vec![PermissionRequest {
+                        id: RequestId::new("req-init").unwrap_or_else(|error| panic!("{error:?}")),
+                        source: RequestSource::Agent {
+                            agent: "claude-code".to_string(),
+                            thread_id: "t-other".to_string(),
+                        },
+                        kind: ToolKind::Edit,
+                        title: "Edit Cargo.toml".to_string(),
+                        command: None,
+                        path: None,
+                        project: None,
+                        resource: None,
+                        input: String::new(),
+                        expires_unix: None,
+                        requires_human: false,
+                    }])],
+                    cx,
+                );
+                // Focused thread TurnEnded must not notify.
+                desk.apply(
+                    vec![crate::session::Note::Notice(ServerNotice::TurnEnded {
+                        source: open.clone(),
+                    })],
+                    cx,
+                );
+                // Cancelled background turn must not notify on TurnEnded.
+                desk.apply(
+                    vec![
+                        crate::session::Note::Cancelled {
+                            target: other.clone(),
+                        },
+                        crate::session::Note::Notice(ServerNotice::TurnEnded {
+                            source: other.clone(),
+                        }),
+                    ],
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.delivered_system_notifications().is_empty());
+
+        // Start a new background turn, then emit Error + TurnEnded + PromptFailed:
+        // only one failure notification should post.
+        cx.update(|_, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.apply(
+                    vec![
+                        crate::session::Note::Notice(ServerNotice::TurnStarted {
+                            source: other.clone(),
+                            text: "work".to_string(),
+                        }),
+                        crate::session::Note::Notice(ServerNotice::Error {
+                            source: Some(other.clone()),
+                            message: "boom".to_string(),
+                        }),
+                        crate::session::Note::Notice(ServerNotice::TurnEnded {
+                            source: other.clone(),
+                        }),
+                        crate::session::Note::PromptFailed {
+                            target: other.clone(),
+                            message: "boom".to_string(),
+                        },
+                    ],
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        let delivered = cx.delivered_system_notifications();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].title, "Turn failed");
+        assert_eq!(delivered[0].body, "claude-code: Background fix");
+
+        // Clicking the notification switches the pending target to that thread.
+        let tag = delivered[0].tag.clone();
+        cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+            tag,
+            action_id: None,
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let pending = desk.read(cx).thread.pending_target.clone();
+            assert_eq!(pending, Some(mancer_protocol::OpenTarget::from(other)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn notification_click_keeps_a_waiting_question(cx: &mut TestAppContext) {
+        use mancer_protocol::{
+            QuestionRequest, RequestId, RequestSource, ServerNotice, ThreadRow, TurnSource,
+        };
+
+        cx.update(|cx| {
+            cx.set_app_identity("mancer", "Mancer");
+        });
+        let (desk, _workspace, cx) = init_test_workspace(cx);
+        let open = TurnSource::Agent {
+            agent: "harn".to_string(),
+            thread_id: "t-open".to_string(),
+        };
+        let other = TurnSource::Agent {
+            agent: "harn".to_string(),
+            thread_id: "t-ask".to_string(),
+        };
+        let question_id = RequestId::new("q-wait").unwrap_or_else(|error| panic!("{error:?}"));
+
+        cx.update(|_, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.window_active = true;
+                desk.thread.target = Some(open.clone());
+                desk.thread.threads = vec![
+                    ThreadRow {
+                        target: open.clone(),
+                        title: "Open thread".to_string(),
+                        updated_at: String::new(),
+                        folder: None,
+                        busy: false,
+                    },
+                    ThreadRow {
+                        target: other.clone(),
+                        title: "Fun questions".to_string(),
+                        updated_at: String::new(),
+                        folder: None,
+                        busy: true,
+                    },
+                ];
+                desk.apply(
+                    vec![crate::session::Note::Questions(vec![QuestionRequest {
+                        id: question_id.clone(),
+                        source: RequestSource::Agent {
+                            agent: "harn".to_string(),
+                            thread_id: "t-ask".to_string(),
+                        },
+                        prompt: "What is your favorite color?".to_string(),
+                        choices: Vec::new(),
+                    }])],
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.delivered_system_notifications().is_empty());
+
+        cx.update(|_, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.apply(
+                    vec![crate::session::Note::Notice(
+                        ServerNotice::QuestionRequested {
+                            request: QuestionRequest {
+                                id: question_id.clone(),
+                                source: RequestSource::Agent {
+                                    agent: "harn".to_string(),
+                                    thread_id: "t-ask".to_string(),
+                                },
+                                prompt: "What is your favorite color?".to_string(),
+                                choices: Vec::new(),
+                            },
+                        },
+                    )],
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        let delivered = cx.delivered_system_notifications();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].title, "Question waiting");
+        assert_eq!(delivered[0].body, "harn: Fun questions");
+        assert!(!delivered[0].body.contains("favorite"));
+
+        let tag = delivered[0].tag.clone();
+        cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+            tag,
+            action_id: None,
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let desk = desk.read(cx);
+            assert_eq!(
+                desk.thread.pending_target.clone(),
+                Some(mancer_protocol::OpenTarget::from(other.clone()))
+            );
+            assert_eq!(desk.questions.len(), 1);
+            assert!(
+                desk.questions
+                    .values()
+                    .any(|request| request.id == question_id)
+            );
+            assert!(desk.answering.is_empty());
+        });
     }
 }

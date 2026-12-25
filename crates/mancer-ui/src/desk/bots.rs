@@ -3,11 +3,12 @@
 use crate::control::{button, icon_button};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use gpui::{AnyElement, Context, Div, MouseButton, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, Entity, MouseButton, SharedString, div, prelude::*, px};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::badge::Badge;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -15,7 +16,7 @@ use gpui_kit::component::{
 };
 use mancer_protocol::{
     BotId, BotPresence, BotSummary, BotVmMode, Decision, LiveViewOpened, OpenTarget,
-    PermissionRequest, RequestId, RequestSource, TurnSource,
+    PermissionRequest, QuestionRequest, RequestId, RequestSource, TurnSource,
 };
 
 use crate::session::safe_browser_url;
@@ -194,6 +195,41 @@ pub(super) fn approval_allows_always(request: &PermissionRequest) -> bool {
 /// Whether a permission request should render inline on the currently focused chat view.
 pub(super) fn approval_is_focused(
     request: &PermissionRequest,
+    target: Option<&TurnSource>,
+    pending: Option<&OpenTarget>,
+) -> bool {
+    match &request.source {
+        RequestSource::Mcp { .. } => true,
+        RequestSource::Agent { .. } | RequestSource::Chief { .. } => {
+            request.source.as_turn_source().as_ref() == target
+                || matches!(
+                    (&request.source, pending),
+                    (RequestSource::Chief { .. }, Some(OpenTarget::Chief { .. }))
+                )
+        }
+        RequestSource::Bot { bot_id, thread_id } => {
+            if let Some(TurnSource::Bot {
+                bot_id: active_bot,
+                thread_id: active_thread,
+            }) = target
+            {
+                return active_bot == bot_id
+                    && (active_thread == thread_id || active_thread.is_empty());
+            }
+            matches!(
+                pending,
+                Some(OpenTarget::Bot {
+                    bot_id: pending_bot,
+                    ..
+                }) if pending_bot == bot_id
+            )
+        }
+    }
+}
+
+/// Whether a text question should render inline on the currently focused chat view.
+pub(super) fn question_is_focused(
+    request: &QuestionRequest,
     target: Option<&TurnSource>,
     pending: Option<&OpenTarget>,
 ) -> bool {
@@ -825,10 +861,119 @@ pub(super) fn focused_approval_cards(
     stack
 }
 
-/// Clickable banners for waiting approvals or human takeovers on background targets.
+/// Inline question cards for the focused target.
+pub(super) fn focused_question_cards(
+    cx: &mut Context<Desk>,
+    requests: &[QuestionRequest],
+    answering: &HashSet<RequestId>,
+    question_input: &Entity<InputState>,
+    question_input_id: Option<&RequestId>,
+) -> Div {
+    let mut stack = v_flex().w_full().gap_2();
+    for request in requests {
+        let req_id = request.id.clone();
+        let busy = answering.contains(&req_id);
+        let key = req_id.as_str();
+        let prompt: SharedString = request.prompt.clone().into();
+        let submit_id = req_id.clone();
+        let cancel_id = req_id.clone();
+        let show_input = request.choices.is_empty() && question_input_id == Some(&req_id);
+        let choices = request.choices.clone();
+
+        let mut actions = h_flex().items_center().justify_end().gap_2();
+        if busy {
+            actions = actions.child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(Spinner::new().xsmall())
+                    .child("Sending..."),
+            );
+        } else {
+            actions = actions.child(
+                button(SharedString::from(format!("question-cancel-{key}")))
+                    .label("Cancel")
+                    .xsmall()
+                    .ghost()
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.cancel_question(cancel_id.clone());
+                        cx.notify();
+                    })),
+            );
+            if choices.is_empty() {
+                actions = actions.child(
+                    button(SharedString::from(format!("question-submit-{key}")))
+                        .label("Submit")
+                        .xsmall()
+                        .primary()
+                        .on_click(cx.listener(move |desk, _, _, cx| {
+                            desk.submit_question(submit_id.clone(), cx);
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+
+        let mut card = v_flex()
+            .w_full()
+            .gap_2()
+            .p_2()
+            .rounded(cx.theme().radius_lg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .child(
+                Alert::warning(SharedString::from(format!("question-alert-{key}")), prompt)
+                    .banner()
+                    .small(),
+            );
+        if show_input && !busy {
+            card = card.child(Input::new(question_input).small().w_full());
+        }
+        if !choices.is_empty() && !busy {
+            let mut rows = v_flex().w_full().gap_1();
+            let hover = cx.theme().list_hover;
+            for (index, choice) in choices.iter().enumerate() {
+                let choice_id = req_id.clone();
+                let value = choice.value.clone();
+                let label: SharedString = choice.label.clone().into();
+                rows = rows.child(
+                    div()
+                        .id(SharedString::from(format!("question-choice-{key}-{index}")))
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .cursor_pointer()
+                        .hover(move |row| row.bg(hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |desk, _, _, cx| {
+                                desk.choose_question(choice_id.clone(), value.clone());
+                                cx.notify();
+                            }),
+                        )
+                        .child(div().w_full().text_sm().child(label)),
+                );
+            }
+            card = card.child(rows);
+        }
+        card = card.child(actions);
+        stack = stack.child(card);
+    }
+    stack
+}
+
+/// Clickable banners for waiting approvals, questions, or human takeovers on background targets.
 pub(super) fn background_attention_banners(
     cx: &mut Context<Desk>,
     approvals: &[PermissionRequest],
+    questions: &[QuestionRequest],
     takeovers: &[TakeoverState],
     bots: &[BotSummary],
 ) -> Div {
@@ -964,6 +1109,57 @@ pub(super) fn background_attention_banners(
                 .child(
                     button("background-approval-review")
                         .label("Review")
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(move |desk, _, _, cx| {
+                            desk.open_target(review_target.clone(), None);
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
+
+    if let Some(first) = questions.first()
+        && let Some(turn_source) = first.source.as_turn_source()
+    {
+        let count = questions.len();
+        let who = source_label(&first.source, bots);
+        let text: SharedString = if count == 1 {
+            format!("Question waiting on {who}").into()
+        } else {
+            format!("{count} questions waiting — next on {who}").into()
+        };
+        let open_target = OpenTarget::from(turn_source);
+        let review_target = open_target.clone();
+        stack = stack.child(
+            h_flex()
+                .id("background-question-banner")
+                .w_full()
+                .items_center()
+                .gap_2()
+                .p_2()
+                .rounded(cx.theme().radius_lg)
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |desk, _, _, cx| {
+                        desk.open_target(open_target.clone(), None);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div().flex_1().min_w(px(0.)).child(
+                        Alert::warning("background-question-alert", text)
+                            .banner()
+                            .small(),
+                    ),
+                )
+                .child(
+                    button("background-question-review")
+                        .label("Answer")
                         .xsmall()
                         .ghost()
                         .on_click(cx.listener(move |desk, _, _, cx| {

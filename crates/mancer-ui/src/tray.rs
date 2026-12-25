@@ -1,23 +1,31 @@
 //! Waybar tray icon. Right-click lists threads that are working.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::BufReader;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Icon, ToolTip};
 use mancer_protocol::{
-    Client, PermissionRequest, SessionId, ThreadRow, TurnSource, default_socket_dir,
-    default_socket_path, prepare_socket_dir,
+    BotSummary, Client, PermissionRequest, ServerNotice, SessionId, ThreadRow, TurnSource,
+    default_socket_dir, default_socket_path, prepare_socket_dir,
+};
+
+use crate::notify::{
+    NoticeKind, SystemNotice, build_permission_notice, build_question_notice, build_thread_notice,
+    thread_title_from_rows,
 };
 
 const MAX_ROWS: usize = 12;
 const POLL: Duration = Duration::from_secs(1);
+const EVENT_WAIT: Duration = Duration::from_millis(200);
+const MAX_DRAINED_EVENTS: usize = 64;
 
 struct Snapshot {
     connected: bool,
@@ -219,48 +227,260 @@ pub(crate) fn run() {
             return;
         }
     };
-    let mut client = None;
-    let mut session = None;
+    let mut state = TrayState::new();
+    let window_lock = crate::instance::lock_path();
+    let mut next_poll = Instant::now();
     loop {
-        let snapshot = poll(&mut client, &mut session);
-        if handle.update(|tray| tray.snapshot = snapshot).is_none() {
-            return;
+        if Instant::now() >= next_poll || state.client.is_none() {
+            let snapshot = state.poll();
+            if handle.update(|tray| tray.snapshot = snapshot).is_none() {
+                return;
+            }
+            next_poll = Instant::now() + POLL;
+            if state.client.is_none() {
+                thread::sleep(POLL);
+                continue;
+            }
         }
-        thread::sleep(POLL);
-    }
-}
-
-fn poll(client: &mut Option<Client>, session: &mut Option<SessionId>) -> Snapshot {
-    if client.is_none() {
-        *client = Client::connect(&default_socket_path()).ok();
-        *session = None;
-    }
-    let Some(connected) = client.as_ref() else {
-        return Snapshot::down();
-    };
-    if session.is_none() {
-        match connected.session_start() {
-            Ok(started) => *session = Some(started.session_id),
+        let Some(connected) = state.client.as_ref() else {
+            continue;
+        };
+        let timeout = next_poll
+            .saturating_duration_since(Instant::now())
+            .min(EVENT_WAIT);
+        match connected.wait_event(timeout) {
+            Ok(Some(first)) => {
+                let mut notices = vec![first];
+                while notices.len() < MAX_DRAINED_EVENTS {
+                    match connected.wait_event(Duration::ZERO) {
+                        Ok(Some(more)) => notices.push(more),
+                        Ok(None) => break,
+                        Err(_) => {
+                            state.disconnect();
+                            let _ = handle.update(|tray| tray.snapshot = Snapshot::down());
+                            next_poll = Instant::now() + POLL;
+                            break;
+                        }
+                    }
+                }
+                let mut refresh = false;
+                for notice in notices {
+                    if matches!(
+                        notice,
+                        ServerNotice::PermissionRequested { .. }
+                            | ServerNotice::ApprovalResolved { .. }
+                            | ServerNotice::QuestionRequested { .. }
+                            | ServerNotice::QuestionResolved { .. }
+                            | ServerNotice::TakeoverRequested { .. }
+                            | ServerNotice::TurnEnded { .. }
+                    ) {
+                        refresh = true;
+                    }
+                    if let Some(sys_notice) = state.on_notice(notice) {
+                        post_if_window_closed_with(&window_lock, sys_notice, spawn_notification);
+                    }
+                }
+                if refresh && state.client.is_some() {
+                    next_poll = Instant::now();
+                }
+            }
+            Ok(None) => {}
             Err(_) => {
-                *client = None;
-                *session = None;
-                return Snapshot::down();
+                state.disconnect();
+                if handle
+                    .update(|tray| tray.snapshot = Snapshot::down())
+                    .is_none()
+                {
+                    return;
+                }
+                next_poll = Instant::now() + POLL;
+                thread::sleep(POLL);
             }
         }
     }
-    let Some(current) = session.as_ref() else {
-        return Snapshot::down();
-    };
-    let rows = match connected.threads(current) {
-        Ok(rows) => rows,
-        Err(_) => {
-            *client = None;
-            *session = None;
-            return Snapshot::down();
+}
+
+struct TrayState {
+    client: Option<Client>,
+    session: Option<SessionId>,
+    threads: Vec<ThreadRow>,
+    bots: Vec<BotSummary>,
+    failed_turns: HashSet<TurnSource>,
+}
+
+impl TrayState {
+    fn new() -> Self {
+        Self {
+            client: None,
+            session: None,
+            threads: Vec::new(),
+            bots: Vec::new(),
+            failed_turns: HashSet::new(),
         }
-    };
-    let approvals = connected.approvals(current).unwrap_or_default();
-    Snapshot::from_lists(&rows, &approvals)
+    }
+
+    fn disconnect(&mut self) {
+        self.client = None;
+        self.session = None;
+        self.failed_turns.clear();
+    }
+
+    fn poll(&mut self) -> Snapshot {
+        if self.client.is_none() {
+            self.client = Client::connect(&default_socket_path()).ok();
+            self.session = None;
+            self.failed_turns.clear();
+        }
+        let Some(connected) = self.client.as_ref() else {
+            return Snapshot::down();
+        };
+        if self.session.is_none() {
+            match connected.session_start() {
+                Ok(started) => self.session = Some(started.session_id),
+                Err(_) => {
+                    self.disconnect();
+                    return Snapshot::down();
+                }
+            }
+        }
+        let Some(current) = self.session.as_ref() else {
+            return Snapshot::down();
+        };
+        let rows = match connected.threads(current) {
+            Ok(rows) => rows,
+            Err(_) => {
+                self.disconnect();
+                return Snapshot::down();
+            }
+        };
+        self.threads = rows;
+        if let Ok(bots) = connected.bots(current) {
+            self.bots = bots;
+        }
+        let approvals = connected.approvals(current).unwrap_or_default();
+        Snapshot::from_lists(&self.threads, &approvals)
+    }
+
+    fn on_notice(&mut self, notice: ServerNotice) -> Option<SystemNotice> {
+        match notice {
+            ServerNotice::TurnStarted { source, .. }
+            | ServerNotice::Assistant { source, .. }
+            | ServerNotice::Thinking { source, .. }
+            | ServerNotice::Tool { source, .. } => {
+                self.failed_turns.remove(&source);
+                None
+            }
+            ServerNotice::BotChanged { bot } => {
+                if let Some(existing) = self
+                    .bots
+                    .iter_mut()
+                    .find(|item| item.config.id == bot.config.id)
+                {
+                    *existing = bot;
+                } else {
+                    self.bots.push(bot);
+                }
+                None
+            }
+            ServerNotice::PermissionRequested { request } => {
+                let title = request
+                    .source
+                    .as_turn_source()
+                    .as_ref()
+                    .and_then(|source| thread_title_from_rows(&self.threads, source));
+                Some(build_permission_notice(&request, title, &self.bots))
+            }
+            ServerNotice::QuestionRequested { request } => {
+                let title = request
+                    .source
+                    .as_turn_source()
+                    .as_ref()
+                    .and_then(|source| thread_title_from_rows(&self.threads, source));
+                Some(build_question_notice(&request, title, &self.bots))
+            }
+            ServerNotice::TakeoverRequested {
+                bot_id, thread_id, ..
+            } => {
+                let target = TurnSource::Bot {
+                    bot_id,
+                    thread_id: if thread_id.is_empty() {
+                        "main".to_string()
+                    } else {
+                        thread_id
+                    },
+                };
+                let title = thread_title_from_rows(&self.threads, &target);
+                Some(build_thread_notice(
+                    NoticeKind::Takeover,
+                    &target,
+                    title,
+                    &self.bots,
+                ))
+            }
+            ServerNotice::Error {
+                source: Some(source),
+                ..
+            } => {
+                self.failed_turns.insert(source.clone());
+                let title = thread_title_from_rows(&self.threads, &source);
+                Some(build_thread_notice(
+                    NoticeKind::Failed,
+                    &source,
+                    title,
+                    &self.bots,
+                ))
+            }
+            ServerNotice::TurnEnded { source } => {
+                if self.failed_turns.remove(&source) {
+                    return None;
+                }
+                let title = thread_title_from_rows(&self.threads, &source);
+                Some(build_thread_notice(
+                    NoticeKind::Finished,
+                    &source,
+                    title,
+                    &self.bots,
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn post_if_window_closed_with(
+    lock_path: &Path,
+    notice: SystemNotice,
+    poster: impl FnOnce(SystemNotice),
+) -> bool {
+    if !crate::instance::window_lock_is_free_at(lock_path) {
+        return false;
+    }
+    poster(notice);
+    true
+}
+
+fn spawn_notification(notice: SystemNotice) {
+    let mut builder = notify_rust::Notification::new();
+    builder
+        .appname("Mancer")
+        .summary(&notice.title)
+        .body(&notice.body)
+        .icon("mancer")
+        .action("default", "default");
+    let built = builder.finalize();
+    let result = thread::Builder::new()
+        .name("tray-notification".to_string())
+        .spawn(move || match built.show() {
+            Ok(handle) => handle.wait_for_action(|action| {
+                if action == "default" {
+                    open_window();
+                }
+            }),
+            Err(error) => eprintln!("mancer: failed to show tray notification: {error}"),
+        });
+    if let Err(error) = result {
+        eprintln!("mancer: failed to spawn tray notification thread: {error}");
+    }
 }
 
 fn hold_lock() -> Option<File> {
@@ -470,5 +690,150 @@ mod tests {
         let deleted = PathBuf::from(format!("{} (deleted)", bin.display()));
         assert_eq!(restored_bin(&deleted).as_deref(), Some(bin.as_path()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_skips_notification_while_window_lock_is_held() {
+        let dir = std::env::temp_dir().join(format!("mancer-tray-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("{error:?}"));
+        let lock_path = dir.join("window.lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        lock_file
+            .try_lock()
+            .unwrap_or_else(|error| panic!("{error:?}"));
+
+        let sample = SystemNotice {
+            id: "finished:agent:harn:t1".to_string(),
+            title: "Turn finished".to_string(),
+            body: "harn: Fix the tray".to_string(),
+            target: None,
+        };
+        let mut posted = Vec::new();
+        let sent = post_if_window_closed_with(&lock_path, sample.clone(), |notice| {
+            posted.push(notice);
+        });
+        assert!(!sent);
+        assert!(posted.is_empty());
+
+        drop(lock_file);
+        let sent = post_if_window_closed_with(&lock_path, sample.clone(), |notice| {
+            posted.push(notice);
+        });
+        assert!(sent);
+        assert_eq!(posted, vec![sample]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_suppresses_turn_ended_after_error_for_same_thread() {
+        let mut state = TrayState::new();
+        let source = TurnSource::Agent {
+            agent: "harn".to_string(),
+            thread_id: "t1".to_string(),
+        };
+        state.threads = vec![row("Fix the tray", true)];
+
+        let failed = state.on_notice(ServerNotice::Error {
+            source: Some(source.clone()),
+            message: "boom".to_string(),
+        });
+        assert_eq!(
+            failed.as_ref().map(|item| item.title.as_str()),
+            Some("Turn failed")
+        );
+        assert_eq!(
+            failed.as_ref().map(|item| item.body.as_str()),
+            Some("harn: Fix the tray")
+        );
+
+        let trailing_end = state.on_notice(ServerNotice::TurnEnded {
+            source: source.clone(),
+        });
+        assert!(trailing_end.is_none());
+
+        let next_end = state.on_notice(ServerNotice::TurnEnded { source });
+        assert_eq!(
+            next_end.as_ref().map(|item| item.title.as_str()),
+            Some("Turn finished")
+        );
+    }
+
+    #[test]
+    fn tray_builds_notices_for_approval_and_takeover() {
+        use mancer_protocol::{BotId, QuestionRequest, RequestId, RequestSource, ToolKind};
+
+        let mut state = TrayState::new();
+        state.threads = vec![row("Fix the tray", true)];
+
+        let approval = state.on_notice(ServerNotice::PermissionRequested {
+            request: PermissionRequest {
+                id: RequestId::new("req-1").unwrap_or_else(|error| panic!("{error:?}")),
+                source: RequestSource::Agent {
+                    agent: "harn".to_string(),
+                    thread_id: "t1".to_string(),
+                },
+                kind: ToolKind::Execute,
+                title: "Run cargo test".to_string(),
+                command: Some("cargo test".to_string()),
+                path: None,
+                project: None,
+                resource: None,
+                input: String::new(),
+                expires_unix: None,
+                requires_human: false,
+            },
+        });
+        assert_eq!(
+            approval.as_ref().map(|item| item.title.as_str()),
+            Some("Approval needed")
+        );
+
+        let question = state.on_notice(ServerNotice::QuestionRequested {
+            request: QuestionRequest {
+                id: RequestId::new("q-1").unwrap_or_else(|error| panic!("{error:?}")),
+                source: RequestSource::Agent {
+                    agent: "harn".to_string(),
+                    thread_id: "t1".to_string(),
+                },
+                prompt: "secret prompt".to_string(),
+                choices: Vec::new(),
+            },
+        });
+        assert_eq!(
+            question.as_ref().map(|item| item.title.as_str()),
+            Some("Question waiting")
+        );
+        assert_eq!(
+            question.as_ref().map(|item| item.body.as_str()),
+            Some("harn: Fix the tray")
+        );
+        assert_eq!(
+            approval.as_ref().map(|item| item.body.as_str()),
+            Some("harn: Fix the tray")
+        );
+
+        let bot_id = BotId::new("qa-bot").unwrap_or_else(|error| panic!("{error:?}"));
+        let takeover = state.on_notice(ServerNotice::TakeoverRequested {
+            bot_id,
+            thread_id: "main".to_string(),
+            reason: "Captcha".to_string(),
+            view_url: "https://example.test".to_string(),
+            ws_url: String::new(),
+        });
+        assert_eq!(
+            takeover.as_ref().map(|item| item.title.as_str()),
+            Some("Takeover needed")
+        );
+        assert_eq!(
+            takeover.as_ref().map(|item| item.body.as_str()),
+            Some("bot:qa-bot needs takeover")
+        );
     }
 }

@@ -209,6 +209,8 @@ pub(super) async fn run_desk_call(
                         source: TurnSource::Agent { agent, thread_id },
                         used: usage.used,
                         size: usage.size,
+                        prompt: usage.prompt,
+                        cached: usage.cached,
                     });
                 }
                 Ok(value)
@@ -882,6 +884,8 @@ fn map_harn_usage(usage: harn::runtime::ContextUsage) -> mancer_protocol::Contex
     mancer_protocol::ContextUsage {
         used: usage.used,
         size: usage.size,
+        prompt: usage.prompt,
+        cached: usage.cached,
     }
 }
 
@@ -1540,6 +1544,8 @@ mod tests {
                 usage: Some(mancer_protocol::ContextUsage {
                     used: 12_345,
                     size: 128_000,
+                    prompt: None,
+                    cached: None,
                 }),
             },
             lines,
@@ -1554,6 +1560,8 @@ mod tests {
             Some(mancer_protocol::ContextUsage {
                 used: 12_345,
                 size: 128_000,
+                prompt: None,
+                cached: None,
             })
         );
         assert_eq!(opened.lines.len(), 4);

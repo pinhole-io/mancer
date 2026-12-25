@@ -9,10 +9,11 @@ use gpui::{
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::message_scroller::MessageScroller;
-use mancer_protocol::{PermissionRequest, TurnSource};
+use mancer_protocol::{PermissionRequest, QuestionRequest, TurnSource};
 
 use super::bots::{
     approval_is_focused, background_attention_banners, bot_header_bar, focused_approval_cards,
+    focused_question_cards, question_is_focused,
 };
 use super::pane::{PanelState, agent_start, center_row, folder_label, input_panel, thread_column};
 use super::transcript::{has_conversation, render_transcript_row};
@@ -159,6 +160,19 @@ impl Desk {
                 background_approvals.push(request.clone());
             }
         }
+        let mut focused_questions: Vec<QuestionRequest> = Vec::new();
+        let mut background_questions: Vec<QuestionRequest> = Vec::new();
+        for request in self.questions.values() {
+            if question_is_focused(
+                request,
+                self.thread.target.as_ref(),
+                self.thread.pending_target.as_ref(),
+            ) {
+                focused_questions.push(request.clone());
+            } else {
+                background_questions.push(request.clone());
+            }
+        }
         let background_takeovers: Vec<TakeoverState> = if self.features.bots {
             self.takeovers
                 .values()
@@ -169,12 +183,16 @@ impl Desk {
             Vec::new()
         };
 
-        if !background_approvals.is_empty() || !background_takeovers.is_empty() {
+        if !background_approvals.is_empty()
+            || !background_questions.is_empty()
+            || !background_takeovers.is_empty()
+        {
             let bots_snap = self.bots.clone();
             main = main.child(center_row(thread_column().pb_2().child(
                 background_attention_banners(
                     cx,
                     &background_approvals,
+                    &background_questions,
                     &background_takeovers,
                     &bots_snap,
                 ),
@@ -186,6 +204,21 @@ impl Desk {
             let bots_snap = self.bots.clone();
             main = main.child(center_row(thread_column().pb_2().child(
                 focused_approval_cards(cx, &focused_approvals, &deciding_snap, &bots_snap),
+            )));
+        }
+
+        if !focused_questions.is_empty() {
+            let answering_snap = self.answering.clone();
+            let question_input = self.question_input.clone();
+            let question_input_id = self.question_input_id.clone();
+            main = main.child(center_row(thread_column().pb_2().child(
+                focused_question_cards(
+                    cx,
+                    &focused_questions,
+                    &answering_snap,
+                    &question_input,
+                    question_input_id.as_ref(),
+                ),
             )));
         }
 

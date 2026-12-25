@@ -734,6 +734,8 @@ mod tests {
             Some(mancer_protocol::ContextUsage {
                 used: 34_000,
                 size: 200_000,
+                prompt: None,
+                cached: None,
             })
         );
         let lines = lines_from(&updates);

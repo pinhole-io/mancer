@@ -1,7 +1,7 @@
 //! Spawns an ACP agent and drives one prompt at a time.
 //!
-//! The client advertises permission requests and plan updates. It does not
-//! advertise file or terminal capabilities.
+//! The client advertises permission requests, form elicitation, and plan updates.
+//! It does not advertise file or terminal capabilities.
 
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
@@ -13,18 +13,24 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AuthMethod, AuthenticateRequest, AvailableCommandInput, CancelNotification, ClientCapabilities,
-    ContentBlock, DeleteSessionRequest, FileSystemCapabilities, Implementation, InitializeRequest,
-    ListSessionsRequest, LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest,
-    PermissionOption, PermissionOptionKind, PlanCapabilities, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SystemPrompt, SystemPromptMode, TextContent, ToolCallContent,
-    ToolKind as AcpToolKind,
+    ContentBlock, CreateElicitationRequest, CreateElicitationResponse, DeleteSessionRequest,
+    ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities, ElicitationContentValue,
+    ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema,
+    FileSystemCapabilities, Implementation, InitializeRequest, ListSessionsRequest,
+    LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest, PermissionOption,
+    PermissionOptionKind, PlanCapabilities, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SystemPrompt,
+    SystemPromptMode, TextContent, ToolCallContent, ToolKind as AcpToolKind,
 };
 use agent_client_protocol::{
     AcpAgent, Client, ConnectTo, Protocol, on_receive_notification, on_receive_request,
 };
-use mancer_protocol::{Decision, FileChange, ToolKind};
+use mancer_protocol::{
+    Decision, FileChange, MAX_QUESTION_CHOICES, QuestionAnswer, QuestionChoice, ToolKind,
+    valid_question_answer, valid_question_choice_label, valid_question_choices,
+    valid_question_prompt,
+};
 use thiserror::Error;
 use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
 
@@ -45,7 +51,11 @@ It shows this thread, the thread list, services, automations, and reviews.
 A Porque block in the user message is a retrieved reference. It is not this thread.
 Do not assume the workspace, the files, or a prior answer from that block.
 The desk tools are `mancer_services`, `mancer_automations`, `mancer_sessions`, and `mancer_reviews`.
-Each tool takes an `action` and the fields in its description.";
+Each tool takes an `action` and the fields in its description.
+These tools stay on the coordinating agent. A child does not have them.
+Start, stop, restart, delete, status, and logs for a desk service use `mancer_services`.
+Start returns after the service is up or has failed. The run command must listen on ${port}.
+Delete stops the service and removes the record.";
 
 /// Desk instruction, then the agent's own system string when it is not empty.
 #[must_use]
@@ -66,21 +76,23 @@ pub struct McpCommand {
 
 /// One stdio server named `mancer`. A relative command is omitted.
 #[must_use]
-pub fn mancer_stdio(command: &Path, socket: &Path) -> Option<McpServer> {
-    if !command.is_absolute() {
+pub fn mancer_stdio(command: &Path, socket: &Path, folder: &Path) -> Option<McpServer> {
+    if !command.is_absolute() || !folder.is_absolute() {
         return None;
     }
     Some(McpServer::Stdio(
-        McpServerStdio::new("mancer", command.to_path_buf())
-            .args(vec![socket.display().to_string()]),
+        McpServerStdio::new("mancer", command.to_path_buf()).args(vec![
+            socket.display().to_string(),
+            folder.display().to_string(),
+        ]),
     ))
 }
 
-fn mcp_servers(mcp: Option<&McpCommand>) -> Vec<McpServer> {
+fn mcp_servers(mcp: Option<&McpCommand>, folder: &Path) -> Vec<McpServer> {
     let Some(mcp) = mcp else {
         return Vec::new();
     };
-    mancer_stdio(&mcp.command, &mcp.socket)
+    mancer_stdio(&mcp.command, &mcp.socket, folder)
         .into_iter()
         .collect()
 }
@@ -90,7 +102,7 @@ fn new_session_request(
     mcp: Option<&McpCommand>,
     system: Option<&str>,
 ) -> NewSessionRequest {
-    let request = NewSessionRequest::new(cwd.to_path_buf()).mcp_servers(mcp_servers(mcp));
+    let request = NewSessionRequest::new(cwd.to_path_buf()).mcp_servers(mcp_servers(mcp, cwd));
     match system_prompt(system) {
         Some(prompt) => request.system_prompt(prompt),
         None => request,
@@ -104,7 +116,7 @@ fn load_session_request(
     system: Option<&str>,
 ) -> LoadSessionRequest {
     let request = LoadSessionRequest::new(SessionId::new(id), cwd.to_path_buf())
-        .mcp_servers(mcp_servers(mcp));
+        .mcp_servers(mcp_servers(mcp, cwd));
     match system_prompt(system) {
         Some(prompt) => request.system_prompt(prompt),
         None => request,
@@ -142,6 +154,14 @@ pub struct PermissionAsk {
     pub allow_once_id: String,
     pub allow_always_id: String,
     pub deny_id: String,
+}
+
+/// One `ask_user` question from the agent. The turn waits until the user answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionAsk {
+    pub prompt: String,
+    /// Empty for a text question. Two or more entries for boolean or select.
+    pub choices: Vec<QuestionChoice>,
 }
 
 impl PermissionAsk {
@@ -237,8 +257,22 @@ impl AgentUpdate {
     }
 
     pub fn usage(used: u64, size: u64) -> Self {
+        Self::usage_with_cache(used, size, None, None)
+    }
+
+    pub fn usage_with_cache(
+        used: u64,
+        size: u64,
+        prompt: Option<u64>,
+        cached: Option<u64>,
+    ) -> Self {
         let mut update = Self::text(UpdateKind::Usage, String::new());
-        update.usage = Some(mancer_protocol::ContextUsage { used, size });
+        update.usage = Some(mancer_protocol::ContextUsage {
+            used,
+            size,
+            prompt,
+            cached,
+        });
         update
     }
 }
@@ -345,34 +379,38 @@ impl Drop for AgentHandle {
 }
 
 impl AgentHandle {
-    pub async fn launch<F>(
+    pub async fn launch<F, Q>(
         argv: Vec<String>,
         cwd: PathBuf,
         mcp: Option<McpCommand>,
         system: String,
         on_permission: F,
+        on_question: Q,
     ) -> Result<Self, AcpError>
     where
         F: Fn(PermissionAsk) -> Decision + Send + Sync + 'static,
+        Q: Fn(QuestionAsk) -> QuestionAnswer + Send + Sync + 'static,
     {
         if argv.is_empty() {
             return Err(AcpError::Message("the agent argv is empty".to_string()));
         }
         let agent =
             AcpAgent::from_args(argv).map_err(|error| AcpError::Message(error.to_string()))?;
-        Self::launch_transport(agent, cwd, mcp, system, on_permission).await
+        Self::launch_transport(agent, cwd, mcp, system, on_permission, on_question).await
     }
 
-    async fn launch_transport<T, F>(
+    async fn launch_transport<T, F, Q>(
         transport: T,
         cwd: PathBuf,
         mcp: Option<McpCommand>,
         system: String,
         on_permission: F,
+        on_question: Q,
     ) -> Result<Self, AcpError>
     where
         T: ConnectTo<Client> + 'static,
         F: Fn(PermissionAsk) -> Decision + Send + Sync + 'static,
+        Q: Fn(QuestionAsk) -> QuestionAnswer + Send + Sync + 'static,
     {
         let (jobs_tx, jobs_rx) = async_mpsc::channel::<Work>(32);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -396,6 +434,7 @@ impl AgentHandle {
                     commands: commands_task,
                 },
                 on_permission,
+                on_question,
                 jobs_rx,
                 Arc::clone(&ready_task),
             )
@@ -754,16 +793,18 @@ struct DriveSpec {
     commands: watch::Sender<Vec<desk::AcpCommand>>,
 }
 
-async fn drive<T, F>(
+async fn drive<T, F, Q>(
     transport: T,
     spec: DriveSpec,
     on_permission: F,
+    on_question: Q,
     mut jobs: async_mpsc::Receiver<Work>,
     ready: ReadySlot,
 ) -> Result<(), AcpError>
 where
     T: ConnectTo<Client> + 'static,
     F: Fn(PermissionAsk) -> Decision + Send + Sync + 'static,
+    Q: Fn(QuestionAsk) -> QuestionAnswer + Send + Sync + 'static,
 {
     let DriveSpec {
         cwd,
@@ -773,6 +814,7 @@ where
         commands,
     } = spec;
     let on_permission = Arc::new(on_permission);
+    let on_question = Arc::new(on_question);
     let ready_for_session = Arc::clone(&ready);
     let feed = Arc::new(Mutex::new(FeedBox {
         mode: Feed::Idle,
@@ -805,9 +847,26 @@ where
         .on_receive_request(
             {
                 let on_permission = Arc::clone(&on_permission);
+                let on_question = Arc::clone(&on_question);
                 async move |request: RequestPermissionRequest, responder, connection| {
                     let on_permission = Arc::clone(&on_permission);
-                    connection.spawn(answer_permission(request, responder, on_permission))
+                    let on_question = Arc::clone(&on_question);
+                    connection.spawn(answer_permission(
+                        request,
+                        responder,
+                        on_permission,
+                        on_question,
+                    ))
+                }
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let on_question = Arc::clone(&on_question);
+                async move |request: CreateElicitationRequest, responder, connection| {
+                    let on_question = Arc::clone(&on_question);
+                    connection.spawn(answer_question(request, responder, on_question))
                 }
             },
             on_receive_request!(),
@@ -818,7 +877,10 @@ where
                     ClientCapabilities::new()
                         .terminal(false)
                         .fs(FileSystemCapabilities::new())
-                        .plan(PlanCapabilities::new()),
+                        .plan(PlanCapabilities::new())
+                        .elicitation(
+                            ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()),
+                        ),
                 )
                 .client_info(Implementation::new("mancerd", env!("CARGO_PKG_VERSION")));
             let started = connection.send_request(init).block_task().await?;
@@ -1226,15 +1288,33 @@ async fn delete_thread(
     Ok(None)
 }
 
-async fn answer_permission<F, P>(
+async fn answer_permission<F, Q, P>(
     request: RequestPermissionRequest,
     responder: agent_client_protocol::Responder<RequestPermissionResponse, P>,
     on_permission: Arc<F>,
+    on_question: Arc<Q>,
 ) -> Result<(), agent_client_protocol::Error>
 where
     F: Fn(PermissionAsk) -> Decision + Send + Sync + 'static,
+    Q: Fn(QuestionAsk) -> QuestionAnswer + Send + Sync + 'static,
     P: Protocol,
 {
+    if let Some(ask) = choice_question_ask(&request) {
+        let choices = ask.choices.clone();
+        let answer = tokio::task::spawn_blocking(move || on_question(ask))
+            .await
+            .unwrap_or(QuestionAnswer::Cancel);
+        return match answer {
+            QuestionAnswer::Text(value) if choices.iter().any(|choice| choice.value == value) => {
+                responder.respond(RequestPermissionResponse::new(
+                    RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(value)),
+                ))
+            }
+            _ => responder.respond(RequestPermissionResponse::new(
+                RequestPermissionOutcome::Cancelled,
+            )),
+        };
+    }
     let ask = permission_ask(&request);
     let ask_for_cb = ask.clone();
     let decision = tokio::task::spawn_blocking(move || on_permission(ask_for_cb))
@@ -1252,6 +1332,101 @@ where
             )),
         ))
     }
+}
+
+async fn answer_question<Q, P>(
+    request: CreateElicitationRequest,
+    responder: agent_client_protocol::Responder<CreateElicitationResponse, P>,
+    on_question: Arc<Q>,
+) -> Result<(), agent_client_protocol::Error>
+where
+    Q: Fn(QuestionAsk) -> QuestionAnswer + Send + Sync + 'static,
+    P: Protocol,
+{
+    let Some(ask) = question_ask(&request) else {
+        return responder.respond(CreateElicitationResponse::new(ElicitationAction::Decline));
+    };
+    let answer = tokio::task::spawn_blocking(move || on_question(ask))
+        .await
+        .unwrap_or(QuestionAnswer::Cancel);
+    let action = match answer {
+        QuestionAnswer::Text(text) => {
+            let mut content = std::collections::BTreeMap::new();
+            content.insert("answer".to_string(), ElicitationContentValue::String(text));
+            ElicitationAction::Accept(ElicitationAcceptAction::new().content(content))
+        }
+        QuestionAnswer::Cancel => ElicitationAction::Cancel,
+    };
+    responder.respond(CreateElicitationResponse::new(action))
+}
+
+/// Harn asks for one required string field named `answer`.
+fn question_ask(request: &CreateElicitationRequest) -> Option<QuestionAsk> {
+    let ElicitationMode::Form(form) = &request.mode else {
+        return None;
+    };
+    if !valid_question_prompt(&request.message) {
+        return None;
+    }
+    let schema = &form.requested_schema;
+    if schema.properties.len() != 1 {
+        return None;
+    }
+    let Some(ElicitationPropertySchema::String(_)) = schema.properties.get("answer") else {
+        return None;
+    };
+    let required = schema.required.as_deref().unwrap_or(&[]);
+    if required != ["answer"] {
+        return None;
+    }
+    Some(QuestionAsk {
+        prompt: request.message.clone(),
+        choices: Vec::new(),
+    })
+}
+
+/// Harn maps boolean and select `ask_user` to a permission request.
+///
+/// Those requests offer two or more `AllowOnce` options and no reject option.
+/// A normal tool permission always includes a reject option.
+fn choice_question_ask(request: &RequestPermissionRequest) -> Option<QuestionAsk> {
+    let prompt = request.tool_call.fields.title.clone()?;
+    if !valid_question_prompt(&prompt) {
+        return None;
+    }
+    if request.options.len() < 2 || request.options.len() > MAX_QUESTION_CHOICES {
+        return None;
+    }
+    if request
+        .options
+        .iter()
+        .any(|option| option.kind != PermissionOptionKind::AllowOnce)
+    {
+        return None;
+    }
+    let mut choices = Vec::with_capacity(request.options.len());
+    for option in &request.options {
+        let value = option.option_id.0.to_string();
+        if !valid_question_answer(&value) {
+            return None;
+        }
+        let label = {
+            let name = option.name.trim();
+            if name.is_empty() {
+                value.clone()
+            } else {
+                name.to_string()
+            }
+        };
+        if !valid_question_choice_label(&label) {
+            return None;
+        }
+        choices.push(QuestionChoice { value, label });
+    }
+    if !valid_question_choices(&choices) {
+        return None;
+    }
+    Some(QuestionAsk { prompt, choices })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1760,12 +1935,28 @@ fn note_to_update(note: &SessionNotification) -> Option<AgentUpdate> {
         SessionUpdate::Plan(plan) => Some(plan_update(plan)),
         SessionUpdate::PlanUpdate(update) => plan_operation(update),
         SessionUpdate::PlanRemoved(removed) => removed_plan(removed),
-        SessionUpdate::UsageUpdate(usage) => {
-            (usage.size > 0).then(|| AgentUpdate::usage(usage.used, usage.size))
-        }
+        SessionUpdate::UsageUpdate(usage) => (usage.size > 0).then(|| {
+            let (prompt, cached) = cache_from_usage_meta(usage.meta.as_ref());
+            AgentUpdate::usage_with_cache(usage.used, usage.size, prompt, cached)
+        }),
         SessionUpdate::AvailableCommandsUpdate(_) => None,
         _ => None,
     }
+}
+
+/// Last-call cache counts from Harn ACP `_meta.harn`.
+fn cache_from_usage_meta(
+    meta: Option<&agent_client_protocol::v1::schema::Meta>,
+) -> (Option<u64>, Option<u64>) {
+    let Some(harn) = meta
+        .and_then(|meta| meta.get("harn"))
+        .and_then(|value| value.as_object())
+    else {
+        return (None, None);
+    };
+    let prompt = harn.get("promptTokens").and_then(serde_json::Value::as_u64);
+    let cached = harn.get("cachedTokens").and_then(serde_json::Value::as_u64);
+    (prompt, cached)
 }
 
 /// The full command list from one `available_commands_update`. Other notes return `None`.
@@ -1837,23 +2028,24 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        AcpError, AgentHandle, McpCommand, commands_from, compose_system, load_session_request,
-        lock, mancer_stdio, new_session_request, note_to_update, offers_cursor_login,
-        offers_system_prompt, permission_ask, supports_delete, system_prompt, unsupported_method,
+        AcpError, AgentHandle, McpCommand, choice_question_ask, commands_from, compose_system,
+        load_session_request, lock, mancer_stdio, new_session_request, note_to_update,
+        offers_cursor_login, offers_system_prompt, permission_ask, question_ask, supports_delete,
+        system_prompt, unsupported_method,
     };
     use agent_client_protocol::v1::schema::{
         AgentCapabilities, AuthMethod, AuthMethodAgent, AvailableCommand, AvailableCommandInput,
-        AvailableCommandsUpdate, CancelNotification, ContentBlock, InitializeRequest,
-        InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse, PermissionOption,
-        PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PlanMarkdown,
-        PlanRemoved, PlanUpdate, PlanUpdateContent, PromptRequest, PromptResponse,
-        RequestPermissionOutcome, RequestPermissionRequest, SessionCapabilities,
+        AvailableCommandsUpdate, CancelNotification, ContentBlock, CreateElicitationRequest,
+        InitializeRequest, InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse,
+        PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority,
+        PlanEntryStatus, PlanMarkdown, PlanRemoved, PlanUpdate, PlanUpdateContent, PromptRequest,
+        PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionCapabilities,
         SessionDeleteCapabilities, SessionId, SessionNotification, SessionUpdate, StopReason,
         TextContent, ToolCall, ToolCallContent, ToolCallUpdate, ToolCallUpdateFields,
         UnstructuredCommandInput,
     };
     use agent_client_protocol::{Agent, on_receive_notification, on_receive_request};
-    use mancer_protocol::Decision;
+    use mancer_protocol::{Decision, QuestionAnswer};
     use tokio::sync::Notify;
 
     #[test]
@@ -2186,7 +2378,14 @@ mod tests {
                 .mcp_servers
                 .is_empty()
         );
-        assert!(mancer_stdio(std::path::Path::new("mancer-mcp"), &mcp.socket).is_none());
+        assert!(
+            mancer_stdio(
+                std::path::Path::new("mancer-mcp"),
+                &mcp.socket,
+                std::path::Path::new("/work")
+            )
+            .is_none()
+        );
         Ok(())
     }
 
@@ -2200,7 +2399,10 @@ mod tests {
         assert_eq!(stdio.command, PathBuf::from(command));
         assert_eq!(
             stdio.args,
-            vec!["/run/user/1000/mancer/mancerd.sock".to_string()]
+            vec![
+                "/run/user/1000/mancer/mancerd.sock".to_string(),
+                "/work".to_string()
+            ]
         );
         Ok(())
     }
@@ -2212,6 +2414,13 @@ mod tests {
         assert!(text.contains("retrieved reference"));
         assert!(text.contains("`mancer_services`"));
         assert!(text.contains("`mancer_reviews`"));
+        assert!(text.contains("These tools stay on the coordinating agent."));
+        assert!(text.contains("A child does not have them."));
+        assert!(text.contains(
+            "Start, stop, restart, delete, status, and logs for a desk service use `mancer_services`."
+        ));
+        assert!(text.contains("The run command must listen on ${port}."));
+        assert!(text.contains("Delete stops the service and removes the record."));
         assert!(text.contains("Prefer small diffs."));
         assert!(!compose_system("  ").contains("Prefer small diffs."));
         let Some(prompt) = system_prompt(Some(&text)) else {
@@ -2298,6 +2507,66 @@ mod tests {
             fallback_ask.select_option(Decision::AllowAlways),
             "opt-once"
         );
+        assert!(choice_question_ask(&full).is_none());
+        assert!(choice_question_ask(&once_only).is_none());
+    }
+
+    #[test]
+    fn a_select_permission_becomes_a_choice_question() {
+        let call = ToolCallUpdate::new(
+            "call-2",
+            ToolCallUpdateFields::new().title("Which plan action adds a task?"),
+        );
+        let request = RequestPermissionRequest::new(
+            "s-1",
+            call,
+            vec![
+                PermissionOption::new(
+                    "add_task",
+                    "Create a new task in the plan",
+                    PermissionOptionKind::AllowOnce,
+                ),
+                PermissionOption::new(
+                    "update",
+                    "Overwrite the whole plan",
+                    PermissionOptionKind::AllowOnce,
+                ),
+            ],
+        );
+        let Some(ask) = choice_question_ask(&request) else {
+            panic!("choice question");
+        };
+        assert_eq!(ask.prompt, "Which plan action adds a task?");
+        assert_eq!(ask.choices.len(), 2);
+        assert_eq!(ask.choices[0].value, "add_task");
+        assert_eq!(ask.choices[0].label, "Create a new task in the plan");
+    }
+
+    #[test]
+    fn a_text_question_keeps_the_prompt() {
+        use agent_client_protocol::v1::schema::{
+            ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
+        };
+        let request = CreateElicitationRequest::new(
+            ElicitationFormMode::new(
+                ElicitationSessionScope::new("s-1"),
+                ElicitationSchema::new().string("answer", true),
+            ),
+            "What is your favorite color?",
+        );
+        let Some(ask) = question_ask(&request) else {
+            panic!("text form");
+        };
+        assert_eq!(ask.prompt, "What is your favorite color?");
+
+        let other = CreateElicitationRequest::new(
+            ElicitationFormMode::new(
+                ElicitationSessionScope::new("s-1"),
+                ElicitationSchema::new().boolean("ok", true),
+            ),
+            "Continue?",
+        );
+        assert!(question_ask(&other).is_none());
     }
 
     #[tokio::test]
@@ -2392,6 +2661,7 @@ mod tests {
             None,
             String::new(),
             |_ask| Decision::AllowAlways,
+            |_ask| QuestionAnswer::Cancel,
         )
         .await?;
 
@@ -2421,6 +2691,30 @@ mod tests {
         let mapped = note_to_update(&note);
         assert_eq!(mapped, Some(crate::AgentUpdate::usage(68_000, 200_000)));
         assert_eq!(crate::UpdateKind::Usage.as_str(), "usage");
+
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "harn".to_string(),
+            serde_json::json!({
+                "promptTokens": 16_950,
+                "cachedTokens": 15_104,
+            }),
+        );
+        let cached = SessionNotification::new(
+            "s",
+            SessionUpdate::UsageUpdate(
+                agent_client_protocol::v1::schema::UsageUpdate::new(16_950, 1_000_000).meta(meta),
+            ),
+        );
+        assert_eq!(
+            note_to_update(&cached),
+            Some(crate::AgentUpdate::usage_with_cache(
+                16_950,
+                1_000_000,
+                Some(16_950),
+                Some(15_104),
+            ))
+        );
 
         let empty = SessionNotification::new(
             "s",

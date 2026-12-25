@@ -129,6 +129,7 @@ impl Desk {
             ComboboxState::new(SearchableVec::new(Vec::new()), vec![], window, cx).searchable(true)
         });
         let model_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
+        let question_input = cx.new(|cx| InputState::new(window, cx).placeholder("Your answer"));
         let openai_key = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -242,7 +243,13 @@ impl Desk {
             thinking_open: HashSet::new(),
             approvals: BTreeMap::new(),
             deciding: HashSet::new(),
+            questions: BTreeMap::new(),
+            answering: HashSet::new(),
+            question_input,
+            question_input_id: None,
             runs: HashMap::new(),
+            turn_outcomes: HashMap::new(),
+            window_active: window.is_window_active(),
             opening: false,
             phase: 0,
             section: if std::env::var_os("MANCER_STYLEGUIDE").is_some() {
@@ -271,6 +278,8 @@ impl Desk {
             setup_focus: cx.focus_handle(),
             lightbox_image: None,
             lightbox_focus: cx.focus_handle(),
+            link_choice: None,
+            link_choice_focus: cx.focus_handle(),
             setup_checked: crate::prefs::current().setup_done,
             setup_saving: false,
             setup_advance_agents: false,
@@ -306,6 +315,47 @@ impl Desk {
         if self.lightbox_image.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Ask where to open a clicked `http` or `https` link.
+    pub(super) fn offer_link_choice(
+        &mut self,
+        url: String,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(clean) = crate::session::safe_browser_url(&url) else {
+            return;
+        };
+        self.link_choice = Some(super::LinkChoice {
+            url: clean,
+            position,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_link_choice(&mut self, cx: &mut Context<Self>) {
+        if self.link_choice.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Open the pending link in the built-in browser tab.
+    pub(super) fn open_link_in_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(choice) = self.link_choice.take() else {
+            return;
+        };
+        cx.emit(super::DeskEvent::OpenPreview(choice.url));
+        cx.notify();
+    }
+
+    /// Open the pending link in the user default browser.
+    pub(super) fn open_link_in_default_browser(&mut self, cx: &mut Context<Self>) {
+        let Some(choice) = self.link_choice.take() else {
+            return;
+        };
+        cx.open_url(&choice.url);
+        cx.notify();
     }
 
     pub(super) fn sync_ui_states(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -376,6 +426,29 @@ impl Desk {
             self.fill_drafts(&roster, window, cx);
         }
         self.sync_bot_builder_states(window, cx);
+        self.sync_question_input(window, cx);
+    }
+
+    fn sync_question_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self
+            .questions
+            .values()
+            .find(|request| {
+                request.choices.is_empty()
+                    && super::bots::question_is_focused(
+                        request,
+                        self.thread.target.as_ref(),
+                        self.thread.pending_target.as_ref(),
+                    )
+            })
+            .map(|request| request.id.clone());
+        if self.question_input_id == next {
+            return;
+        }
+        self.question_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.question_input_id = next;
     }
 
     pub(super) fn has_approval_for(&self, target: &TurnSource) -> bool {
@@ -634,6 +707,7 @@ impl Desk {
     }
 
     fn start_run(&mut self, target: &TurnSource) {
+        self.turn_outcomes.remove(target);
         if self.runs.len() < MAX_CONCURRENT_RUNS || self.runs.contains_key(target) {
             self.runs.insert(
                 target.clone(),
@@ -709,6 +783,8 @@ impl Desk {
             return;
         };
         if self.runs.contains_key(&target) || self.bot_has_untracked_active_presence(&target) {
+            self.turn_outcomes
+                .insert(target.clone(), TurnOutcome::Cancelled);
             self.link.cancel(target);
         }
     }
@@ -1436,6 +1512,53 @@ impl Desk {
             return;
         }
         self.link.decide(request_id, decision);
+    }
+
+    pub(super) fn submit_question(&mut self, request_id: RequestId, cx: &mut Context<Self>) {
+        if !self
+            .questions
+            .contains_key(&QuestionKey(request_id.clone()))
+        {
+            return;
+        }
+        let text = self.question_input.read(cx).value().trim().to_string();
+        if !mancer_protocol::valid_question_answer(&text) {
+            self.push_note("Enter an answer with no control characters.");
+            return;
+        }
+        if !self.answering.insert(request_id.clone()) {
+            return;
+        }
+        self.link
+            .answer(request_id, mancer_protocol::QuestionAnswer::Text(text));
+    }
+
+    pub(super) fn choose_question(&mut self, request_id: RequestId, value: String) {
+        let Some(request) = self.questions.get(&QuestionKey(request_id.clone())) else {
+            return;
+        };
+        if !request.choices.iter().any(|choice| choice.value == value) {
+            return;
+        }
+        if !self.answering.insert(request_id.clone()) {
+            return;
+        }
+        self.link
+            .answer(request_id, mancer_protocol::QuestionAnswer::Text(value));
+    }
+
+    pub(super) fn cancel_question(&mut self, request_id: RequestId) {
+        if !self
+            .questions
+            .contains_key(&QuestionKey(request_id.clone()))
+        {
+            return;
+        }
+        if !self.answering.insert(request_id.clone()) {
+            return;
+        }
+        self.link
+            .answer(request_id, mancer_protocol::QuestionAnswer::Cancel);
     }
 
     pub(super) fn show_service(&mut self, id: String) {

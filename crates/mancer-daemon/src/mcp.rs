@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 use mancer_acp::PermissionAsk;
 use mancer_lua::{Outcome, Runtime};
-use mancer_protocol::{Decision, ToolKind, chmod_socket, prepare_socket_dir, replace_socket};
+use mancer_protocol::{
+    Decision, MAX_FRAME_BYTES, ToolKind, chmod_socket, parse_mcp_folder_line, prepare_socket_dir,
+    replace_socket,
+};
 use serde_json::{Map, Value};
 use superglue::mcp::{ToolDef, ToolServer};
 use tokio::runtime::Handle;
@@ -47,8 +50,19 @@ const TOOLS: &[CatalogTool] = &[
     CatalogTool {
         name: "services",
         description: "Run one service action. status lists services. logs needs id. \
-start needs name, project, and run. stop, restart, and persist need id.",
-        actions: &["status", "logs", "start", "stop", "restart", "persist"],
+start needs name, project, and run. A relative project is the thread folder. \
+run is one program and its arguments. The desk replaces each ${port} with the assigned port before start. \
+Do not write $PORT. The desk sets the PORT environment variable, and the command text cannot contain $. \
+The process must listen on that port. \
+start waits until the service is running, unhealthy, failed, or stopped, then returns that state. \
+listening is true when that port accepts a connection. \
+stop, restart, persist, and delete need id. restart waits the same way and returns the state. \
+persist writes the service to automations/agent/<name>.lua so the desk starts it again after a restart. \
+The file keeps name, project, run, env, health, depends_on, restart, and on_crash. \
+delete stops the service and removes the record, then returns the remaining list.",
+        actions: &[
+            "status", "logs", "start", "stop", "restart", "persist", "delete",
+        ],
         fields: &[
             ToolField {
                 name: "id",
@@ -71,7 +85,10 @@ start needs name, project, and run. stop, restart, and persist need id.",
     CatalogTool {
         name: "automations",
         description: "Run one job action. save needs name, kind, when, prompt, project, agent, and reason. \
-save may set worktree and target. remove needs name and agent. pause and resume take no other fields. \
+kind is schedule or event. For schedule, when is the schedule text. For event, when is the event name. \
+agent is the owner name written on the job file. remove needs that same name and agent. \
+target is the agent that runs the prompt: mine, chief, an agent name, or bot:<id>. Omit target to use agent. \
+worktree true runs the prompt in a worktree. pause and resume take no other fields. \
 pause stops every job and delegated prompt. resume starts them again.",
         actions: &["save", "remove", "pause", "resume"],
         fields: &[
@@ -370,7 +387,6 @@ async fn accept_mcp(
     handle: Handle,
     parts: McpParts,
 ) {
-    let server = build_server(&parts, handle);
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -380,15 +396,105 @@ async fn accept_mcp(
                 let Ok((stream, _)) = accepted else {
                     break;
                 };
-                let server = server.clone();
+                let parts = parts.clone();
+                let handle = handle.clone();
                 tasks.spawn(async move {
-                    let (read, write) = tokio::io::split(stream);
-                    let _ = server.serve_rw(read, write).await;
+                    let _ = serve_mcp(stream, parts, handle).await;
                 });
             }
         }
     }
     tasks.abort_all();
+}
+
+async fn serve_mcp(
+    stream: tokio::net::UnixStream,
+    mut parts: McpParts,
+    handle: Handle,
+) -> Result<(), String> {
+    let (read, write) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(read);
+    let line = read_first_line(&mut reader).await?;
+    let replay = if line.trim_start().starts_with('{') {
+        line.into_bytes()
+    } else if let Some(folder) = parse_mcp_folder_line(&line) {
+        let folder = std::fs::canonicalize(&folder)
+            .map_err(|_| "the thread folder does not exist".to_string())?;
+        if !folder.is_dir() {
+            return Err("the thread folder is not a directory".to_string());
+        }
+        parts.project = folder;
+        Vec::new()
+    } else {
+        return Err("the MCP connection folder is invalid".to_string());
+    };
+    let server = build_server(&parts, handle);
+    server
+        .serve_rw(
+            Prefixed {
+                head: replay,
+                pos: 0,
+                inner: reader,
+            },
+            write,
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn read_first_line<R>(reader: &mut R) -> Result<String, String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    let mut line = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await.map_err(|error| error.to_string())?;
+        if buf.is_empty() {
+            return Err("the MCP connection closed".to_string());
+        }
+        if let Some(end) = buf.iter().position(|byte| *byte == b'\n') {
+            line.extend_from_slice(&buf[..=end]);
+            reader.consume(end + 1);
+            break;
+        }
+        line.extend_from_slice(buf);
+        let taken = buf.len();
+        reader.consume(taken);
+        if line.len() > MAX_FRAME_BYTES {
+            return Err("the MCP connection line is too long".to_string());
+        }
+    }
+    if line.len() > MAX_FRAME_BYTES {
+        return Err("the MCP connection line is too long".to_string());
+    }
+    String::from_utf8(line).map_err(|_| "the MCP connection line is not text".to_string())
+}
+
+struct Prefixed<R> {
+    head: Vec<u8>,
+    pos: usize,
+    inner: R,
+}
+
+impl<R> tokio::io::AsyncRead for Prefixed<R>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.pos < self.head.len() {
+            let start = self.pos;
+            let n = (self.head.len() - start).min(buf.remaining());
+            buf.put_slice(&self.head[start..start + n]);
+            self.pos += n;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
 }
 
 fn build_server(parts: &McpParts, handle: Handle) -> ToolServer {
@@ -423,7 +529,11 @@ fn schema(tool: &CatalogTool) -> Map<String, Value> {
             FieldKind::Text => "string",
             FieldKind::Bool => "boolean",
         };
-        properties.insert(field.name.to_string(), serde_json::json!({ "type": kind }));
+        let mut property = serde_json::json!({ "type": kind });
+        if let Some(description) = field_description(tool.name, field.name) {
+            property["description"] = Value::String(description.to_string());
+        }
+        properties.insert(field.name.to_string(), property);
     }
     let mut map = Map::new();
     map.insert("type".to_string(), Value::String("object".to_string()));
@@ -436,6 +546,33 @@ fn schema(tool: &CatalogTool) -> Map<String, Value> {
     map
 }
 
+fn field_description(tool: &str, field: &str) -> Option<&'static str> {
+    match (tool, field) {
+        ("services", "id") => Some(
+            "Service id from status, for example local/api. Required for logs, stop, restart, persist, and delete.",
+        ),
+        ("services", "name") => Some("Service name for start."),
+        ("services", "project") => {
+            Some("Directory the command runs in. A relative path is the thread folder.")
+        }
+        ("services", "run") => Some(
+            "Program and arguments for start. Write ${port} where the process must bind. The desk replaces ${port} with the assigned port. Do not write $PORT.",
+        ),
+        ("automations", "agent") => {
+            Some("Owner name written on the job file. remove must pass this same agent.")
+        }
+        ("automations", "target") => Some(
+            "Agent that runs the prompt: mine, chief, an agent name, or bot:<id>. Omit this to use agent.",
+        ),
+        ("automations", "kind") => Some("schedule or event."),
+        ("automations", "when") => {
+            Some("Schedule text when kind is schedule. Event name when kind is event.")
+        }
+        ("automations", "worktree") => Some("True runs the prompt in a worktree."),
+        _ => None,
+    }
+}
+
 async fn dispatch_async(parts: &McpParts, name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "services" => service_action(parts, args).await,
@@ -444,6 +581,28 @@ async fn dispatch_async(parts: &McpParts, name: &str, args: &Value) -> Result<Va
         "reviews" => review_action(parts, args).await,
         _ => Err(format!("unknown tool {name}")),
     }
+}
+
+/// Resolve a service project against the thread folder.
+///
+/// A relative path uses `base`. An absolute path stays absolute. The result is
+/// canonical, so a later spawn does not depend on the daemon working directory.
+fn service_project(base: &Path, project: &str) -> Result<PathBuf, String> {
+    if project.is_empty() || project.len() > 512 || project.contains('\0') {
+        return Err("invalid project".to_string());
+    }
+    let raw = PathBuf::from(project);
+    let joined = if raw.is_absolute() {
+        raw
+    } else {
+        base.join(raw)
+    };
+    let real = std::fs::canonicalize(&joined)
+        .map_err(|_| "the project directory does not exist".to_string())?;
+    if !real.is_dir() {
+        return Err("the project path is not a directory".to_string());
+    }
+    Ok(real)
 }
 
 async fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String> {
@@ -457,7 +616,7 @@ async fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String>
             let service = text(args, "name")?;
             let project = text(args, "project")?;
             let run = text(args, "run")?;
-            let project_path = PathBuf::from(&project);
+            let project_path = service_project(&parts.project, &project)?;
             shell_not_denied(&parts.lua, &project_path, &run)?;
             require_named(
                 parts.sessions.as_ref(),
@@ -473,10 +632,20 @@ async fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String>
                 ServiceOp::Start {
                     session_id: "mcp".to_string(),
                     name: service.clone(),
-                    project,
+                    project: project_path.display().to_string(),
                     run,
                 },
             );
+            let result = match result {
+                Ok(started) => {
+                    let id = started
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "start returned no service id".to_string())?;
+                    settled_service(parts, id).await
+                }
+                Err(error) => Err(error),
+            };
             wrote(parts, "services.start", &service, result)
         }
         "stop" => {
@@ -508,12 +677,12 @@ async fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String>
                 &[],
             )
             .await?;
-            wrote(
-                parts,
-                "services.restart",
-                &id,
-                services::run(&parts.services, &parts.lua, ServiceOp::Restart(id.clone())),
-            )
+            let result =
+                match services::run(&parts.services, &parts.lua, ServiceOp::Restart(id.clone())) {
+                    Ok(_) => settled_service(parts, &id).await,
+                    Err(error) => Err(error),
+                };
+            wrote(parts, "services.restart", &id, result)
         }
         "persist" => {
             let id = text(args, "id")?;
@@ -531,6 +700,24 @@ async fn service_action(parts: &McpParts, args: &Value) -> Result<Value, String>
                 "services.persist",
                 &id,
                 services::run(&parts.services, &parts.lua, ServiceOp::Persist(id.clone())),
+            )
+        }
+        "delete" => {
+            let id = text(args, "id")?;
+            require_allow(
+                parts.sessions.as_ref(),
+                &parts.lua,
+                &parts.project,
+                ToolKind::Execute,
+                Some("services.delete"),
+                &[],
+            )
+            .await?;
+            wrote(
+                parts,
+                "services.delete",
+                &id,
+                services::run(&parts.services, &parts.lua, ServiceOp::Delete(id.clone())),
             )
         }
         other => Err(format!("unknown action {other}")),
@@ -674,6 +861,91 @@ fn noted(parts: &McpParts, tool: &str, result: Result<Value, String>) -> Result<
     result
 }
 
+/// How long start waits for a service to leave starting or backing off.
+const START_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+const START_LOG_BYTES: usize = 2_000;
+
+/// Wait until the service leaves starting, then report the state and the port.
+async fn settled_service(parts: &McpParts, id: &str) -> Result<Value, String> {
+    let deadline = tokio::time::Instant::now() + START_WAIT;
+    let mut status = service_row(parts, id)?;
+    let mut listening;
+    loop {
+        while matches!(
+            status.state,
+            mancer_services::State::Starting | mancer_services::State::BackingOff
+        ) && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            status = service_row(parts, id)?;
+        }
+        listening = port_listening(status.port).await;
+        if status.state != mancer_services::State::Running || listening {
+            break;
+        }
+        let listen_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut left_running = false;
+        while !listening
+            && status.state == mancer_services::State::Running
+            && tokio::time::Instant::now() < listen_deadline
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            status = service_row(parts, id)?;
+            listening = port_listening(status.port).await;
+            left_running = status.state != mancer_services::State::Running;
+        }
+        if !left_running || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+    }
+    status = service_row(parts, id)?;
+    listening = port_listening(status.port).await;
+    let logs = parts
+        .services
+        .supervisor
+        .logs(id)
+        .map_err(|error| error.to_string())?;
+    let mut row = services::status_value(&status);
+    let Some(object) = row.as_object_mut() else {
+        return Err("service status was not an object".to_string());
+    };
+    object.insert("listening".to_string(), Value::Bool(listening));
+    if status.state != mancer_services::State::Running || !listening {
+        object.insert("logs".to_string(), Value::String(tail_logs(&logs)));
+    }
+    Ok(row)
+}
+
+fn service_row(parts: &McpParts, id: &str) -> Result<mancer_services::Status, String> {
+    parts
+        .services
+        .supervisor
+        .list()
+        .into_iter()
+        .find(|status| status.id == id)
+        .ok_or_else(|| "unknown service".to_string())
+}
+
+async fn port_listening(port: u16) -> bool {
+    let connect = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), connect).await,
+        Ok(Ok(_))
+    )
+}
+
+fn tail_logs(logs: &str) -> String {
+    if logs.len() <= START_LOG_BYTES {
+        return logs.to_string();
+    }
+    let mut start = logs.len() - START_LOG_BYTES;
+    while start < logs.len() && !logs.is_char_boundary(start) {
+        start += 1;
+    }
+    logs[start..].to_string()
+}
+
 fn wrote(
     parts: &McpParts,
     tool: &str,
@@ -799,6 +1071,11 @@ mod tests {
 
     type TestResult = Result<(), String>;
 
+    fn service_start_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
     fn build_rt() -> Result<tokio::runtime::Runtime, String> {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -831,6 +1108,34 @@ mod tests {
             .ok_or_else(|| "missing sessions".to_string())?;
         let map = schema(sessions);
         assert_eq!(map["properties"]["worktree"]["type"], "boolean");
+        let services = TOOLS
+            .iter()
+            .find(|tool| tool.name == "services")
+            .ok_or_else(|| "missing services".to_string())?;
+        let map = schema(services);
+        let run = map["properties"]["run"]["description"]
+            .as_str()
+            .ok_or_else(|| "missing run description".to_string())?;
+        assert!(run.contains("${port}"));
+        assert!(services.description.contains("Do not write $PORT."));
+        assert!(
+            services
+                .description
+                .contains("automations/agent/<name>.lua")
+        );
+        let automations = TOOLS
+            .iter()
+            .find(|tool| tool.name == "automations")
+            .ok_or_else(|| "missing automations".to_string())?;
+        let map = schema(automations);
+        let agent = map["properties"]["agent"]["description"]
+            .as_str()
+            .ok_or_else(|| "missing agent description".to_string())?;
+        let target = map["properties"]["target"]["description"]
+            .as_str()
+            .ok_or_else(|| "missing target description".to_string())?;
+        assert!(agent.contains("Owner name"));
+        assert!(target.contains("mine, chief"));
         Ok(())
     }
 
@@ -903,6 +1208,14 @@ mod tests {
                 .is_err()
             );
             assert!(
+                service_action(
+                    &parts,
+                    &serde_json::json!({ "action": "delete", "id": "svc" })
+                )
+                .await
+                .is_err()
+            );
+            assert!(
                 automation_action(&parts, &serde_json::json!({ "action": "pause" }))
                     .await
                     .is_err()
@@ -926,7 +1239,7 @@ mod tests {
                 .is_err()
             );
         });
-        assert_eq!(desk.asks.load(Ordering::SeqCst), 4);
+        assert_eq!(desk.asks.load(Ordering::SeqCst), 5);
         assert_eq!(
             desk.shown
                 .lock()
@@ -1042,6 +1355,393 @@ mod tests {
         assert!(tool_ok(&left), "{left}");
         assert!(tool_ok(&right), "{right}");
         Ok(())
+    }
+
+    #[test]
+    fn a_relative_project_starts_in_the_thread_folder() -> TestResult {
+        let _guard = service_start_lock();
+        let rt = build_rt()?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("mancer-mcp-folder-{}-{stamp}", std::process::id()));
+        let thread = dir.join("thread");
+        let daemon = dir.join("daemon");
+        std::fs::create_dir_all(&thread).map_err(|err| err.to_string())?;
+        std::fs::create_dir_all(&daemon).map_err(|err| err.to_string())?;
+        std::fs::write(thread.join("marker"), b"here").map_err(|err| err.to_string())?;
+        let script = thread.join("hold");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nif [ -f marker ]; then echo started; fi\nsleep 30\n",
+        )
+        .map_err(|err| err.to_string())?;
+        let mut permissions = std::fs::metadata(&script)
+            .map_err(|err| err.to_string())?
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
+        std::fs::set_permissions(&script, permissions).map_err(|err| err.to_string())?;
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).map_err(|err| err.to_string())?;
+        std::fs::write(
+            config.join("config.lua"),
+            "mancer.permissions({\n  rules = {\n    { kind = \"execute\", decide = \"allow\" },\n  },\n  fallback = \"deny\",\n})\n",
+        )
+        .map_err(|err| err.to_string())?;
+        let lua = mancer_lua::Runtime::open(Some(config), Arc::new(InMemoryStore::default()))
+            .map_err(|err| err.to_string())?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let services = rt.block_on(async { ServiceHost::new(Supervisor::attach(), None) });
+        let socket = dir.join("mcp.sock");
+        let cancel = CancellationToken::new();
+        let desk = Arc::new(Prompt::deny());
+        desk.allow.store(true, Ordering::SeqCst);
+        let handle = start(
+            socket.clone(),
+            cancel.clone(),
+            rt.handle(),
+            McpParts {
+                jobs,
+                services: services.clone(),
+                lua: Arc::new(lua),
+                sessions: desk,
+                project: daemon,
+            },
+        )
+        .map_err(|err| err.to_string())?;
+        let thread = std::fs::canonicalize(&thread).map_err(|err| err.to_string())?;
+        let script = std::fs::canonicalize(&script).map_err(|err| err.to_string())?;
+        let started = call_start(&socket, &thread, &script);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut logs = String::new();
+        let mut state = String::from("missing");
+        while Instant::now() < deadline {
+            logs = services
+                .supervisor
+                .logs("local/folder-job")
+                .unwrap_or_default();
+            state = services
+                .supervisor
+                .list()
+                .into_iter()
+                .find(|status| status.id == "local/folder-job")
+                .map(|status| status.state.as_str().to_string())
+                .unwrap_or_else(|| "missing".to_string());
+            if state == "running" && logs.contains("started") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let _ = services.supervisor.stop("local/folder-job");
+        rt.block_on(services.supervisor.shutdown());
+        cancel.cancel();
+        let _ = rt.block_on(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+        let reply = started?;
+        if !reply.contains("folder-job") {
+            return Err(reply);
+        }
+        if state != "running" || !logs.contains("started") {
+            return Err(format!("state {state}, logs {logs}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn start_returns_the_state_after_the_service_is_up() -> TestResult {
+        let _guard = service_start_lock();
+        let rt = build_rt()?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("mancer-mcp-ready-{}-{stamp}", std::process::id()));
+        let thread = dir.join("thread");
+        std::fs::create_dir_all(&thread).map_err(|err| err.to_string())?;
+        let script = thread.join("hold");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").map_err(|err| err.to_string())?;
+        let mut permissions = std::fs::metadata(&script)
+            .map_err(|err| err.to_string())?
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
+        std::fs::set_permissions(&script, permissions).map_err(|err| err.to_string())?;
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).map_err(|err| err.to_string())?;
+        std::fs::write(
+            config.join("config.lua"),
+            "mancer.permissions({\n  rules = {\n    { kind = \"execute\", decide = \"allow\" },\n  },\n  fallback = \"deny\",\n})\n",
+        )
+        .map_err(|err| err.to_string())?;
+        let lua = mancer_lua::Runtime::open(Some(config), Arc::new(InMemoryStore::default()))
+            .map_err(|err| err.to_string())?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let services = rt.block_on(async { ServiceHost::new(Supervisor::attach(), None) });
+        let socket = dir.join("mcp.sock");
+        let cancel = CancellationToken::new();
+        let desk = Arc::new(Prompt::deny());
+        desk.allow.store(true, Ordering::SeqCst);
+        let handle = start(
+            socket.clone(),
+            cancel.clone(),
+            rt.handle(),
+            McpParts {
+                jobs,
+                services: services.clone(),
+                lua: Arc::new(lua),
+                sessions: desk,
+                project: thread.clone(),
+            },
+        )
+        .map_err(|err| err.to_string())?;
+        let thread = std::fs::canonicalize(&thread).map_err(|err| err.to_string())?;
+        let script = std::fs::canonicalize(&script).map_err(|err| err.to_string())?;
+        let started = call_start(&socket, &thread, &script);
+        let _ = services.supervisor.stop("local/folder-job");
+        rt.block_on(services.supervisor.shutdown());
+        cancel.cancel();
+        let _ = rt.block_on(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+        let reply = started?;
+        let body = start_body(&reply)?;
+        let state = body
+            .get("state")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("start reply had no state: {reply}"))?;
+        if state != "running" {
+            return Err(format!("start returned {state}: {reply}"));
+        }
+        if body.get("listening").and_then(Value::as_bool).is_none() {
+            return Err(format!("start did not report listening: {reply}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delete_removes_the_service_record() -> TestResult {
+        let _guard = service_start_lock();
+        let rt = build_rt()?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("mancer-mcp-delete-{}-{stamp}", std::process::id()));
+        let thread = dir.join("thread");
+        std::fs::create_dir_all(&thread).map_err(|err| err.to_string())?;
+        let script = thread.join("hold");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").map_err(|err| err.to_string())?;
+        let mut permissions = std::fs::metadata(&script)
+            .map_err(|err| err.to_string())?
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
+        std::fs::set_permissions(&script, permissions).map_err(|err| err.to_string())?;
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).map_err(|err| err.to_string())?;
+        std::fs::write(
+            config.join("config.lua"),
+            "mancer.permissions({\n  rules = {\n    { kind = \"execute\", decide = \"allow\" },\n  },\n  fallback = \"deny\",\n})\n",
+        )
+        .map_err(|err| err.to_string())?;
+        let lua = mancer_lua::Runtime::open(Some(config), Arc::new(InMemoryStore::default()))
+            .map_err(|err| err.to_string())?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let services = rt.block_on(async { ServiceHost::new(Supervisor::attach(), None) });
+        let socket = dir.join("mcp.sock");
+        let cancel = CancellationToken::new();
+        let desk = Arc::new(Prompt::deny());
+        desk.allow.store(true, Ordering::SeqCst);
+        let handle = start(
+            socket.clone(),
+            cancel.clone(),
+            rt.handle(),
+            McpParts {
+                jobs,
+                services: services.clone(),
+                lua: Arc::new(lua),
+                sessions: desk,
+                project: thread.clone(),
+            },
+        )
+        .map_err(|err| err.to_string())?;
+        let thread = std::fs::canonicalize(&thread).map_err(|err| err.to_string())?;
+        let script = std::fs::canonicalize(&script).map_err(|err| err.to_string())?;
+        let started = call_start(&socket, &thread, &script);
+        let deleted = started.as_ref().ok().map(|_| {
+            call_service(
+                &socket,
+                &thread,
+                r#"{"action":"delete","id":"local/folder-job"}"#,
+            )
+        });
+        let listed = call_service(&socket, &thread, r#"{"action":"status"}"#);
+        let kept = services
+            .supervisor
+            .list()
+            .iter()
+            .any(|status| status.id == "local/folder-job");
+        rt.block_on(services.supervisor.shutdown());
+        cancel.cancel();
+        let _ = rt.block_on(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+        let start_reply = started?;
+        let start = start_body(&start_reply)?;
+        if start.get("state").and_then(Value::as_str) != Some("running") {
+            return Err(format!("start was not running: {start_reply}"));
+        }
+        let delete_reply = deleted.ok_or_else(|| "delete was not called".to_string())??;
+        let deleted = start_body(&delete_reply)?;
+        let empty = deleted
+            .get("services")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| rows.is_empty());
+        if !empty {
+            return Err(format!("delete left a record: {delete_reply}"));
+        }
+        let status_reply = listed?;
+        let status = start_body(&status_reply)?;
+        let gone = status
+            .get("services")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| rows.is_empty());
+        if !gone || kept {
+            return Err(format!("status still lists the service: {status_reply}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn start_reports_listening_when_the_command_binds_the_assigned_port() -> TestResult {
+        let _guard = service_start_lock();
+        let rt = build_rt()?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("mancer-mcp-listen-{}-{stamp}", std::process::id()));
+        let thread = dir.join("thread");
+        std::fs::create_dir_all(&thread).map_err(|err| err.to_string())?;
+        let script = thread.join("listen");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\npython3 -c 'import os,socket,time\ns=socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind((\"127.0.0.1\", int(os.environ[\"PORT\"])))\ns.listen()\ntime.sleep(30)'\n",
+        )
+        .map_err(|err| err.to_string())?;
+        let mut permissions = std::fs::metadata(&script)
+            .map_err(|err| err.to_string())?
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
+        std::fs::set_permissions(&script, permissions).map_err(|err| err.to_string())?;
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).map_err(|err| err.to_string())?;
+        std::fs::write(
+            config.join("config.lua"),
+            "mancer.permissions({\n  rules = {\n    { kind = \"execute\", decide = \"allow\" },\n  },\n  fallback = \"deny\",\n})\n",
+        )
+        .map_err(|err| err.to_string())?;
+        let lua = mancer_lua::Runtime::open(Some(config), Arc::new(InMemoryStore::default()))
+            .map_err(|err| err.to_string())?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let services = rt.block_on(async { ServiceHost::new(Supervisor::attach(), None) });
+        let socket = dir.join("mcp.sock");
+        let cancel = CancellationToken::new();
+        let desk = Arc::new(Prompt::deny());
+        desk.allow.store(true, Ordering::SeqCst);
+        let handle = start(
+            socket.clone(),
+            cancel.clone(),
+            rt.handle(),
+            McpParts {
+                jobs,
+                services: services.clone(),
+                lua: Arc::new(lua),
+                sessions: desk,
+                project: thread.clone(),
+            },
+        )
+        .map_err(|err| err.to_string())?;
+        let thread = std::fs::canonicalize(&thread).map_err(|err| err.to_string())?;
+        let script = std::fs::canonicalize(&script).map_err(|err| err.to_string())?;
+        let started = call_start(&socket, &thread, &script);
+        let _ = services.supervisor.stop("local/folder-job");
+        rt.block_on(services.supervisor.shutdown());
+        cancel.cancel();
+        let _ = rt.block_on(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+        let reply = started?;
+        let body = start_body(&reply)?;
+        if body.get("state").and_then(Value::as_str) != Some("running") {
+            return Err(format!("start was not running: {reply}"));
+        }
+        if body.get("listening") != Some(&Value::Bool(true)) {
+            return Err(format!("start did not report the open port: {reply}"));
+        }
+        Ok(())
+    }
+
+    fn start_body(reply: &str) -> Result<Value, String> {
+        let value: Value = serde_json::from_str(reply).map_err(|err| err.to_string())?;
+        let text = value
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("start reply had no text: {reply}"))?;
+        serde_json::from_str(text).map_err(|err| err.to_string())
+    }
+
+    fn call_start(
+        path: &std::path::Path,
+        folder: &std::path::Path,
+        run: &std::path::Path,
+    ) -> Result<String, String> {
+        let mut stream = UnixStream::connect(path).map_err(|err| err.to_string())?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(12)))
+            .map_err(|err| err.to_string())?;
+        write_line(&mut stream, &format!("MANCER-FOLDER {}", folder.display()))?;
+        write_line(
+            &mut stream,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"experimental":null,"extensions":null,"roots":null,"sampling":null,"elicitation":null,"tasks":null},"clientInfo":{"name":"test","version":"0","title":null,"description":null,"icons":null,"websiteUrl":null}}}"#,
+        )?;
+        let _init = read_line(&stream)?;
+        write_line(
+            &mut stream,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        )?;
+        let call = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"services","arguments":{{"action":"start","name":"folder-job","project":".","run":"{}"}},"task":null}}}}"#,
+            run.display()
+        );
+        write_line(&mut stream, &call)?;
+        read_line(&stream)
+    }
+
+    fn call_service(
+        path: &std::path::Path,
+        folder: &std::path::Path,
+        arguments: &str,
+    ) -> Result<String, String> {
+        let mut stream = UnixStream::connect(path).map_err(|err| err.to_string())?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(12)))
+            .map_err(|err| err.to_string())?;
+        write_line(&mut stream, &format!("MANCER-FOLDER {}", folder.display()))?;
+        write_line(
+            &mut stream,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"experimental":null,"extensions":null,"roots":null,"sampling":null,"elicitation":null,"tasks":null},"clientInfo":{"name":"test","version":"0","title":null,"description":null,"icons":null,"websiteUrl":null}}}"#,
+        )?;
+        let _init = read_line(&stream)?;
+        write_line(
+            &mut stream,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        )?;
+        let call = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"services","arguments":{arguments},"task":null}}}}"#
+        );
+        write_line(&mut stream, &call)?;
+        read_line(&stream)
     }
 
     #[test]

@@ -193,6 +193,19 @@ impl BrowserPanel {
         self.open_url(&url, window, cx);
     }
 
+    /// Load `url` in this tab. Ignore a value that is not a clean http or https URL.
+    pub(super) fn navigate(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(clean) = safe_browser_url(url) else {
+            return;
+        };
+        self.open_url(&clean, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_url(&self) -> &str {
+        &self.current_url
+    }
+
     fn open_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.rejected = None;
         self.history_open = false;

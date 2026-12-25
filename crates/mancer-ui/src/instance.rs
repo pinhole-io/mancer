@@ -84,8 +84,27 @@ fn socket_path() -> PathBuf {
     default_socket_dir().join("window.sock")
 }
 
-fn lock_path() -> PathBuf {
+pub(crate) fn lock_path() -> PathBuf {
     default_socket_dir().join("window.lock")
+}
+
+/// Returns true when no window process holds the lock at `path`.
+///
+/// Releases the lock immediately if acquired so the window can claim it at any time.
+pub(crate) fn window_lock_is_free_at(path: &Path) -> bool {
+    let file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            drop(file);
+            true
+        }
+        Err(std::fs::TryLockError::WouldBlock) => false,
+        Err(_) => false,
+    }
 }
 
 fn hold_lock() -> Option<File> {

@@ -34,12 +34,12 @@ use gpui_kit::component::time_field::{TimeFieldEvent, TimeFieldState};
 use gpui_kit::component::tree::TreeEvent;
 use gpui_kit::{
     App, AppContext as _, Bounds, Entity, EventEmitter, FocusHandle, Focusable as _, KeyBinding,
-    SharedString, TitlebarOptions, WindowBounds, WindowOptions, actions, px, size,
+    Pixels, Point, SharedString, TitlebarOptions, WindowBounds, WindowOptions, actions, px, size,
 };
 use mancer_protocol::{
     AgentConfig, AskMode, BotId, BotSummary, ContextUsage, FeatureFlags, JobRun, JobStatus,
-    LiveViewOpened, OpenTarget, PermissionRequest, PlanStep, RequestId, ReviewRow, ServiceStatus,
-    SlashCommand, ThreadRow, TurnSource, default_socket_path,
+    LiveViewOpened, OpenTarget, PermissionRequest, PlanStep, QuestionRequest, RequestId, ReviewRow,
+    ServiceStatus, SlashCommand, ThreadRow, TurnSource, default_socket_path,
 };
 
 use crate::mention::Mention;
@@ -116,6 +116,21 @@ impl Ord for ApprovalKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct QuestionKey(RequestId);
+
+impl PartialOrd for QuestionKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for QuestionKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.as_str().cmp(other.0.as_str())
+    }
+}
+
 struct ActiveRun {
     title: String,
     lines: Vec<Entry>,
@@ -141,6 +156,13 @@ struct SeenThread {
     thinking: String,
     folder: Option<String>,
     lines: Vec<Entry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnOutcome {
+    Done,
+    Failed,
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,9 +274,12 @@ pub(super) enum DeskEvent {
     ShowChat,
     /// Show `path` as a tab in the center, next to the thread and settings.
     OpenFile(String),
+    /// Open `url` in the built-in browser tab.
+    OpenPreview(String),
     CloseDialog,
     NotifySuccess(SharedString),
     NotifyError(SharedString),
+    SystemNotice(crate::notify::SystemNotice),
 }
 
 actions!(
@@ -339,6 +364,13 @@ pub(super) struct ThreadPlan {
     pub steps: Vec<PlanStep>,
 }
 
+/// A clicked `http` or `https` link, waiting for preview or the default browser.
+#[derive(Clone, Debug)]
+pub(super) struct LinkChoice {
+    pub(super) url: String,
+    pub(super) position: Point<Pixels>,
+}
+
 pub(super) struct Desk {
     composer: Entity<TextareaState>,
     search: Entity<InputState>,
@@ -417,7 +449,13 @@ pub(super) struct Desk {
     thinking_open: HashSet<usize>,
     approvals: BTreeMap<ApprovalKey, PermissionRequest>,
     deciding: HashSet<RequestId>,
+    questions: BTreeMap<QuestionKey, QuestionRequest>,
+    answering: HashSet<RequestId>,
+    question_input: Entity<InputState>,
+    question_input_id: Option<RequestId>,
     runs: HashMap<TurnSource, ActiveRun>,
+    turn_outcomes: HashMap<TurnSource, TurnOutcome>,
+    window_active: bool,
     opening: bool,
     phase: u8,
     section: Section,
@@ -440,6 +478,9 @@ pub(super) struct Desk {
     /// Full-window image preview target when the user clicks an image in a reply.
     lightbox_image: Option<String>,
     lightbox_focus: FocusHandle,
+    /// Choice card shown after the user clicks a link in a reply or plan.
+    link_choice: Option<LinkChoice>,
+    link_choice_focus: FocusHandle,
     setup_checked: bool,
     setup_saving: bool,
     setup_advance_agents: bool,
@@ -495,6 +536,7 @@ pub(crate) fn launch() {
         Err(error) => eprintln!("mancer: image http client disabled: {error}"),
     }
     app.run(|cx: &mut App| {
+        cx.set_app_identity("mancer", "Mancer");
         gpui_kit::init(cx);
         crate::theme::apply_mancer_theme(cx);
         dock::register_all_panels(cx);
@@ -545,6 +587,11 @@ pub(crate) fn launch() {
         let _ = root_window.update(cx, |_, window, cx| {
             bind_suggestion_keys(&desk, cx);
             desk.update(cx, |desk, cx| {
+                desk.window_active = window.is_window_active();
+                cx.observe_window_activation(window, |desk, window, _cx| {
+                    desk.window_active = window.is_window_active();
+                })
+                .detach();
                 let focus = desk.composer.focus_handle(cx);
                 focus.focus(window, cx);
 
@@ -708,7 +755,9 @@ pub(crate) fn launch() {
                     if focus {
                         raise_open_window(cx);
                     }
+                    let window_active = root_window.is_active(cx).unwrap_or(false);
                     weak_desk.update(cx, |desk, cx| {
+                        desk.window_active = window_active;
                         let fresh = !batch.is_empty();
                         if fresh {
                             desk.apply(batch, cx);
@@ -752,6 +801,10 @@ fn bind_suggestion_keys(desk: &Entity<Desk>, cx: &mut App) {
         let key = event.keystroke.key.as_str();
         if key == "escape" {
             let closed = desk.update(cx, |desk, cx| {
+                if desk.link_choice.is_some() {
+                    desk.close_link_choice(cx);
+                    return true;
+                }
                 if !desk.surface_open {
                     return false;
                 }

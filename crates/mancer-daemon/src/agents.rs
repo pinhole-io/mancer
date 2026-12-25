@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 use harn::runtime::Session;
-use mancer_acp::{AgentHandle, McpCommand, PermissionAsk};
+use mancer_acp::{AgentHandle, McpCommand, PermissionAsk, QuestionAsk};
 use mancer_lua::AgentSpec;
-use mancer_protocol::{Decision, LineRole, TranscriptLine, agent_name_from_program, cap};
+use mancer_protocol::{
+    Decision, LineRole, QuestionAnswer, TranscriptLine, agent_name_from_program, cap,
+};
 use serde_json::{Value, json};
 
 pub(crate) use crate::thread_index::StoredThread;
@@ -33,6 +35,8 @@ impl Brain {
 }
 
 pub(crate) type Decide = Arc<dyn Fn(&str, &str, &Path, PermissionAsk) -> Decision + Send + Sync>;
+pub(crate) type AskText =
+    Arc<dyn Fn(&str, &str, &Path, QuestionAsk) -> QuestionAnswer + Send + Sync>;
 
 const MAX_LIVE_THREADS: usize = 16;
 
@@ -152,6 +156,7 @@ pub(crate) struct Roster {
     config_dir: Option<PathBuf>,
     project: PathBuf,
     decide: Decide,
+    ask: AskText,
     boot: Arc<Boot>,
     mcp: Option<McpCommand>,
     index: ThreadIndex,
@@ -207,6 +212,7 @@ impl Roster {
         config_dir: Option<PathBuf>,
         project: PathBuf,
         decide: Decide,
+        ask: AskText,
         mcp: Option<McpCommand>,
     ) -> Self {
         Self {
@@ -217,6 +223,7 @@ impl Roster {
             config_dir: config_dir.clone(),
             project,
             decide,
+            ask,
             boot: Boot::pending(),
             mcp,
             index: ThreadIndex::open(config_dir.as_deref()),
@@ -530,6 +537,7 @@ pub(crate) async fn attach(
                 entry.spec.clone(),
                 roster.project.clone(),
                 Arc::clone(&roster.decide),
+                Arc::clone(&roster.ask),
                 roster.mcp.clone(),
             );
             (live, stored, launch_args)
@@ -540,19 +548,19 @@ pub(crate) async fn attach(
         let Some(stored) = stored else {
             return Err("that thread is not running".to_string());
         };
-        let (spec, project, decide, mcp) = launch_args;
+        let (spec, project, decide, ask, mcp) = launch_args;
         let saved_folder = if stored.folder.is_empty() {
             project.clone()
         } else {
             PathBuf::from(&stored.folder)
         };
-        let brain = launch(&spec, &project, &saved_folder, &decide, mcp).await?;
+        let brain = launch(&spec, &project, &saved_folder, &decide, &ask, mcp).await?;
         return Ok(Attach::Restore {
             brain: Arc::new(brain),
             stored,
         });
     }
-    let (spec, project, decide, mcp) = {
+    let (spec, project, decide, ask, mcp) = {
         let roster = lock(roster);
         let entry = roster
             .entries
@@ -569,10 +577,11 @@ pub(crate) async fn attach(
             entry.spec.clone(),
             roster.project.clone(),
             Arc::clone(&roster.decide),
+            Arc::clone(&roster.ask),
             roster.mcp.clone(),
         )
     };
-    let brain = launch(&spec, &project, folder, &decide, mcp).await?;
+    let brain = launch(&spec, &project, folder, &decide, &ask, mcp).await?;
     Ok(Attach::Fresh {
         brain: Arc::new(brain),
     })
@@ -1670,6 +1679,7 @@ async fn launch(
     project: &Path,
     folder: &Path,
     decide: &Decide,
+    ask: &AskText,
     mcp: Option<McpCommand>,
 ) -> Result<Brain, String> {
     if spec.argv.is_empty() {
@@ -1700,18 +1710,35 @@ async fn launch(
     }
     let argv = launch_command(&argv, env_file.as_deref());
     let decide = Arc::clone(decide);
+    let ask = Arc::clone(ask);
     let agent_name = spec.name.clone();
+    let question_agent = agent_name.clone();
     let folder_cb = folder.to_path_buf();
+    let question_folder = folder_cb.clone();
     let thread_slot = Arc::new(Mutex::new(String::new()));
     let thread_cb = Arc::clone(&thread_slot);
+    let question_thread = Arc::clone(&thread_slot);
     let system = mancer_acp::compose_system(&spec.system);
-    let handle = AgentHandle::launch(argv, project.to_path_buf(), mcp, system, move |ask| {
-        let thread_id = thread_cb
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
-        decide(&agent_name, &thread_id, &folder_cb, ask)
-    })
+    let handle = AgentHandle::launch(
+        argv,
+        project.to_path_buf(),
+        mcp,
+        system,
+        move |permission| {
+            let thread_id = thread_cb
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+            decide(&agent_name, &thread_id, &folder_cb, permission)
+        },
+        move |question| {
+            let thread_id = question_thread
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone();
+            ask(&question_agent, &thread_id, &question_folder, question)
+        },
+    )
     .await
     .map_err(|error| cap(&error.to_string()))?;
     Ok(Brain::Acp {
@@ -1981,8 +2008,15 @@ mod tests {
     #[test]
     fn a_saved_agent_is_ready_before_any_thread_starts() {
         let decide: Decide = Arc::new(|_, _, _, _| Decision::Deny);
-        let mut roster =
-            Roster::pending(Vec::new(), false, None, PathBuf::from("/tmp"), decide, None);
+        let mut roster = Roster::pending(
+            Vec::new(),
+            false,
+            None,
+            PathBuf::from("/tmp"),
+            decide,
+            Arc::new(|_, _, _, _| QuestionAnswer::Cancel),
+            None,
+        );
         roster.applying = false;
         roster.entries.push(record(spec("harn", &[])));
         roster
@@ -2136,6 +2170,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
             dir.path().to_path_buf(),
             decide,
+            Arc::new(|_, _, _, _| QuestionAnswer::Cancel),
             None,
         );
         let rows = roster.saved_rows();
@@ -2192,6 +2227,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
             dir.path().to_path_buf(),
             decide,
+            Arc::new(|_, _, _, _| QuestionAnswer::Cancel),
             None,
         );
         assert_eq!(

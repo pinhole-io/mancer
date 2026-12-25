@@ -241,13 +241,17 @@ pub(super) fn input_panel(
             row.child(render_context_meter(meter, cx))
         });
 
-    // Keep controls on one line at normal widths and wrap cleanly onto a right-aligned second row
-    // when the pane narrows, so chips never paint over the context meter.
+    // Keep controls on one line at normal widths. The right cluster takes the
+    // leftover space so Cancel can replace Send without wrapping the row.
+    // Wrap onto a right-aligned second row only when the pane is too narrow.
     // Do not clip this row. The model menu opens above it.
     let mut right_tools = h_flex()
         .id("composer-right-tools")
         .debug_selector(|| "composer-right-tools".to_string())
         .ml_auto()
+        .flex_grow_1()
+        .flex_shrink_1()
+        .flex_basis(px(0.))
         .min_w(px(0.))
         .max_w_full()
         .items_center()
@@ -279,7 +283,8 @@ pub(super) fn input_panel(
     right_tools = right_tools
         .child(
             div()
-                .flex_shrink_0()
+                .flex_shrink_1()
+                .min_w(px(72.))
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|desk, _, _, _| {
@@ -371,6 +376,8 @@ pub(super) fn input_panel(
     }
 
     let toolbar = div()
+        .id("composer-toolbar")
+        .debug_selector(|| "composer-toolbar".to_string())
         .w_full()
         .min_w(px(0.))
         .px_2()
@@ -516,6 +523,8 @@ pub(super) fn input_panel(
         cx.theme().border
     };
     let card = div()
+        .id("composer-card")
+        .debug_selector(|| "composer-card".to_string())
         .w_full()
         .min_w(px(0.))
         .rounded(cx.theme().radius_lg)
@@ -614,7 +623,10 @@ pub(super) fn chip_trigger(
         .debug_selector(move || id.to_string())
         .h(px(24.))
         .px_2()
-        .flex_shrink_0()
+        .when(id == "model-chip", |chip| {
+            chip.flex_shrink_1().min_w(px(0.))
+        })
+        .when(id != "model-chip", |chip| chip.flex_shrink_0())
         .rounded(cx.theme().radius)
         .bg(bg)
         .hover(|s| s.bg(cx.theme().secondary_hover))
@@ -628,7 +640,9 @@ pub(super) fn chip_trigger(
         .child(
             div()
                 .when(id == "model-chip", |label| {
-                    label.debug_selector(|| "model-chip-label".to_string())
+                    label
+                        .debug_selector(|| "model-chip-label".to_string())
+                        .flex_shrink_1()
                 })
                 .max_w(px(label_max))
                 .min_w(px(0.))
@@ -844,13 +858,17 @@ fn context_meter_display(usage: ContextUsage) -> Option<ContextMeterDisplay> {
         ContextLevel::Normal
     };
     let label = format!("{percent}% · {} left", format_tokens_compact(remaining)).into();
-    let tooltip = format!(
+    let mut tooltip = format!(
         "Context: {} / {} tokens ({percent}% full, {} left)",
         format_tokens_exact(usage.used),
         format_tokens_exact(usage.size),
         format_tokens_exact(remaining),
-    )
-    .into();
+    );
+    if let Some(cache) = cache_hit_line(usage) {
+        tooltip.push_str(". ");
+        tooltip.push_str(&cache);
+    }
+    let tooltip = tooltip.into();
     Some(ContextMeterDisplay {
         percent,
         fill_ratio,
@@ -898,6 +916,23 @@ fn render_context_meter(meter: ContextMeterDisplay, cx: &App) -> impl IntoElemen
                 .whitespace_nowrap()
                 .child(meter.label),
         )
+}
+
+/// Last-call cache hit rate. Absent when the agent did not report both counts.
+fn cache_hit_line(usage: ContextUsage) -> Option<String> {
+    let prompt = usage.prompt?;
+    let cached = usage.cached?;
+    if prompt == 0 {
+        return None;
+    }
+    let capped = cached.min(prompt);
+    let rounded = (u128::from(capped) * 100 + u128::from(prompt) / 2) / u128::from(prompt);
+    let percent = u8::try_from(rounded.min(100)).unwrap_or(100);
+    Some(format!(
+        "Cache hit: {percent}% ({} / {} prompt tokens)",
+        format_tokens_exact(cached),
+        format_tokens_exact(prompt),
+    ))
 }
 
 fn format_tokens_compact(tokens: u64) -> String {
@@ -1239,7 +1274,7 @@ mod tests {
     use mancer_protocol::ContextUsage;
 
     use super::{
-        ContextLevel, compatible_models, context_meter_display, folder_label,
+        ContextLevel, cache_hit_line, compatible_models, context_meter_display, folder_label,
         format_tokens_compact, format_tokens_exact, listed_models, menu_hits, menu_models,
         model_settings_rows, models_for_picker, selected_model_chip_label, shown_levels,
     };
@@ -1388,11 +1423,19 @@ mod tests {
 
     #[test]
     fn context_meter_formats_percent_remaining_levels_and_tooltip() {
-        assert!(context_meter_display(ContextUsage { used: 100, size: 0 }).is_none());
+        assert!(
+            context_meter_display(ContextUsage {
+                used: 100,
+                size: 0,
+                ..Default::default()
+            })
+            .is_none()
+        );
 
         let normal = context_meter_display(ContextUsage {
             used: 68_000,
             size: 200_000,
+            ..Default::default()
         });
         assert!(normal.is_some());
         if let Some(meter) = normal {
@@ -1405,9 +1448,42 @@ mod tests {
             );
         }
 
+        let cached = context_meter_display(ContextUsage {
+            used: 16_950,
+            size: 1_000_000,
+            prompt: Some(16_950),
+            cached: Some(15_104),
+        });
+        assert_eq!(
+            cached.as_ref().map(|meter| meter.tooltip.as_ref()),
+            Some(
+                "Context: 16,950 / 1,000,000 tokens (2% full, 983,050 left). Cache hit: 89% (15,104 / 16,950 prompt tokens)"
+            )
+        );
+        assert!(
+            cache_hit_line(ContextUsage {
+                used: 16_950,
+                size: 1_000_000,
+                prompt: Some(16_950),
+                cached: None,
+            })
+            .is_none()
+        );
+        assert_eq!(
+            cache_hit_line(ContextUsage {
+                used: 1_000,
+                size: 200_000,
+                prompt: Some(1_000),
+                cached: Some(0),
+            })
+            .as_deref(),
+            Some("Cache hit: 0% (0 / 1,000 prompt tokens)")
+        );
+
         let warning = context_meter_display(ContextUsage {
             used: 150_000,
             size: 200_000,
+            ..Default::default()
         });
         assert_eq!(
             warning
@@ -1419,6 +1495,7 @@ mod tests {
         let danger = context_meter_display(ContextUsage {
             used: 185_000,
             size: 200_000,
+            ..Default::default()
         });
         assert_eq!(
             danger
@@ -1430,6 +1507,7 @@ mod tests {
         let full = context_meter_display(ContextUsage {
             used: 210_000,
             size: 200_000,
+            ..Default::default()
         });
         assert_eq!(
             full.as_ref()
@@ -1491,6 +1569,7 @@ mod tests {
                             usage: Some(ContextUsage {
                                 used: 0,
                                 size: 128_000,
+                                ..Default::default()
                             }),
                             ready: true,
                             running: true,
@@ -1565,6 +1644,127 @@ mod tests {
         assert!(
             separated_horizontally || separated_vertically,
             "narrow toolbar overlapped: left={narrow_left:?}, right={narrow_right:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn composer_keeps_height_when_cancel_replaces_send(cx: &mut gpui::TestAppContext) {
+        use crate::session::Link;
+        use gpui::{
+            Context, Entity, Render, ScrollHandle, SharedString, Window, div, prelude::*, px,
+        };
+        use mancer_protocol::ContextUsage;
+
+        struct ComposerProbe {
+            desk: Entity<crate::desk::Desk>,
+            running: bool,
+        }
+
+        impl Render for ComposerProbe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let running = self.running;
+                let panel = self.desk.update(cx, |desk, cx| {
+                    let composer = desk.composer.clone();
+                    let model_combo = desk.model_combo.clone();
+                    let thinking_combo = desk.thinking_combo.clone();
+                    super::input_panel(
+                        cx,
+                        composer,
+                        model_combo,
+                        thinking_combo,
+                        super::PanelState {
+                            model: SharedString::from(
+                                "openrouter:deepseek/deepseek-v4.1-flash-1214",
+                            ),
+                            thinking: SharedString::from("medium"),
+                            folder: Some(SharedString::from("test4")),
+                            folder_path: Some(SharedString::from("/tmp/test4")),
+                            can_pick_folder: true,
+                            has_folder: true,
+                            usage: Some(ContextUsage {
+                                used: 20_000,
+                                size: 1_000_000,
+                                ..Default::default()
+                            }),
+                            ready: false,
+                            running,
+                            focused: true,
+                            show_mentions: false,
+                            paths: Vec::new(),
+                            show_commands: false,
+                            commands: Vec::new(),
+                            suggest_index: 0,
+                            suggest_lift: 0.0,
+                            suggest_scroll: ScrollHandle::new(),
+                        },
+                    )
+                    .into_any_element()
+                });
+                div().w(px(super::THREAD_COLUMN_WIDTH)).p_2().child(panel)
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_mancer_theme(cx);
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let desk = cx.new(|cx| crate::desk::Desk::build_for_window(Link::pair().0, window, cx));
+            ComposerProbe {
+                desk,
+                running: false,
+            }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let Some(idle_card) = cx.debug_bounds("composer-card") else {
+            panic!("composer card bounds missing while idle");
+        };
+        let (Some(idle_left), Some(idle_right)) = (
+            cx.debug_bounds("composer-left-tools"),
+            cx.debug_bounds("composer-right-tools"),
+        ) else {
+            panic!("composer toolbar bounds missing while idle");
+        };
+        assert!(
+            (idle_left.origin.y - idle_right.origin.y).abs() <= px(2.),
+            "idle toolbar wrapped: left={idle_left:?}, right={idle_right:?}"
+        );
+
+        cx.update(|window, cx| {
+            view.update(cx, |probe, cx| {
+                probe.running = true;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let Some(running_card) = cx.debug_bounds("composer-card") else {
+            panic!("composer card bounds missing while running");
+        };
+        let (Some(running_left), Some(running_right)) = (
+            cx.debug_bounds("composer-left-tools"),
+            cx.debug_bounds("composer-right-tools"),
+        ) else {
+            panic!("composer toolbar bounds missing while running");
+        };
+        assert!(
+            (running_card.size.height - idle_card.size.height).abs() <= px(1.),
+            "composer height jumped from {:?} to {:?}",
+            idle_card.size.height,
+            running_card.size.height
+        );
+        assert!(
+            (running_left.origin.y - running_right.origin.y).abs() <= px(2.),
+            "running toolbar wrapped: left={running_left:?}, right={running_right:?}"
         );
     }
 

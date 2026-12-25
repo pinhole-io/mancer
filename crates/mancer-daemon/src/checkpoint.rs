@@ -235,6 +235,7 @@ mod tests {
             Some(dir.to_path_buf()),
             dir.to_path_buf(),
             decide,
+            Arc::new(|_, _, _, _| mancer_protocol::QuestionAnswer::Cancel),
             None,
         ))
     }

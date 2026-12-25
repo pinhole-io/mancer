@@ -152,6 +152,18 @@ async fn listen(
         }
     });
 
+    let on_question: agents::AskText = Arc::new({
+        let hub = Arc::clone(&hub);
+        let handle = turn_runtime.clone();
+        move |agent_name: &str, thread_id: &str, _folder: &Path, ask| {
+            let source = RequestSource::Agent {
+                agent: agent_name.to_string(),
+                thread_id: thread_id.to_string(),
+            };
+            crate::server::questions::ask_question(&hub, &handle, source, ask)
+        }
+    });
+
     let embedded = specs.is_empty() && !from_cli;
     let specs = if embedded {
         vec![mancer_lua::AgentSpec::new("harn", Vec::new())]
@@ -169,6 +181,7 @@ async fn listen(
         settings.config_dir.clone(),
         project.clone(),
         on_permission,
+        on_question,
         mcp,
     )));
     let launching = Arc::clone(&roster);

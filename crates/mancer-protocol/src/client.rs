@@ -16,28 +16,29 @@ use crate::git::{GitBranchList, GitCommitMessage, GitDiff, GitGraph, GitRepoList
 use crate::message::{
     AgentConfig, AgentSection, ApprovalList, AskMode, BotConfig, BotId, BotList, BotSummary,
     Decision, DeletedThread, FeatureFlags, FsFile, FsListing, FsWritten, JobList, JobSave,
-    LiveViewOpened, LogRecord, METHOD_APPROVAL_LIST, METHOD_BOT_DELETE, METHOD_BOT_LIST,
-    METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE,
-    METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CLEAR, METHOD_CONFIG_GET, METHOD_CONFIG_SET,
-    METHOD_DECIDE, METHOD_DELETE, METHOD_FEATURES_GET, METHOD_FEATURES_SET, METHOD_FS_LIST,
-    METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_BRANCHES, METHOD_GIT_CHECKOUT, METHOD_GIT_COMMIT,
-    METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_FETCH, METHOD_GIT_GENERATE_COMMIT_MESSAGE,
-    METHOD_GIT_GRAPH, METHOD_GIT_PULL, METHOD_GIT_PUSH, METHOD_GIT_REPOS, METHOD_GIT_STAGE,
-    METHOD_GIT_STATUS, METHOD_GIT_SYNC, METHOD_GIT_UNSTAGE, METHOD_JOB_LIST, METHOD_JOB_PAUSE,
-    METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL,
-    METHOD_MODELS, METHOD_OPEN, METHOD_PATHS, METHOD_PERMISSIONS_GET, METHOD_PERMISSIONS_SET,
-    METHOD_PROMPT, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
-    METHOD_REVIEW_TOSS, METHOD_RULES_DELETE, METHOD_RULES_LIST, METHOD_RULES_PUT,
-    METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART,
-    METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_SETUP_SAVE_KEY, METHOD_SETUP_STATUS,
-    METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE,
-    METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG,
-    METHOD_THREAD_MOUNT, METHOD_THREAD_REWIND, METHOD_THREADS, METHOD_WORKTREE_CLEANUP,
-    METHOD_WORKTREE_GET, ModelList, OpenTarget, OpenedThread, PathList, PermissionRequest,
-    PromptRule, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice, ServiceList,
-    ServiceLogs, ServiceStatus, SessionId, SessionStarted, SetupKey, SetupStatus, TerminalOpened,
-    ThreadList, ThreadLogPage, ThreadMount, ThreadRewind, ThreadRow, TurnSource, WorkspacePlan,
-    WorktreeConfig,
+    LiveViewOpened, LogRecord, METHOD_ANSWER, METHOD_APPROVAL_LIST, METHOD_BOT_DELETE,
+    METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW, METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER,
+    METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL, METHOD_CLEAR, METHOD_CONFIG_GET,
+    METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_FEATURES_GET, METHOD_FEATURES_SET,
+    METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_BRANCHES, METHOD_GIT_CHECKOUT,
+    METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_FETCH,
+    METHOD_GIT_GENERATE_COMMIT_MESSAGE, METHOD_GIT_GRAPH, METHOD_GIT_PULL, METHOD_GIT_PUSH,
+    METHOD_GIT_REPOS, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_SYNC, METHOD_GIT_UNSTAGE,
+    METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE, METHOD_JOB_RESUME, METHOD_JOB_RUN,
+    METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN, METHOD_PATHS,
+    METHOD_PERMISSIONS_GET, METHOD_PERMISSIONS_SET, METHOD_PROMPT, METHOD_QUESTION_LIST,
+    METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS,
+    METHOD_RULES_DELETE, METHOD_RULES_LIST, METHOD_RULES_PUT, METHOD_SERVICE_LIST,
+    METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
+    METHOD_SERVICE_STOP, METHOD_SETUP_SAVE_KEY, METHOD_SETUP_STATUS, METHOD_START,
+    METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE,
+    METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG, METHOD_THREAD_MOUNT,
+    METHOD_THREAD_REWIND, METHOD_THREADS, METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, ModelList,
+    OpenTarget, OpenedThread, PathList, PermissionRequest, PromptRule, QuestionAnswer,
+    QuestionList, QuestionRequest, RequestId, ReviewDiff, ReviewList, ReviewRow, ServerNotice,
+    ServiceList, ServiceLogs, ServiceStatus, SessionId, SessionStarted, SetupKey, SetupStatus,
+    TerminalOpened, ThreadList, ThreadLogPage, ThreadMount, ThreadRewind, ThreadRow, TurnSource,
+    WorkspacePlan, WorktreeConfig,
 };
 
 enum Pending {
@@ -176,6 +177,38 @@ impl Client {
         let list: ApprovalList = serde_json::from_value(value)
             .map_err(|source| ProtocolError::Json(source.to_string()))?;
         Ok(list.approvals)
+    }
+
+    pub fn questions(&self, session: &SessionId) -> Result<Vec<QuestionRequest>, ProtocolError> {
+        let value = self.call(
+            METHOD_QUESTION_LIST,
+            json!({ "session_id": session.as_str() }),
+        )?;
+        let list: QuestionList = serde_json::from_value(value)
+            .map_err(|source| ProtocolError::Json(source.to_string()))?;
+        Ok(list.questions)
+    }
+
+    pub fn answer(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+        answer: &QuestionAnswer,
+    ) -> Result<(), ProtocolError> {
+        let params = match answer {
+            QuestionAnswer::Cancel => json!({
+                "session_id": session.as_str(),
+                "request_id": request.as_str(),
+                "cancel": true,
+            }),
+            QuestionAnswer::Text(text) => json!({
+                "session_id": session.as_str(),
+                "request_id": request.as_str(),
+                "text": text,
+            }),
+        };
+        self.call(METHOD_ANSWER, params)?;
+        Ok(())
     }
 
     pub fn threads(&self, session: &SessionId) -> Result<Vec<ThreadRow>, ProtocolError> {
@@ -1484,7 +1517,9 @@ mod tests {
             | ClientFrame::Prompt { id, .. }
             | ClientFrame::Cancel { id, .. }
             | ClientFrame::Decide { id, .. }
+            | ClientFrame::Answer { id, .. }
             | ClientFrame::ApprovalList { id, .. }
+            | ClientFrame::QuestionList { id, .. }
             | ClientFrame::Threads { id, .. }
             | ClientFrame::Open { id, .. }
             | ClientFrame::Models { id, .. }

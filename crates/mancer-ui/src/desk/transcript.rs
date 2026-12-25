@@ -512,6 +512,271 @@ pub(super) fn agent_rows(items: &[String], fallback: &str) -> Vec<AgentRow> {
     rows
 }
 
+/// One offered answer on an `ask_user` card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AskUserChoice {
+    pub(super) value: String,
+    pub(super) label: String,
+}
+
+/// Prompt, choices, and the answer stored on an `ask_user` tool card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AskUserView {
+    pub(super) prompt: String,
+    pub(super) choices: Vec<AskUserChoice>,
+    pub(super) selected_value: Option<String>,
+    pub(super) answer: Option<String>,
+    pub(super) cancelled: bool,
+}
+
+impl AskUserView {
+    fn answer_label(&self) -> Option<String> {
+        if self.cancelled {
+            return Some("Cancelled".to_string());
+        }
+        self.answer.clone()
+    }
+
+    fn choice_selected(&self, choice: &AskUserChoice) -> bool {
+        self.selected_value.as_deref() == Some(choice.value.as_str())
+    }
+}
+
+pub(super) fn is_ask_user_title(title: &str) -> bool {
+    title == "ask_user"
+}
+
+/// True when a stored `ask_user` body is the tool result.
+pub(super) fn ask_user_body_is_result(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed == "input cancelled" || trimmed == "input unavailable" {
+        return true;
+    }
+    let Some(value) = first_json_object(trimmed) else {
+        return false;
+    };
+    value.get("ok").is_some()
+        || (value.get("value").is_some()
+            && value.get("prompt").is_none()
+            && value.get("options").is_none())
+}
+
+/// Read the prompt, the choices, and the answer from an `ask_user` card.
+pub(super) fn ask_user_view(card: &ToolCard) -> Option<AskUserView> {
+    if !is_ask_user_title(&card.title) {
+        return None;
+    }
+    let input = first_json_object(&card.input).or_else(|| {
+        first_json_object(&card.output)
+            .filter(|value| value.get("prompt").is_some() || value.get("options").is_some())
+    });
+    let output_text = card.output.trim();
+    let output = first_json_object(output_text);
+    let cancelled = output_text == "input cancelled"
+        || output_text == "input unavailable"
+        || output
+            .as_ref()
+            .and_then(|value| value.get("ok"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(false);
+    let kind = input
+        .as_ref()
+        .and_then(|value| json_string(value, "kind"))
+        .or_else(|| output.as_ref().and_then(|value| json_string(value, "kind")))
+        .unwrap_or_default();
+    let prompt = input
+        .as_ref()
+        .and_then(|value| json_string(value, "prompt"))
+        .filter(|prompt| prompt != "[REDACTED]")
+        .unwrap_or_default();
+    let mut choices = input.as_ref().map(ask_user_choices).unwrap_or_default();
+    if choices.is_empty() && kind == "boolean" {
+        choices = vec![
+            AskUserChoice {
+                value: "true".to_string(),
+                label: "Yes".to_string(),
+            },
+            AskUserChoice {
+                value: "false".to_string(),
+                label: "No".to_string(),
+            },
+        ];
+    }
+    let selected_value = output.as_ref().and_then(ask_user_selected_value);
+    let answer = if cancelled {
+        None
+    } else {
+        selected_value.as_ref().map(|value| {
+            choices
+                .iter()
+                .find(|choice| choice.value == *value)
+                .map(|choice| choice.label.clone())
+                .unwrap_or_else(|| value.clone())
+        })
+    };
+    if prompt.is_empty() && choices.is_empty() && answer.is_none() && !cancelled {
+        return None;
+    }
+    Some(AskUserView {
+        prompt,
+        choices,
+        selected_value,
+        answer,
+        cancelled,
+    })
+}
+
+fn ask_user_choices(input: &serde_json::Value) -> Vec<AskUserChoice> {
+    let Some(options) = input.get("options").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    options
+        .iter()
+        .filter_map(|option| {
+            let value = json_string(option, "value")?;
+            let label = json_string(option, "label").unwrap_or_else(|| value.clone());
+            Some(AskUserChoice { value, label })
+        })
+        .collect()
+}
+
+fn ask_user_selected_value(output: &serde_json::Value) -> Option<String> {
+    let value = output.get("value")?;
+    if let Some(text) = value.as_str() {
+        return Some(text.to_string());
+    }
+    if let Some(flag) = value.as_bool() {
+        return Some(flag.to_string());
+    }
+    None
+}
+
+fn json_string(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(ToString::to_string)
+}
+
+fn first_json_object(text: &str) -> Option<serde_json::Value> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return value.is_object().then_some(value);
+    }
+    let start = trimmed.find('{')?;
+    let chars: Vec<char> = trimmed[start..].chars().collect();
+    let end = code_group_end(&chars, 0, '}')?;
+    let slice: String = chars[..=end].iter().collect();
+    serde_json::from_str(&slice).ok()
+}
+
+fn ask_user_heading(card: &ToolCard, view: &AskUserView) -> String {
+    if view.prompt.is_empty() {
+        card.title.clone()
+    } else {
+        view.prompt.clone()
+    }
+}
+
+fn render_ask_user_card(card: &ToolCard, view: &AskUserView, active: bool, cx: &App) -> AnyElement {
+    let mut column = v_flex().w_full().min_w_0().max_w_full().gap_1().child(
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .max_w_full()
+            .py_0p5()
+            .gap_1p5()
+            .items_center()
+            .text_sm()
+            .text_color(cx.theme().foreground)
+            .when(active, |row| {
+                row.child(Spinner::new().xsmall().color(cx.theme().ring))
+            })
+            .child(div().flex_1().min_w_0().child(ask_user_heading(card, view))),
+    );
+    if !view.choices.is_empty() {
+        let mut rows = v_flex().w_full().gap_1();
+        for (index, choice) in view.choices.iter().enumerate() {
+            let selected = view.choice_selected(choice);
+            rows = rows.child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "ask-user-choice-{}-{index}",
+                        card.id
+                    )))
+                    .w_full()
+                    .min_w_0()
+                    .px_2()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(if selected {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().border
+                    })
+                    .bg(if selected {
+                        cx.theme().secondary
+                    } else {
+                        cx.theme().background
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(if selected {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(choice.label.clone()),
+                    )
+                    .when(selected, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child("Selected"),
+                        )
+                    }),
+            );
+        }
+        column = column.child(rows);
+    } else if let Some(answer) = &view.answer {
+        column = column.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px_2()
+                .py_1p5()
+                .rounded(cx.theme().radius)
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
+                .text_sm()
+                .text_color(cx.theme().foreground)
+                .child(answer.clone()),
+        );
+    }
+    if view.cancelled {
+        column = column.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("Cancelled"),
+        );
+    }
+    column.into_any_element()
+}
+
 /// Drop JSON objects and arrays so a tool row stays a sentence.
 pub(super) fn visible_tool_line(text: &str) -> String {
     let stripped = strip_code_groups(text);
@@ -785,7 +1050,7 @@ impl Desk {
                         });
                     }
                     Some(Entry::Reply(source)) => {
-                        let rendered = link_bare_markdown_images(source);
+                        let rendered = prepare_markdown_links(source);
                         let state = match self.reply_views.entry(index) {
                             std::collections::hash_map::Entry::Occupied(entry) => {
                                 let entity = entry.get().clone();
@@ -1040,6 +1305,84 @@ pub(crate) fn safe_text_view_link(link: &TextLink) -> Option<TextLink> {
     })
 }
 
+/// Prepare reply Markdown so images and URL code spans become clickable links.
+pub(super) fn prepare_markdown_links(source: &str) -> String {
+    link_code_span_urls(&link_bare_markdown_images(source))
+}
+
+/// Turn an inline code span that holds only an `http` or `https` URL into a link.
+///
+/// Agents often wrap a service URL in backticks. A code span is not a link, so
+/// the user cannot click it until this rewrite runs. Fenced blocks stay code.
+pub(super) fn link_code_span_urls(source: &str) -> String {
+    if !source.contains('`') {
+        return source.to_string();
+    }
+    let mut out = String::with_capacity(source.len() + 32);
+    let mut fence: Option<(char, usize)> = None;
+    for line in source.split_inclusive('\n') {
+        if let Some((marker, count)) = fence {
+            out.push_str(line);
+            if is_closing_fence(line, marker, count) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = opening_fence(line) {
+            fence = Some(opened);
+            out.push_str(line);
+            continue;
+        }
+        link_code_span_urls_in_line(line, &mut out);
+    }
+    out
+}
+
+fn link_code_span_urls_in_line(line: &str, out: &mut String) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            let ch = line[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+        let after_open = i + run;
+        let mut close = after_open;
+        let mut found = None;
+        while close < bytes.len() {
+            if bytes[close] == b'`' {
+                let close_run = bytes[close..].iter().take_while(|&&b| b == b'`').count();
+                if close_run == run {
+                    found = Some(close);
+                    break;
+                }
+                close += close_run;
+                continue;
+            }
+            close += 1;
+        }
+        let Some(close_at) = found else {
+            out.push_str(&line[i..i + run]);
+            i += run;
+            continue;
+        };
+        let inner = &line[after_open..close_at];
+        if let Some(clean) = safe_browser_url(inner) {
+            out.push('[');
+            out.push_str(inner);
+            out.push_str("](<");
+            out.push_str(&clean);
+            out.push_str(">)");
+        } else {
+            out.push_str(&line[i..close_at + run]);
+        }
+        i = close_at + run;
+    }
+}
+
 /// Wrap bare Markdown images (`![alt](url)`) in an internal lightbox link so GPUI's `TextView`
 /// makes them clickable without altering already-linked images or code blocks.
 pub(super) fn link_bare_markdown_images(source: &str) -> String {
@@ -1265,16 +1608,13 @@ pub(super) fn render_transcript_row(
                                         .selectable(true)
                                         .stream_fade(true)
                                         .link(|link, _| safe_text_view_link(link))
-                                        .on_link_click(move |url, _, _, cx| {
-                                            if let Some(target) = lightbox_target(url.as_ref()) {
-                                                desk_for_link.update(cx, |desk, cx| {
-                                                    desk.open_image_lightbox(target, cx);
-                                                });
-                                            } else if let Some(clean) =
-                                                safe_browser_url(url.as_ref())
-                                            {
-                                                cx.open_url(&clean);
-                                            }
+                                        .on_link_click(move |url, event, _, cx| {
+                                            handle_markdown_link_click(
+                                                &desk_for_link,
+                                                url,
+                                                event,
+                                                cx,
+                                            );
                                         }),
                                 ),
                         )
@@ -1788,6 +2128,9 @@ fn render_tool_card(
     desk: &Entity<Desk>,
     cx: &App,
 ) -> AnyElement {
+    if let Some(view) = ask_user_view(card) {
+        return render_ask_user_card(card, &view, active, cx);
+    }
     let id = card.id.clone();
     let toggle_id = id.clone();
     let label = tool_card_label(card, open);
@@ -1798,7 +2141,7 @@ fn render_tool_card(
         if card.title == "research" {
             let lines = tool_body_lines(&card.input);
             if !lines.is_empty() {
-                return live_research_card(card, &lines, cx);
+                return live_research_card(card, &lines, desk, cx);
             }
         } else {
             let lines = live_feed_lines(&card.input);
@@ -1885,12 +2228,13 @@ fn render_tool_card(
             input_label,
             &input_body,
             card.title == "research",
+            desk,
             cx,
         ));
     }
     if !output.is_empty() {
         body = body.child(tool_section(
-            &card.id, "output", "Output", &output, false, cx,
+            &card.id, "output", "Output", &output, false, desk, cx,
         ));
     }
 
@@ -2016,6 +2360,13 @@ fn live_tool_card(card: &ToolCard, lines: &[String], cx: &App) -> AnyElement {
 }
 
 fn tool_card_label(card: &ToolCard, open: bool) -> String {
+    if let Some(view) = ask_user_view(card) {
+        let heading = ask_user_heading(card, &view);
+        if let Some(answer) = view.answer_label() {
+            return format!("{heading}  {answer}");
+        }
+        return heading;
+    }
     if open {
         return card.title.clone();
     }
@@ -2077,6 +2428,7 @@ pub(super) fn tool_section(
     label: &str,
     text: &str,
     structured: bool,
+    desk: &Entity<Desk>,
     cx: &App,
 ) -> AnyElement {
     let lines = tool_text_lines(text);
@@ -2097,6 +2449,7 @@ pub(super) fn tool_section(
         body = body.child(research_activity_view(
             &format!("{card_id}-{kind}"),
             &lines,
+            desk,
             cx,
         ));
     } else {
@@ -2450,7 +2803,12 @@ fn phase_heading_line(line: &str) -> Option<(&'static str, String)> {
     None
 }
 
-fn live_research_card(card: &ToolCard, lines: &[String], cx: &App) -> AnyElement {
+fn live_research_card(
+    card: &ToolCard,
+    lines: &[String],
+    desk: &Entity<Desk>,
+    cx: &App,
+) -> AnyElement {
     let summary = ResearchSummary::from_lines(lines);
     let title = match summary.phase {
         Some(phase) => format!("Research · {phase}"),
@@ -2503,7 +2861,7 @@ fn live_research_card(card: &ToolCard, lines: &[String], cx: &App) -> AnyElement
                 .min_w_0()
                 .max_h(px(160.))
                 .overflow_scroll()
-                .child(feed_markdown(&card.id, 0, 0, note, cx)),
+                .child(feed_markdown(&card.id, 0, 0, note, desk, cx)),
         );
     }
 
@@ -2538,7 +2896,12 @@ fn live_research_card(card: &ToolCard, lines: &[String], cx: &App) -> AnyElement
     shell.into_any_element()
 }
 
-fn research_activity_view(feed_id: &str, lines: &[String], cx: &App) -> AnyElement {
+fn research_activity_view(
+    feed_id: &str,
+    lines: &[String],
+    desk: &Entity<Desk>,
+    cx: &App,
+) -> AnyElement {
     let summary = ResearchSummary::from_lines(lines);
     let mut block = v_flex().w_full().min_w_0().max_w_full().gap_2();
 
@@ -2590,7 +2953,7 @@ fn research_activity_view(feed_id: &str, lines: &[String], cx: &App) -> AnyEleme
                 .min_w_0()
                 .gap_1()
                 .child(feed_label(label, cx))
-                .child(feed_markdown(feed_id, index, 0, note, cx)),
+                .child(feed_markdown(feed_id, index, 0, note, desk, cx)),
         );
     }
 
@@ -2675,7 +3038,16 @@ fn feed_label(label: &str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn feed_markdown(feed_id: &str, index: usize, part: usize, markdown: &str, cx: &App) -> AnyElement {
+fn feed_markdown(
+    feed_id: &str,
+    index: usize,
+    part: usize,
+    markdown: &str,
+    desk: &Entity<Desk>,
+    cx: &App,
+) -> AnyElement {
+    let rendered = prepare_markdown_links(markdown);
+    let desk_for_link = desk.clone();
     div()
         .w_full()
         .min_w_0()
@@ -2684,20 +3056,38 @@ fn feed_markdown(feed_id: &str, index: usize, part: usize, markdown: &str, cx: &
         .child(
             TextView::markdown(
                 SharedString::from(format!("{feed_id}-{index}-{part}")),
-                markdown,
+                rendered,
             )
             .selectable(true)
             .text_xs()
             .text_color(cx.theme().foreground)
             .style(TextViewStyle::default().paragraph_gap(gpui::rems(0.35)))
             .link(|link, _| safe_text_view_link(link))
-            .on_link_click(|url, _, _, cx| {
-                if let Some(clean) = safe_browser_url(url.as_ref()) {
-                    cx.open_url(&clean);
-                }
+            .on_link_click(move |url, event, _, cx| {
+                handle_markdown_link_click(&desk_for_link, url, event, cx);
             }),
         )
         .into_any_element()
+}
+
+fn handle_markdown_link_click(
+    desk: &Entity<Desk>,
+    url: &SharedString,
+    event: &gpui::ClickEvent,
+    cx: &mut App,
+) {
+    if let Some(target) = lightbox_target(url.as_ref()) {
+        desk.update(cx, |desk, cx| {
+            desk.open_image_lightbox(target, cx);
+        });
+        return;
+    }
+    if let Some(clean) = safe_browser_url(url.as_ref()) {
+        let position = event.position();
+        desk.update(cx, |desk, cx| {
+            desk.offer_link_choice(clean, position, cx);
+        });
+    }
 }
 
 /// One feed line. The text wraps so a long message stays visible.
@@ -2789,9 +3179,10 @@ mod tests {
 
     use super::{
         Block, Entry, ResearchSummary, ToolCard, ToolFace, active_action_label, agent_rows,
-        append_reply, append_thinking, clean_phase_note, clip_preview, describe, has_conversation,
-        humanize_agent_name, lightbox_target, link_bare_markdown_images, live_feed_lines,
-        memory_mark, plain_message_html, plain_tool, reply_shows_actions, safe_text_view_link,
+        append_reply, append_thinking, ask_user_heading, ask_user_view, clean_phase_note,
+        clip_preview, describe, has_conversation, humanize_agent_name, lightbox_target,
+        link_bare_markdown_images, link_code_span_urls, live_feed_lines, memory_mark,
+        plain_message_html, plain_tool, reply_shows_actions, safe_text_view_link,
         step_list_scroll_limit, sub_agent_card, sub_agent_status_label, sub_agent_summary_card,
         tool_body_lines, tool_card_label, tool_text_lines, transcript_blocks, visible_tool_line,
     };
@@ -2840,11 +3231,79 @@ mod tests {
     }
 
     #[test]
+    fn url_code_spans_become_links_and_fenced_or_plain_code_stays() {
+        assert_eq!(
+            link_code_span_urls("URL: `http://127.0.0.1:41000/`"),
+            "URL: [http://127.0.0.1:41000/](<http://127.0.0.1:41000/>)"
+        );
+        assert_eq!(
+            link_code_span_urls("`https://example.com/a` and `admin`"),
+            "[https://example.com/a](<https://example.com/a>) and `admin`"
+        );
+        let fenced = "```\n`https://example.com`\n```\n";
+        assert_eq!(link_code_span_urls(fenced), fenced);
+        assert_eq!(
+            link_code_span_urls("`file:///etc/passwd`"),
+            "`file:///etc/passwd`"
+        );
+        assert_eq!(link_code_span_urls("`not a url`"), "`not a url`");
+    }
+
+    #[test]
     fn a_user_message_stays_literal_html() {
         assert_eq!(
             plain_message_html("a <b> & \"c\"\n"),
             "<div>a &lt;b&gt; &amp; &quot;c&quot;<br> </div>"
         );
+    }
+
+    #[test]
+    fn an_ask_user_card_keeps_the_options_and_the_selected_answer() {
+        let card = ToolCard {
+            id: "call-3".to_string(),
+            title: "ask_user".to_string(),
+            input: r#"{
+  "kind": "select",
+  "options": [
+    {"value": "red", "label": "Red"},
+    {"value": "green", "label": "Green"},
+    {"value": "blue", "label": "Blue"}
+  ],
+  "prompt": "Pick a color"
+}"#
+            .to_string(),
+            output: r#"{"ok":true,"kind":"select","value":"green"}"#.to_string(),
+            changes: Vec::new(),
+        };
+        let Some(view) = ask_user_view(&card) else {
+            panic!("the ask_user card had no question view");
+        };
+        assert_eq!(view.prompt, "Pick a color");
+        assert_eq!(ask_user_heading(&card, &view), "Pick a color");
+        assert_eq!(
+            view.choices
+                .iter()
+                .map(|choice| choice.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Red", "Green", "Blue"]
+        );
+        assert_eq!(view.selected_value.as_deref(), Some("green"));
+        assert_eq!(view.answer.as_deref(), Some("Green"));
+        assert!(view.choice_selected(&view.choices[1]));
+        assert!(!view.choice_selected(&view.choices[0]));
+        assert_eq!(tool_card_label(&card, false), "Pick a color  Green");
+        assert_eq!(visible_tool_line(&card.input), "");
+        assert_eq!(visible_tool_line(&card.output), "");
+        let redacted = ToolCard {
+            input: r#"{"kind":"select","prompt":"[REDACTED]","options":[{"value":"green","label":"Green"}]}"#
+                .to_string(),
+            ..card
+        };
+        let Some(redacted_view) = ask_user_view(&redacted) else {
+            panic!("the redacted card had no question view");
+        };
+        assert!(redacted_view.prompt.is_empty());
+        assert_eq!(ask_user_heading(&redacted, &redacted_view), "ask_user");
     }
 
     #[test]

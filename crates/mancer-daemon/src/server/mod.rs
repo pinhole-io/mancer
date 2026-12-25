@@ -7,6 +7,7 @@ mod desk;
 mod dispatch;
 mod hub;
 mod mcp_sessions;
+mod questions;
 mod socket;
 mod turn;
 
@@ -890,6 +891,74 @@ mod tests {
         Ok(())
     }
 
+    fn mcp_desk(
+        rt: &tokio::runtime::Runtime,
+        tmp: &tempfile::TempDir,
+        jobs: Arc<JobHost>,
+    ) -> Result<McpSessions, String> {
+        let lua = Arc::new(
+            Runtime::open(None, Arc::new(InMemoryStore::default()))
+                .map_err(|err| err.to_string())?,
+        );
+        let hub = Arc::new(Hub::new(
+            tmp.path().to_path_buf(),
+            Arc::new(crate::titles::Titles::open(None)),
+        ));
+        Ok(McpSessions {
+            roster: Arc::new(Mutex::new(Roster::pending(
+                Vec::new(),
+                false,
+                None,
+                tmp.path().to_path_buf(),
+                Arc::new(|_, _, _, _| Decision::Deny),
+                Arc::new(|_, _, _, _| mancer_protocol::QuestionAnswer::Cancel),
+                None,
+            ))),
+            hub,
+            lua,
+            memory: Arc::new(InMemoryStore::default()),
+            porque: None,
+            jobs,
+            turn_runtime: rt.handle().clone(),
+            cancel: CancellationToken::new(),
+        })
+    }
+
+    #[test]
+    fn jobs_off_does_not_block_an_mcp_prompt() -> TestResult {
+        let rt = build_rt()?;
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let lua = Runtime::open(None, Arc::new(InMemoryStore::default()))
+            .map_err(|err| err.to_string())?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        jobs.set_jobs_enabled(false);
+        let desk = mcp_desk(&rt, &tmp, jobs)?;
+        let err = rt
+            .block_on(desk.prompt("", false, false, None))
+            .map_or_else(|error| error, |_| panic!("an empty prompt is invalid"));
+        assert_eq!(err, "invalid prompt");
+        Ok(())
+    }
+
+    #[test]
+    fn a_global_pause_blocks_an_mcp_prompt() -> TestResult {
+        let rt = build_rt()?;
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let lua = Runtime::open(None, Arc::new(InMemoryStore::default()))
+            .map_err(|err| err.to_string())?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        jobs.pause_all();
+        let desk = mcp_desk(&rt, &tmp, jobs)?;
+        let err = rt
+            .block_on(desk.prompt("hello", false, false, None))
+            .map_or_else(
+                |error| error,
+                |_| panic!("a paused desk refuses a delegated prompt"),
+            );
+        assert_eq!(err, "everything is paused");
+        Ok(())
+    }
+
     #[test]
     fn an_oversized_mcp_ask_is_denied() -> TestResult {
         let rt = build_rt()?;
@@ -910,6 +979,7 @@ mod tests {
                 None,
                 tmp.path().to_path_buf(),
                 Arc::new(|_, _, _, _| Decision::Deny),
+                Arc::new(|_, _, _, _| mancer_protocol::QuestionAnswer::Cancel),
                 None,
             ))),
             hub,
@@ -930,6 +1000,119 @@ mod tests {
             allow_always_id: "allow_always".to_string(),
             deny_id: "deny".to_string(),
         }));
+        assert_eq!(decision, Decision::Deny);
+        Ok(())
+    }
+
+    #[test]
+    fn allow_all_allows_an_mcp_ask() -> TestResult {
+        let rt = build_rt()?;
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let lua = Arc::new(
+            Runtime::open(None, Arc::new(InMemoryStore::default()))
+                .map_err(|err| err.to_string())?,
+        );
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let hub = Arc::new(Hub::new(
+            tmp.path().to_path_buf(),
+            Arc::new(crate::titles::Titles::open(None)),
+        ));
+        hub.set_ask_mode(AskMode::AllowAll);
+        let desk = McpSessions {
+            roster: Arc::new(Mutex::new(Roster::pending(
+                Vec::new(),
+                false,
+                None,
+                tmp.path().to_path_buf(),
+                Arc::new(|_, _, _, _| Decision::Deny),
+                Arc::new(|_, _, _, _| mancer_protocol::QuestionAnswer::Cancel),
+                None,
+            ))),
+            hub: Arc::clone(&hub),
+            lua,
+            memory: Arc::new(InMemoryStore::default()),
+            porque: None,
+            jobs,
+            turn_runtime: rt.handle().clone(),
+            cancel: CancellationToken::new(),
+        };
+        let decision = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    desk.ask_permission(PermissionAsk {
+                        title: "services.start: cargo test".to_string(),
+                        kind: ToolKind::Execute,
+                        command: Some("services.start: cargo test".to_string()),
+                        paths: Vec::new(),
+                        input: String::new(),
+                        allow_once_id: "allow".to_string(),
+                        allow_always_id: "allow_always".to_string(),
+                        deny_id: "deny".to_string(),
+                    }),
+                )
+                .await
+            })
+            .map_err(|_| "allow all still asked for an MCP tool".to_string())?;
+        assert_eq!(decision, Decision::Allow);
+        assert!(hub.list_approvals().approvals.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn everything_still_asks_for_an_mcp_tool() -> TestResult {
+        let rt = build_rt()?;
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let lua = Arc::new(
+            Runtime::open(None, Arc::new(InMemoryStore::default()))
+                .map_err(|err| err.to_string())?,
+        );
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let hub = Arc::new(Hub::new(
+            tmp.path().to_path_buf(),
+            Arc::new(crate::titles::Titles::open(None)),
+        ));
+        let (conn_id, sid, mut rx) = open_desk(&rt, &hub)?;
+        let desk = Arc::new(McpSessions {
+            roster: Arc::new(Mutex::new(Roster::pending(
+                Vec::new(),
+                false,
+                None,
+                tmp.path().to_path_buf(),
+                Arc::new(|_, _, _, _| Decision::Deny),
+                Arc::new(|_, _, _, _| mancer_protocol::QuestionAnswer::Cancel),
+                None,
+            ))),
+            hub: Arc::clone(&hub),
+            lua,
+            memory: Arc::new(InMemoryStore::default()),
+            porque: None,
+            jobs,
+            turn_runtime: rt.handle().clone(),
+            cancel: CancellationToken::new(),
+        });
+        let ask_desk = Arc::clone(&desk);
+        let pending = rt.spawn(async move {
+            ask_desk
+                .ask_permission(PermissionAsk {
+                    title: "services.start: cargo test".to_string(),
+                    kind: ToolKind::Execute,
+                    command: Some("services.start: cargo test".to_string()),
+                    paths: Vec::new(),
+                    input: String::new(),
+                    allow_once_id: "allow".to_string(),
+                    allow_always_id: "allow_always".to_string(),
+                    deny_id: "deny".to_string(),
+                })
+                .await
+        });
+        let _ = wait_for_permission(&rt, &mut rx)?;
+        let req_id = hub.list_approvals().approvals[0].id.clone();
+        hub.answer(conn_id, 2, &sid, &req_id, Decision::Deny);
+        let decision = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(1), pending).await })
+            .map_err(|_| "the MCP ask did not return".to_string())?
+            .map_err(|error| error.to_string())?;
         assert_eq!(decision, Decision::Deny);
         Ok(())
     }
@@ -1084,6 +1267,138 @@ mod tests {
             })
             .map_err(|_| "expired approval stalled".to_string())?;
         assert_eq!(expired, Decision::Deny);
+        Ok(())
+    }
+
+    #[test]
+    fn a_text_question_waits_until_the_user_answers() -> TestResult {
+        let rt = build_rt()?;
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let hub = Arc::new(Hub::new(
+            tmp.path().to_path_buf(),
+            Arc::new(crate::titles::Titles::open(None)),
+        ));
+        let (conn_id, sid, mut rx) = open_desk(&rt, &hub)?;
+        let ask_hub = Arc::clone(&hub);
+        let pending = rt.spawn(async move {
+            ask_hub
+                .request_question_async(
+                    RequestSource::Agent {
+                        agent: "harn".to_string(),
+                        thread_id: "t1".to_string(),
+                    },
+                    mancer_acp::QuestionAsk {
+                        prompt: "What is your favorite color?".to_string(),
+                        choices: Vec::new(),
+                    },
+                )
+                .await
+        });
+        let frame = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), rx.recv()).await })
+            .map_err(|_| "the question card did not arrive".to_string())?
+            .ok_or_else(|| "the question channel closed".to_string())?;
+        let text = String::from_utf8_lossy(&frame);
+        if !text.contains("question_requested") {
+            return Err(format!("expected a question card, got {text}"));
+        }
+        let listed = hub.list_questions();
+        if listed.questions.len() != 1 {
+            return Err(format!("queued {} questions", listed.questions.len()));
+        }
+        let req_id = listed.questions[0].id.clone();
+        hub.answer_question(
+            conn_id,
+            2,
+            &sid,
+            &req_id,
+            mancer_protocol::QuestionAnswer::Text("blue".to_string()),
+        );
+        let answer = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(1), pending).await })
+            .map_err(|_| "the question did not return".to_string())?
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            answer,
+            mancer_protocol::QuestionAnswer::Text("blue".to_string())
+        );
+        assert!(hub.list_questions().questions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_choice_question_waits_until_the_user_picks() -> TestResult {
+        let rt = build_rt()?;
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let hub = Arc::new(Hub::new(
+            tmp.path().to_path_buf(),
+            Arc::new(crate::titles::Titles::open(None)),
+        ));
+        hub.set_ask_mode(AskMode::AllowAll);
+        let (conn_id, sid, mut rx) = open_desk(&rt, &hub)?;
+        let ask_hub = Arc::clone(&hub);
+        let pending = rt.spawn(async move {
+            ask_hub
+                .request_question_async(
+                    RequestSource::Agent {
+                        agent: "harn".to_string(),
+                        thread_id: "t1".to_string(),
+                    },
+                    mancer_acp::QuestionAsk {
+                        prompt: "Which plan action adds a task?".to_string(),
+                        choices: vec![
+                            mancer_protocol::QuestionChoice {
+                                value: "add_task".to_string(),
+                                label: "Create a new task in the plan".to_string(),
+                            },
+                            mancer_protocol::QuestionChoice {
+                                value: "update".to_string(),
+                                label: "Overwrite the whole plan".to_string(),
+                            },
+                        ],
+                    },
+                )
+                .await
+        });
+        let frame = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), rx.recv()).await })
+            .map_err(|_| "the choice card did not arrive".to_string())?
+            .ok_or_else(|| "the question channel closed".to_string())?;
+        let text = String::from_utf8_lossy(&frame);
+        if !text.contains("question_requested") || !text.contains("add_task") {
+            return Err(format!("expected a choice card, got {text}"));
+        }
+        let listed = hub.list_questions();
+        if listed.questions.len() != 1 {
+            return Err(format!("queued {} questions", listed.questions.len()));
+        }
+        let req_id = listed.questions[0].id.clone();
+        hub.answer_question(
+            conn_id,
+            2,
+            &sid,
+            &req_id,
+            mancer_protocol::QuestionAnswer::Text("nope".to_string()),
+        );
+        if hub.list_questions().questions.len() != 1 {
+            return Err("an unknown choice closed the card".to_string());
+        }
+        hub.answer_question(
+            conn_id,
+            3,
+            &sid,
+            &req_id,
+            mancer_protocol::QuestionAnswer::Text("update".to_string()),
+        );
+        let answer = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(1), pending).await })
+            .map_err(|_| "the choice did not return".to_string())?
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            answer,
+            mancer_protocol::QuestionAnswer::Text("update".to_string())
+        );
+        assert!(hub.list_questions().questions.is_empty());
         Ok(())
     }
 }

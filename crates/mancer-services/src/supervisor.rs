@@ -218,6 +218,47 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Stops the service and drops its record.
+    ///
+    /// A stopped or failed service has no task left to reap the slot, so this
+    /// removes that slot itself. A live service is retired and this waits until
+    /// the task drops it.
+    pub fn remove(&self, id: &str) -> Result<(), ServiceError> {
+        {
+            let slots = lock(&self.shared.slots);
+            if !slots.contains_key(id) {
+                return Err(message("unknown service"));
+            }
+        }
+        self.retire(id);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if self.drop_if_idle(id) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(message("the service did not stop"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Drops a retired slot once its task has stopped, and reports a missing slot.
+    fn drop_if_idle(&self, id: &str) -> bool {
+        let mut slots = lock(&self.shared.slots);
+        let Some(slot) = slots.get(id) else {
+            return true;
+        };
+        if !slot.retire || !matches!(slot.state, State::Stopped | State::Failed) {
+            return false;
+        }
+        let port = slot.port;
+        slots.remove(id);
+        drop(slots);
+        lock(&self.shared.ports).release(port);
+        true
+    }
+
     pub fn restart(&self, id: &str) -> Result<Status, ServiceError> {
         let spec = {
             let slots = lock(&self.shared.slots);
@@ -411,8 +452,13 @@ async fn supervise(shared: Arc<Shared>, id: String, generation: u64, stop: Arc<S
         };
         let mut child = match spawn_child(&spec, port) {
             Ok(child) => child,
-            Err(_) => {
-                push_log(&shared, &id, generation, "the process did not start\n");
+            Err(error) => {
+                push_log(
+                    &shared,
+                    &id,
+                    generation,
+                    &format!("the process did not start: {error}\n"),
+                );
                 if !backoff(&shared, &id, generation, &stop, &spec, &mut starts).await {
                     return;
                 }
@@ -1034,6 +1080,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_missing_program_log_names_the_spawn_error() -> Result<(), String> {
+        let supervisor = Supervisor::attach();
+        let mut draft = Draft::persistent("missing", project(), "/no/such/mancer-service-binary");
+        draft.session_id = Some("s1".to_string());
+        draft.backoff = Some(Duration::from_millis(20));
+        draft.restart_max = Some(1);
+        let spec = Spec::parse(draft).map_err(|error| error.to_string())?;
+        let status = supervisor
+            .start_ephemeral(spec)
+            .map_err(|error| error.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut logs = String::new();
+        while Instant::now() < deadline {
+            logs = supervisor
+                .logs(&status.id)
+                .map_err(|error| error.to_string())?;
+            if logs.contains("the process did not start") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        supervisor.shutdown().await;
+        if !logs.contains("the process did not start:") {
+            return Err(format!("logs were {logs}"));
+        }
+        if !logs.contains("os error") {
+            return Err(format!("spawn error was missing from {logs}"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_new_service_is_announced_while_it_is_starting() -> Result<(), String> {
         let supervisor = Supervisor::attach();
         let spec = slow_http("api", &script("sleep 30"));
@@ -1049,6 +1127,37 @@ mod tests {
                 notice.id,
                 notice.state.as_str()
             ));
+        }
+        supervisor.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remove_drops_a_stopped_record_and_frees_the_name() -> Result<(), String> {
+        let supervisor = Supervisor::attach();
+        let status = supervisor
+            .start_ephemeral(ephemeral("sleep 30"))
+            .map_err(|error| error.to_string())?;
+        wait_for(&supervisor, &status.id, State::Running).await?;
+        supervisor
+            .stop(&status.id)
+            .map_err(|error| error.to_string())?;
+        wait_for(&supervisor, &status.id, State::Stopped).await?;
+        supervisor
+            .remove(&status.id)
+            .map_err(|error| error.to_string())?;
+        if supervisor.list().iter().any(|row| row.id == status.id) {
+            return Err("a deleted service stayed in the list".to_string());
+        }
+        if supervisor.status(&status.id).is_some() {
+            return Err("a deleted service kept its slot".to_string());
+        }
+        let again = supervisor
+            .start_ephemeral(ephemeral("sleep 30"))
+            .map_err(|error| error.to_string())?;
+        if again.id != status.id {
+            supervisor.shutdown().await;
+            return Err(format!("the name came back as {}", again.id));
         }
         supervisor.shutdown().await;
         Ok(())

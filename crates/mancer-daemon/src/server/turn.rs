@@ -29,6 +29,8 @@ use super::approvals::{ApprovalSpec, block_on_safe, decide_permission};
 use super::hub::{ConnId, Hub, TurnReply, clip, clip_bytes, lock};
 
 pub(super) const DYNAMIC_PROMPT_BYTES: usize = 64 * 1024;
+/// Harn rejects a submit prompt longer than this with `invalid field`.
+pub(super) const HARN_SUBMIT_BYTES: usize = 16 * 1024;
 
 pub(super) enum TurnExec {
     Agent {
@@ -177,6 +179,67 @@ pub(super) fn memory_preamble(markdown: &str) -> String {
         open = mancer_acp::MEMORY_OPEN,
         close = mancer_acp::MEMORY_CLOSE,
     )
+}
+
+/// Keep a Harn submit inside the byte limit. The user request stays whole.
+///
+/// The memory block is a retrieved reference. It can shrink. The request cannot.
+pub(super) fn fit_harn_prompt(prompt: &str) -> Result<String, &'static str> {
+    if prompt.as_bytes().contains(&0) {
+        return Err("the prompt contains an invalid character");
+    }
+    if prompt.len() <= HARN_SUBMIT_BYTES {
+        return Ok(prompt.to_string());
+    }
+    let user = mancer_protocol::visible_user_text(prompt);
+    if user.len() > HARN_SUBMIT_BYTES {
+        return Err("the request is too large for the agent");
+    }
+    let Some(head) = prompt.strip_suffix(user.as_str()) else {
+        return Err("the prompt is too large for the agent");
+    };
+    let Some(open_at) = head.find(mancer_acp::MEMORY_OPEN) else {
+        return Err("the prompt is too large for the agent");
+    };
+    let close_rel = head[open_at..]
+        .find(mancer_acp::MEMORY_CLOSE)
+        .ok_or("the prompt is too large for the agent")?;
+    let close_at = open_at + close_rel;
+    let system = &head[..open_at];
+    let body_start = open_at + mancer_acp::MEMORY_OPEN.len();
+    let body = &head[body_start..close_at];
+    let suffix = &head[close_at + mancer_acp::MEMORY_CLOSE.len()..];
+    let fixed = system.len()
+        + mancer_acp::MEMORY_OPEN.len()
+        + mancer_acp::MEMORY_CLOSE.len()
+        + suffix.len()
+        + user.len();
+    if fixed > HARN_SUBMIT_BYTES {
+        return drop_memory(system, suffix, &user);
+    }
+    let kept = clip_bytes(body, HARN_SUBMIT_BYTES - fixed);
+    let fitted = format!(
+        "{system}{open}{kept}{close}{suffix}{user}",
+        open = mancer_acp::MEMORY_OPEN,
+        close = mancer_acp::MEMORY_CLOSE,
+    );
+    if fitted.len() > HARN_SUBMIT_BYTES {
+        return Err("the prompt is too large for the agent");
+    }
+    Ok(fitted)
+}
+
+fn drop_memory(system: &str, suffix: &str, user: &str) -> Result<String, &'static str> {
+    let fitted = format!("{system}{user}");
+    if fitted.len() <= HARN_SUBMIT_BYTES {
+        return Ok(fitted);
+    }
+    let fitted = format!("{system}{suffix}{user}");
+    if fitted.len() <= HARN_SUBMIT_BYTES {
+        Ok(fitted)
+    } else {
+        Err("the prompt is too large for the agent")
+    }
 }
 
 pub(super) fn spawn_turn_task(hub: Arc<Hub>, job: TurnJob) {
@@ -512,8 +575,16 @@ async fn run_agent_exec(
     live: bool,
     cancel: CancellationToken,
 ) -> Result<String, String> {
+    let harn_limit = matches!(brain, Brain::Harn(_)) || _agent_name == "harn";
+    let prompt_text = if harn_limit {
+        fit_harn_prompt(prompt_text).map_err(str::to_string)?
+    } else {
+        prompt_text.to_string()
+    };
+    let prompt_text = prompt_text.as_str();
     let failed = Arc::new(Mutex::new(None));
     let transcript = Arc::new(Mutex::new(String::new()));
+    let after_tool = Arc::new(Mutex::new(false));
     let turn_log = TurnLog::open(log, _agent_name, thread_id, folder, prompt_text);
 
     match brain {
@@ -524,8 +595,14 @@ async fn run_agent_exec(
             } else {
                 prompt_text.to_string()
             };
+            let prompt = if harn_limit {
+                fit_harn_prompt(&prompt).map_err(str::to_string)?
+            } else {
+                prompt
+            };
             let update_failed = Arc::clone(&failed);
             let update_transcript = Arc::clone(&transcript);
+            let update_after_tool = Arc::clone(&after_tool);
             let update_hub = Arc::clone(hub);
             let update_lua = Arc::clone(lua);
             let update_source = source.clone();
@@ -546,6 +623,7 @@ async fn run_agent_exec(
                     UpdateKind::Assistant if !shown.is_empty() => {
                         remember_assistant(
                             &update_transcript,
+                            &update_after_tool,
                             &update_hub,
                             &update_source,
                             &shown,
@@ -560,6 +638,7 @@ async fn run_agent_exec(
                                 || !update.tool_output.is_empty()
                                 || !update.changes.is_empty()) =>
                     {
+                        *lock(&update_after_tool) = true;
                         let changes = placed_changes(&update_folder, &update.changes);
                         update_hub.send_event(ServerNotice::Tool {
                             source: update_source.clone(),
@@ -603,11 +682,15 @@ async fn run_agent_exec(
                                 source: update_source.clone(),
                                 used: usage.used,
                                 size: usage.size,
+                                prompt: usage.prompt,
+                                cached: usage.cached,
                             });
                         }
                     }
+                    UpdateKind::ToolCall => {
+                        *lock(&update_after_tool) = true;
+                    }
                     UpdateKind::Assistant
-                    | UpdateKind::ToolCall
                     | UpdateKind::Thinking
                     | UpdateKind::User
                     | UpdateKind::Other => {}
@@ -657,6 +740,7 @@ async fn run_agent_exec(
 
             let update_failed = Arc::clone(&failed);
             let update_transcript = Arc::clone(&transcript);
+            let update_after_tool = Arc::clone(&after_tool);
             let update_hub = Arc::clone(hub);
             let update_lua = Arc::clone(lua);
             let update_source = source.clone();
@@ -684,6 +768,7 @@ async fn run_agent_exec(
                         }
                         remember_assistant(
                             &update_transcript,
+                            &update_after_tool,
                             &update_hub,
                             &update_source,
                             &shown,
@@ -736,16 +821,24 @@ async fn run_agent_exec(
                             false,
                         );
                     }
-                    TurnTrace::Usage { used, size } => {
+                    TurnTrace::Usage {
+                        used,
+                        size,
+                        prompt,
+                        cached,
+                    } => {
                         if live && size > 0 {
                             update_hub.send_event(ServerNotice::Usage {
                                 source: update_source.clone(),
                                 used,
                                 size,
+                                prompt,
+                                cached,
                             });
                         }
                     }
                     TurnTrace::Tool(text) => {
+                        *lock(&update_after_tool) = true;
                         if text.is_empty() {
                             return;
                         }
@@ -797,7 +890,7 @@ async fn run_agent_exec(
                 return Err(message);
             }
             if !reply.streamed && !reply.text.is_empty() {
-                remember_assistant(&transcript, hub, source, &reply.text, live);
+                remember_assistant(&transcript, &after_tool, hub, source, &reply.text, live);
             }
             Ok(reply.text)
         }
@@ -972,15 +1065,29 @@ fn actor_name(source: &TurnSource) -> String {
     }
 }
 
+fn append_assistant_text(stored: &mut String, text: &str, after_tool: &mut bool) {
+    if *after_tool && !stored.is_empty() {
+        if !stored.ends_with('\n') {
+            stored.push('\n');
+        }
+        stored.push('\n');
+    }
+    *after_tool = false;
+    stored.push_str(text);
+}
+
 fn remember_assistant(
     transcript: &Mutex<String>,
+    after_tool: &Mutex<bool>,
     hub: &Hub,
     source: &TurnSource,
     text: &str,
     live: bool,
 ) {
     let mut stored = lock(transcript);
-    stored.push_str(text);
+    let mut boundary = lock(after_tool);
+    append_assistant_text(&mut stored, text, &mut boundary);
+    drop(boundary);
     drop(stored);
     if !live {
         return;
@@ -1356,7 +1463,9 @@ impl Drop for TurnSourceGuard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::placed_changes;
+    use super::{
+        HARN_SUBMIT_BYTES, append_assistant_text, fit_harn_prompt, memory_preamble, placed_changes,
+    };
     use mancer_protocol::FileChange;
     use std::path::Path;
 
@@ -1383,5 +1492,66 @@ mod tests {
         );
         let paths: Vec<&str> = placed.iter().map(|item| item.path.as_str()).collect();
         assert_eq!(paths, ["src/main.rs", "src/lib.rs"]);
+    }
+
+    #[test]
+    fn assistant_replies_split_after_a_tool_and_join_stream_chunks() {
+        let mut stored = String::new();
+        let mut after_tool = false;
+        append_assistant_text(&mut stored, "I started ", &mut after_tool);
+        append_assistant_text(&mut stored, "the wave.", &mut after_tool);
+        assert_eq!(stored, "I started the wave.");
+        after_tool = true;
+        append_assistant_text(&mut stored, "The site is ready.", &mut after_tool);
+        assert_eq!(stored, "I started the wave.\n\nThe site is ready.");
+    }
+
+    #[test]
+    fn an_injected_prompt_fits_the_harn_submit_limit() -> Result<(), String> {
+        let memory = memory_preamble(&"é".repeat(20_000));
+        let prompt = format!("{memory}\n\nstart django as a service");
+        assert!(prompt.len() > HARN_SUBMIT_BYTES);
+        let fitted = fit_harn_prompt(&prompt).map_err(str::to_string)?;
+        assert!(fitted.len() <= HARN_SUBMIT_BYTES, "{}", fitted.len());
+        assert_eq!(
+            mancer_protocol::visible_user_text(&fitted),
+            "start django as a service"
+        );
+        assert!(fitted.starts_with(mancer_acp::MEMORY_OPEN));
+        assert!(fitted.contains(mancer_acp::MEMORY_CLOSE));
+        assert!(fitted.contains("This block is a retrieved reference."));
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_prompt_is_unchanged_by_the_harn_limit() -> Result<(), String> {
+        let prompt = format!("{}\n\ntry again", memory_preamble("Nick"));
+        let fitted = fit_harn_prompt(&prompt).map_err(str::to_string)?;
+        assert_eq!(fitted, prompt);
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_larger_than_the_harn_limit_is_rejected() -> Result<(), String> {
+        let prompt = "a".repeat(HARN_SUBMIT_BYTES + 1);
+        let error = match fit_harn_prompt(&prompt) {
+            Ok(_) => return Err("oversized request was accepted".to_string()),
+            Err(error) => error,
+        };
+        assert_eq!(error, "the request is too large for the agent");
+        Ok(())
+    }
+
+    #[test]
+    fn a_system_fallback_stays_in_front_of_a_clipped_prompt() -> Result<(), String> {
+        let memory = memory_preamble(&"m".repeat(20_000));
+        let typed = format!("{memory}\n\ntry again");
+        let prompt = mancer_acp::wrap_system("Desk rule.", &typed);
+        let fitted = fit_harn_prompt(&prompt).map_err(str::to_string)?;
+        assert!(fitted.len() <= HARN_SUBMIT_BYTES);
+        assert!(fitted.starts_with(mancer_acp::SYSTEM_OPEN));
+        assert!(fitted.contains("Desk rule."));
+        assert_eq!(mancer_protocol::visible_user_text(&fitted), "try again");
+        Ok(())
     }
 }

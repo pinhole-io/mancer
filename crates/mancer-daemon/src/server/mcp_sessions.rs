@@ -138,6 +138,10 @@ impl SessionDesk for McpSessions {
             if permission_exceeds_frame(&ask) {
                 return Decision::Deny;
             }
+            // Lua already returned Ask. The desk setting still decides whether a card opens.
+            if !self.hub.ask_mode().asks(ask.kind) {
+                return Decision::Allow;
+            }
             let spec = ApprovalSpec::from_acp(
                 RequestSource::Mcp {
                     caller: "mcp".to_string(),

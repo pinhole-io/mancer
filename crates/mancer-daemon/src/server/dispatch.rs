@@ -370,12 +370,29 @@ pub(super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedParts) {
             request_id,
             decision,
         } => hub.answer(conn_id, id, &session_id, &request_id, decision),
+        ClientFrame::Answer {
+            id,
+            session_id,
+            request_id,
+            answer,
+        } => hub.answer_question(conn_id, id, &session_id, &request_id, answer),
         ClientFrame::ApprovalList { id, session_id } => {
             if let Err((code, message)) = hub.check_session(conn_id, &session_id) {
                 hub.send_error(conn_id, Some(id), code, message);
                 return;
             }
             let list = hub.list_approvals();
+            match serde_json::to_value(&list) {
+                Ok(val) => hub.send_result(conn_id, id, &val),
+                Err(err) => hub.send_error(conn_id, Some(id), CODE_INTERNAL, &err.to_string()),
+            }
+        }
+        ClientFrame::QuestionList { id, session_id } => {
+            if let Err((code, message)) = hub.check_session(conn_id, &session_id) {
+                hub.send_error(conn_id, Some(id), code, message);
+                return;
+            }
+            let list = hub.list_questions();
             match serde_json::to_value(&list) {
                 Ok(val) => hub.send_result(conn_id, id, &val),
                 Err(err) => hub.send_error(conn_id, Some(id), CODE_INTERNAL, &err.to_string()),

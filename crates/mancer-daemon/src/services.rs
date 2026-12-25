@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mancer_lua::{Reload, Runtime};
-use mancer_services::{Draft, Spec, Supervisor, lua_source};
+use mancer_services::{Draft, Lifetime, Spec, Supervisor, lua_source};
 
 use crate::DaemonError;
 
@@ -32,6 +32,7 @@ pub enum ServiceOp {
     Stop(String),
     Restart(String),
     Persist(String),
+    Delete(String),
 }
 
 pub fn open(lua: &Runtime, start: bool) -> Result<Supervisor, DaemonError> {
@@ -94,6 +95,10 @@ pub fn run(host: &ServiceHost, lua: &Runtime, op: ServiceOp) -> Result<serde_jso
             persist(host, lua, &id)?;
             Ok(serde_json::json!({}))
         }
+        ServiceOp::Delete(id) => {
+            delete(host, lua, &id)?;
+            Ok(serde_json::json!({ "services": status_list(&host.supervisor) }))
+        }
     }
 }
 
@@ -106,6 +111,46 @@ pub fn refresh(host: &ServiceHost, lua: &Runtime) -> Result<Reload, String> {
             .map_err(|error| error.to_string())?;
     }
     Ok(outcome)
+}
+
+fn delete(host: &ServiceHost, lua: &Runtime, id: &str) -> Result<(), String> {
+    let spec = host
+        .supervisor
+        .spec(id)
+        .map_err(|error| error.to_string())?;
+    if matches!(spec.lifetime, Lifetime::Persistent) {
+        forget_agent_spec(host, lua, &spec.name)?;
+        let defined = lua
+            .services()
+            .map_err(|error| error.to_string())?
+            .iter()
+            .any(|item| item.name == spec.name);
+        if defined {
+            return Err("this service is defined in config".to_string());
+        }
+    }
+    if host.supervisor.spec(id).is_ok() {
+        host.supervisor
+            .remove(id)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn forget_agent_spec(host: &ServiceHost, lua: &Runtime, name: &str) -> Result<(), String> {
+    let Some(dir) = host.config_dir.as_deref() else {
+        return Ok(());
+    };
+    let path = dir.join("automations/agent").join(format!("{name}.lua"));
+    if !path.is_file() {
+        return Ok(());
+    }
+    fs::remove_file(&path)
+        .map_err(|source| format!("failed to remove {}: {source}", path.display()))?;
+    match refresh(host, lua)? {
+        Reload::Failed(message) => Err(message),
+        Reload::Same | Reload::Applied => Ok(()),
+    }
 }
 
 fn persist(host: &ServiceHost, lua: &Runtime, id: &str) -> Result<(), String> {
@@ -144,6 +189,10 @@ fn io_message(path: &Path, source: std::io::Error) -> String {
 
 fn status_list(supervisor: &Supervisor) -> Vec<serde_json::Value> {
     supervisor.list().iter().map(status_json).collect()
+}
+
+pub(crate) fn status_value(status: &mancer_services::Status) -> serde_json::Value {
+    status_json(status)
 }
 
 fn status_json(status: &mancer_services::Status) -> serde_json::Value {

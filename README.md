@@ -43,6 +43,11 @@ A second start raises that window.
 It does not open another window.
 Login starts the icon from `~/.config/autostart/mancer-tray.desktop`.
 `mancer --tray` starts the icon without the window.
+The window posts a desktop notification when a thread needs you, finishes, or fails, and that thread is not focused.
+An `ask_user` question waits on a card until you answer or cancel.
+A select question shows one row for each choice.
+A finished `ask_user` card shows the question, each option, and the selected answer.
+The tray posts the same notices after the window closes.
 
 A first launch with no model key opens setup before the desk.
 The steps are the key, appearance, agents, and features.

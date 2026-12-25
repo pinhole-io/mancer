@@ -22,7 +22,23 @@ pub(crate) fn context_window(model: &str) -> u64 {
 /// Builds a [`ContextUsage`] snapshot for `model` and `used` tokens when the model window is known.
 pub(crate) fn context_usage(model: &str, used: u64) -> Option<ContextUsage> {
     let size = context_window(model);
-    (size > 0).then_some(ContextUsage { used, size })
+    (size > 0).then_some(ContextUsage {
+        used,
+        size,
+        prompt: None,
+        cached: None,
+    })
+}
+
+/// Attach last-call cache counts to a context snapshot.
+pub(crate) fn with_last_call_cache(
+    mut usage: ContextUsage,
+    prompt: Option<u64>,
+    cached: Option<u64>,
+) -> ContextUsage {
+    usage.prompt = prompt;
+    usage.cached = cached;
+    usage
 }
 
 /// Returns provider credentials matching `harn`'s SuperGlue gateway configuration,

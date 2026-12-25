@@ -9,7 +9,7 @@ use crate::git::{
 };
 use crate::message::{
     AgentConfig, AskMode, BotConfig, BotId, Decision, FeatureFlags, JobSave, MAX_AGENT_ARGS,
-    MAX_AGENTS, MAX_FS_BYTES, MAX_HOST_FOLDER, MAX_LOG_TEXT, MAX_TERMINAL_WRITE,
+    MAX_AGENTS, MAX_FS_BYTES, MAX_HOST_FOLDER, MAX_LOG_TEXT, MAX_TERMINAL_WRITE, METHOD_ANSWER,
     METHOD_APPROVAL_LIST, METHOD_BOT_DELETE, METHOD_BOT_LIST, METHOD_BOT_LIVE_VIEW,
     METHOD_BOT_PAUSE, METHOD_BOT_RELEASE_TAKEOVER, METHOD_BOT_SAVE, METHOD_BOT_WAKE, METHOD_CANCEL,
     METHOD_CLEAR, METHOD_CONFIG_GET, METHOD_CONFIG_SET, METHOD_DECIDE, METHOD_DELETE, METHOD_EVENT,
@@ -20,16 +20,17 @@ use crate::message::{
     METHOD_GIT_SYNC, METHOD_GIT_UNSTAGE, METHOD_JOB_LIST, METHOD_JOB_PAUSE, METHOD_JOB_REMOVE,
     METHOD_JOB_RESUME, METHOD_JOB_RUN, METHOD_JOB_SAVE, METHOD_MODEL, METHOD_MODELS, METHOD_OPEN,
     METHOD_PATHS, METHOD_PERMISSIONS_GET, METHOD_PERMISSIONS_SET, METHOD_PROMPT,
-    METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST, METHOD_REVIEW_TOSS,
-    METHOD_RULES_DELETE, METHOD_RULES_LIST, METHOD_RULES_PUT, METHOD_SERVICE_LIST,
-    METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART, METHOD_SERVICE_START,
-    METHOD_SERVICE_STOP, METHOD_SETUP_SAVE_KEY, METHOD_SETUP_STATUS, METHOD_START,
-    METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE,
-    METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG, METHOD_THREAD_MOUNT,
-    METHOD_THREAD_REWIND, METHOD_THREADS, METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, OpenTarget,
-    RequestId, RuleApply, ServerNotice, SessionId, SetupKey, TurnSource, WorkspacePlan,
-    parse_setup_key, valid_agent_name, valid_agent_word, valid_host_folder, valid_job_target,
-    valid_terminal_grid, valid_terminal_id, valid_thread_id, valid_workspace_path,
+    METHOD_QUESTION_LIST, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
+    METHOD_REVIEW_TOSS, METHOD_RULES_DELETE, METHOD_RULES_LIST, METHOD_RULES_PUT,
+    METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART,
+    METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_SETUP_SAVE_KEY, METHOD_SETUP_STATUS,
+    METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE,
+    METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG,
+    METHOD_THREAD_MOUNT, METHOD_THREAD_REWIND, METHOD_THREADS, METHOD_WORKTREE_CLEANUP,
+    METHOD_WORKTREE_GET, OpenTarget, RequestId, RuleApply, ServerNotice, SessionId, SetupKey,
+    TurnSource, WorkspacePlan, parse_setup_key, valid_agent_name, valid_agent_word,
+    valid_host_folder, valid_job_target, valid_terminal_grid, valid_terminal_id, valid_thread_id,
+    valid_workspace_path,
 };
 use crate::socket::{MAX_FRAME_BYTES, set_mode};
 
@@ -56,7 +57,17 @@ pub enum ClientFrame {
         request_id: RequestId,
         decision: Decision,
     },
+    Answer {
+        id: u64,
+        session_id: SessionId,
+        request_id: RequestId,
+        answer: crate::message::QuestionAnswer,
+    },
     ApprovalList {
+        id: u64,
+        session_id: SessionId,
+    },
+    QuestionList {
         id: u64,
         session_id: SessionId,
     },
@@ -639,8 +650,21 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
             },
             Err(message) => reject_params(id, message),
         },
+        METHOD_ANSWER => match answer_params(&params) {
+            Ok((session_id, request_id, answer)) => ClientFrame::Answer {
+                id,
+                session_id,
+                request_id,
+                answer,
+            },
+            Err(message) => reject_params(id, message),
+        },
         METHOD_APPROVAL_LIST => match session_params(&params) {
             Ok(session_id) => ClientFrame::ApprovalList { id, session_id },
+            Err(message) => reject_params(id, message),
+        },
+        METHOD_QUESTION_LIST => match session_params(&params) {
+            Ok(session_id) => ClientFrame::QuestionList { id, session_id },
             Err(message) => reject_params(id, message),
         },
         METHOD_THREADS => match session_params(&params) {
@@ -1878,6 +1902,34 @@ fn decide_params(params: &Value) -> Result<(SessionId, RequestId, Decision), Str
     Ok((session_id, request_id, decision))
 }
 
+fn answer_params(
+    params: &Value,
+) -> Result<(SessionId, RequestId, crate::message::QuestionAnswer), String> {
+    let session_id = session_params(params)?;
+    let request_id =
+        RequestId::new(required_str(params, "request_id")?).map_err(|error| error.to_string())?;
+    let cancel = params
+        .get("cancel")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if cancel {
+        return Ok((
+            session_id,
+            request_id,
+            crate::message::QuestionAnswer::Cancel,
+        ));
+    }
+    let text = required_str(params, "text")?;
+    if !crate::message::valid_question_answer(&text) {
+        return Err("invalid question answer".to_string());
+    }
+    Ok((
+        session_id,
+        request_id,
+        crate::message::QuestionAnswer::Text(text),
+    ))
+}
+
 fn reject_params(id: u64, message: String) -> ClientFrame {
     ClientFrame::Reject {
         id: Some(id),
@@ -2404,6 +2456,36 @@ mod tests {
         assert!(matches!(
             approvals,
             ClientFrame::ApprovalList { id: 13, .. }
+        ));
+
+        let answer = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":14,"method":"session/answer","params":{"session_id":"s1","request_id":"q1","text":"blue"}}"#,
+        );
+        assert!(matches!(
+            answer,
+            ClientFrame::Answer {
+                answer: crate::message::QuestionAnswer::Text(text),
+                ..
+            } if text == "blue"
+        ));
+
+        let cancel = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":15,"method":"session/answer","params":{"session_id":"s1","request_id":"q1","cancel":true}}"#,
+        );
+        assert!(matches!(
+            cancel,
+            ClientFrame::Answer {
+                answer: crate::message::QuestionAnswer::Cancel,
+                ..
+            }
+        ));
+
+        let questions = decode_client_frame(
+            br#"{"jsonrpc":"2.0","id":16,"method":"question/list","params":{"session_id":"s1"}}"#,
+        );
+        assert!(matches!(
+            questions,
+            ClientFrame::QuestionList { id: 16, .. }
         ));
 
         let save_job = decode_client_frame(

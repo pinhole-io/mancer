@@ -27,7 +27,7 @@ use crate::Settings;
 use crate::agents::utc_stamp;
 use crate::models::{
     context_usage, default_model_and_thinking, gateway_or_openai_base_url, provider_credentials,
-    resolve_model_list_best_effort, resolve_model_list_strict,
+    resolve_model_list_best_effort, resolve_model_list_strict, with_last_call_cache,
 };
 use crate::server::Hub;
 use crate::titles::state_dir;
@@ -45,6 +45,8 @@ struct StoredBotThread {
     updated_at: String,
     folder: Option<String>,
     used_tokens: u64,
+    prompt_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
 }
 
 pub(crate) struct BotHost {
@@ -406,12 +408,14 @@ impl BotHost {
                 }
                 Ok(turn) => {
                     let reported_used = turn.usage.map(|u| u64::from(u.prompt_tokens));
-                    let final_used = host.record_thread_activity(
+                    let reported_cached = turn.usage.map(|u| u64::from(u.cached_tokens));
+                    let (final_used, prompt_tokens, cached_tokens) = host.record_thread_activity(
                         &bid,
                         DEFAULT_THREAD_ID,
                         Some(&text),
                         None,
                         reported_used,
+                        reported_cached,
                     );
                     let active_model = host
                         .store
@@ -421,11 +425,15 @@ impl BotHost {
                         .and_then(|summary| summary.spec.model)
                         .filter(|m| !m.trim().is_empty())
                         .unwrap_or_else(|| coven::DEFAULT_MODEL.to_string());
-                    if let Some(usage) = context_usage(&active_model, final_used) {
+                    if let Some(usage) = context_usage(&active_model, final_used)
+                        .map(|usage| with_last_call_cache(usage, prompt_tokens, cached_tokens))
+                    {
                         host.hub.send_event(ServerNotice::Usage {
                             source: source.clone(),
                             used: usage.used,
                             size: usage.size,
+                            prompt: usage.prompt,
+                            cached: usage.cached,
                         });
                     }
                 }
@@ -531,7 +539,7 @@ impl BotHost {
                     .map(|p| p.display().to_string())
             });
 
-        let (title, updated_at, resolved_folder, used_tokens) = {
+        let (title, updated_at, resolved_folder, used_tokens, prompt_tokens, cached_tokens) = {
             let mut guard = self.threads.lock().unwrap_or_else(|p| p.into_inner());
             let key = (bot_id.as_str().to_string(), tid.clone());
             let entry = guard.entry(key).or_insert_with(|| StoredBotThread {
@@ -541,6 +549,8 @@ impl BotHost {
                 updated_at: utc_stamp(),
                 folder: default_folder.clone(),
                 used_tokens: 0,
+                prompt_tokens: None,
+                cached_tokens: None,
             });
             if tid == DEFAULT_THREAD_ID {
                 entry.title = summary.spec.name.clone();
@@ -553,6 +563,8 @@ impl BotHost {
                 entry.updated_at.clone(),
                 entry.folder.clone(),
                 entry.used_tokens,
+                entry.prompt_tokens,
+                entry.cached_tokens,
             );
             save_threads(&self.threads_path, &guard);
             out
@@ -565,7 +577,8 @@ impl BotHost {
             summary.spec.thinking.as_deref(),
         )
         .await;
-        let usage = context_usage(&list.current, used_tokens);
+        let usage = context_usage(&list.current, used_tokens)
+            .map(|usage| with_last_call_cache(usage, prompt_tokens, cached_tokens));
         Ok(OpenedThread {
             target: TurnSource::Bot {
                 bot_id: bot_id.clone(),
@@ -633,6 +646,8 @@ impl BotHost {
                 guard.get_mut(&(bot_id.as_str().to_string(), thread_id.to_string()))
             {
                 entry.used_tokens = 0;
+                entry.prompt_tokens = None;
+                entry.cached_tokens = None;
                 save_threads(&self.threads_path, &guard);
             }
         }
@@ -687,11 +702,20 @@ impl BotHost {
             guard
                 .values()
                 .filter(|entry| entry.bot_id == bot_id.as_str())
-                .map(|entry| (entry.thread_id.clone(), entry.used_tokens))
+                .map(|entry| {
+                    (
+                        entry.thread_id.clone(),
+                        entry.used_tokens,
+                        entry.prompt_tokens,
+                        entry.cached_tokens,
+                    )
+                })
                 .collect::<Vec<_>>()
         };
-        for (thread_id, used) in tracked {
-            if let Some(usage) = context_usage(&list.current, used) {
+        for (thread_id, used, prompt, cached) in tracked {
+            if let Some(usage) = context_usage(&list.current, used)
+                .map(|usage| with_last_call_cache(usage, prompt, cached))
+            {
                 self.hub.send_event(ServerNotice::Usage {
                     source: TurnSource::Bot {
                         bot_id: bot_id.clone(),
@@ -699,6 +723,8 @@ impl BotHost {
                     },
                     used: usage.used,
                     size: usage.size,
+                    prompt: usage.prompt,
+                    cached: usage.cached,
                 });
             }
         }
@@ -762,12 +788,14 @@ impl BotHost {
             .await
             .map_err(|err| err.to_string())?;
         let reported_used = outcome.usage.map(|u| u64::from(u.prompt_tokens));
-        let final_used = self.record_thread_activity(
+        let reported_cached = outcome.usage.map(|u| u64::from(u.cached_tokens));
+        let (final_used, prompt_tokens, cached_tokens) = self.record_thread_activity(
             bot_id,
             thread_id,
             Some(prompt),
             effective_folder.as_deref(),
             reported_used,
+            reported_cached,
         );
         let active_model = summary
             .spec
@@ -775,7 +803,9 @@ impl BotHost {
             .as_deref()
             .filter(|m| !m.trim().is_empty())
             .unwrap_or(coven::DEFAULT_MODEL);
-        if let Some(usage) = context_usage(active_model, final_used) {
+        if let Some(usage) = context_usage(active_model, final_used)
+            .map(|usage| with_last_call_cache(usage, prompt_tokens, cached_tokens))
+        {
             self.hub.send_event(ServerNotice::Usage {
                 source: TurnSource::Bot {
                     bot_id: bot_id.clone(),
@@ -783,6 +813,8 @@ impl BotHost {
                 },
                 used: usage.used,
                 size: usage.size,
+                prompt: usage.prompt,
+                cached: usage.cached,
             });
         }
         Ok(outcome.reply)
@@ -824,7 +856,8 @@ impl BotHost {
         first_prompt: Option<&str>,
         folder: Option<&Path>,
         used_tokens: Option<u64>,
-    ) -> u64 {
+        cached_tokens: Option<u64>,
+    ) -> (u64, Option<u64>, Option<u64>) {
         let mut guard = self.threads.lock().unwrap_or_else(|p| p.into_inner());
         let key = (bot_id.as_str().to_string(), thread_id.to_string());
         let fallback_title = first_prompt
@@ -838,17 +871,23 @@ impl BotHost {
             updated_at: utc_stamp(),
             folder: folder.map(|p| p.display().to_string()),
             used_tokens: 0,
+            prompt_tokens: None,
+            cached_tokens: None,
         });
         entry.updated_at = utc_stamp();
         if let Some(tokens) = used_tokens {
             entry.used_tokens = tokens;
+            entry.prompt_tokens = Some(tokens);
+            entry.cached_tokens = cached_tokens;
         }
         if entry.title == bot_id.as_str() && !fallback_title.is_empty() {
             entry.title = fallback_title;
         }
         let final_used = entry.used_tokens;
+        let prompt_tokens = entry.prompt_tokens;
+        let cached_tokens = entry.cached_tokens;
         save_threads(&self.threads_path, &guard);
-        final_used
+        (final_used, prompt_tokens, cached_tokens)
     }
 }
 
@@ -883,6 +922,8 @@ fn load_threads(path: &Path) -> BTreeMap<(String, String), StoredBotThread> {
             .filter(|f| !f.is_empty())
             .map(str::to_string);
         let used_tokens = item.get("used_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let prompt_tokens = item.get("prompt_tokens").and_then(Value::as_u64);
+        let cached_tokens = item.get("cached_tokens").and_then(Value::as_u64);
         map.insert(
             (bot_id.to_string(), thread_id.to_string()),
             StoredBotThread {
@@ -892,6 +933,8 @@ fn load_threads(path: &Path) -> BTreeMap<(String, String), StoredBotThread> {
                 updated_at,
                 folder,
                 used_tokens,
+                prompt_tokens,
+                cached_tokens,
             },
         );
     }
@@ -909,6 +952,8 @@ fn save_threads(path: &Path, map: &BTreeMap<(String, String), StoredBotThread>) 
                 "updated_at": item.updated_at,
                 "folder": item.folder,
                 "used_tokens": item.used_tokens,
+                "prompt_tokens": item.prompt_tokens,
+                "cached_tokens": item.cached_tokens,
             })
         })
         .collect();

@@ -127,7 +127,7 @@ Result:
 
 `plan_title` and `plan_body` are the plan document. `plan_body` is markdown. A missing field is empty. The body holds at most 24,000 characters. The title holds at most 200 characters.
 
-`usage` is the latest context window usage for the thread (`{ "used": 68000, "size": 200000 }`). The field is absent when the agent has not reported usage.
+`usage` is the latest context window usage for the thread (`{ "used": 68000, "size": 200000 }`). Optional `prompt` and `cached` are the last-call prompt tokens and cached prompt tokens. Those fields are absent when the agent did not report them. The `usage` object is absent when the agent has not reported usage.
 
 ### `session/threads`
 
@@ -422,6 +422,67 @@ Params:
 ```
 
 `decision` is `allow`, `allow_always`, or `deny`.
+
+Result: `{}`
+
+If `request_id` is not waiting, `mancerd` returns error `-32003`.
+
+## Question methods
+
+An `ask_user` question waits until the client answers or cancels.
+A text question has an empty `choices` list.
+A boolean or select question lists two or more `choices`.
+
+### `question/list`
+
+Params:
+
+```json
+{ "session_id": "..." }
+```
+
+Result:
+
+```json
+{
+  "questions": [
+    {
+      "id": "q-1",
+      "source": { "kind": "agent", "agent": "harn", "thread_id": "t-1" },
+      "prompt": "What is your favorite color?"
+    },
+    {
+      "id": "q-2",
+      "source": { "kind": "agent", "agent": "harn", "thread_id": "t-1" },
+      "prompt": "Which plan action adds a task?",
+      "choices": [
+        { "value": "add_task", "label": "Create a new task in the plan" },
+        { "value": "update", "label": "Overwrite the whole plan" }
+      ]
+    }
+  ]
+}
+```
+
+`prompt` is at most 16 KiB.
+A choice `value` is at most 256 bytes. A choice `label` is at most 4 KiB.
+
+### `session/answer`
+
+Params for a text reply:
+
+```json
+{ "session_id": "...", "request_id": "q-1", "text": "blue" }
+```
+
+`text` must be non-empty, at most 16 KiB, and free of NUL and control characters.
+For a choice question, `text` must match one choice `value`.
+
+Params to cancel:
+
+```json
+{ "session_id": "...", "request_id": "q-1", "cancel": true }
+```
 
 Result: `{}`
 
@@ -1228,6 +1289,8 @@ Each notification carries a `type` tag in `params`.
 | `error` | optional `source` (`TurnSource`), `message` |
 | `permission_requested` | `request` (`PermissionRequest`) |
 | `approval_resolved` | `request_id`, `decision` (`allow`, `allow_always`, or `deny`) |
+| `question_requested` | `request` (`QuestionRequest`) |
+| `question_resolved` | `request_id` |
 | `bot_changed` | `bot` (`BotSummary`) |
 | `takeover_requested` | `bot_id`, `thread_id`, `reason`, `view_url`, `ws_url` |
 | `service` | `id`, `name`, `state`, `on_crash` |
@@ -1236,7 +1299,7 @@ Each notification carries a `type` tag in `params`.
 | `terminal_output` | `terminal_id`, `data` (base64 bytes) |
 | `terminal_exit` | `terminal_id`, `code` |
 | `commands` | `source` (`TurnSource`), `commands` (slash commands for that thread) |
-| `usage` | `source` (`TurnSource`), `used` (tokens used in the context window), `size` (total context window size in tokens) |
+| `usage` | `source` (`TurnSource`), `used` (tokens used in the context window), `size` (total context window size in tokens), optional `prompt` (last-call prompt tokens), optional `cached` (last-call cached prompt tokens) |
 | `plan` | `source` (`TurnSource`), `entries` (`content`, `priority`, `status`), optional `title`, optional `body` (markdown), optional `replace_body`, optional `replace_steps`. An empty `entries` list and an empty `body`, with both flags false, clears the plan. `replace_body` stores `body` even when it is empty. `replace_steps` stores `entries` even when the list is empty. |
 
 ## Errors

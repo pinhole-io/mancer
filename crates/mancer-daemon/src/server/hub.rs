@@ -15,6 +15,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::CancellationToken;
 
 use super::approvals::PendingApproval;
+use super::questions::PendingQuestion;
 use porque::AppState;
 
 /// Maximum outbound frames buffered per socket connection before eviction.
@@ -58,6 +59,7 @@ pub(crate) struct Hub {
     connections: Mutex<HashMap<ConnId, ConnEntry>>,
     active_turns: Mutex<HashMap<TurnSource, ActiveTurn>>,
     pub(super) approvals: Mutex<BTreeMap<u64, PendingApproval>>,
+    pub(super) questions: Mutex<BTreeMap<u64, PendingQuestion>>,
     bus: Mutex<Vec<BusEvent>>,
     view: Mutex<OpenViewState>,
     next_id: AtomicU64,
@@ -74,6 +76,7 @@ impl Hub {
             connections: Mutex::new(HashMap::new()),
             active_turns: Mutex::new(HashMap::new()),
             approvals: Mutex::new(BTreeMap::new()),
+            questions: Mutex::new(BTreeMap::new()),
             bus: Mutex::new(Vec::new()),
             view: Mutex::new(OpenViewState {
                 open_agent: String::new(),
