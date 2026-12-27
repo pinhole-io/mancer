@@ -162,14 +162,18 @@ ui:
 install:
     #!/usr/bin/env bash
     set -euo pipefail
+    cargo build --locked --release --manifest-path "${PWD}/../harn/Cargo.toml" -p harn --bin harn --features harn/porque,harn/charlotte
     cargo build --locked --release -p mancer-daemon -p mancer-mcp -p mancer-ui
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
         bin_dir="${CARGO_TARGET_DIR}/release"
+        harn_dir="${bin_dir}"
     else
         bin_dir="${PWD}/target/release"
+        harn_dir="${PWD}/../harn/target/release"
     fi
     dest="${HOME}/.local/bin"
     mkdir -p "$dest"
+    install -m 0755 "${harn_dir}/harn" "${dest}/harn"
     install -m 0755 "${bin_dir}/mancerd" "${dest}/mancerd"
     install -m 0755 "${bin_dir}/mancer-mcp" "${dest}/mancer-mcp"
     install -m 0755 "${bin_dir}/mancer" "${dest}/mancer"

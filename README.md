@@ -27,7 +27,7 @@ The client links `mancer-protocol` only. It does not link the daemon.
 From this directory, run `just install`.
 
 `just install` builds the release binaries and copies them to `~/.local/bin`.
-The copies are `mancerd`, `mancer-mcp`, and `mancer`.
+The copies are `harn`, `mancerd`, `mancer-mcp`, and `mancer`.
 It enables the user service `mancerd.service`.
 Login starts `mancerd` in the background.
 It also installs the desktop file `Mancer`.
