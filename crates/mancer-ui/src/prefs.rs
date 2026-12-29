@@ -91,6 +91,9 @@ pub(crate) struct WindowPrefs {
     /// An ACP agent keeps the list it sends.
     #[serde(default)]
     pub picker_models: Vec<String>,
+    /// Voice input device name. Empty uses the system default microphone.
+    #[serde(default)]
+    pub voice_device: String,
     /// The first-launch setup has been finished or skipped.
     #[serde(default)]
     pub setup_done: bool,
@@ -110,6 +113,7 @@ impl Default for WindowPrefs {
             auto_close: true,
             smart_indent: true,
             picker_models: Vec::new(),
+            voice_device: String::new(),
             setup_done: false,
         }
     }
@@ -136,6 +140,7 @@ impl WindowPrefs {
         self.mono_font_family = self.mono_font_family.trim().to_string();
         self.tab_size = self.tab_size.clamp(1, 8);
         self.picker_models = normalize_model_ids(std::mem::take(&mut self.picker_models));
+        self.voice_device = self.voice_device.trim().to_string();
         self
     }
 }
@@ -284,6 +289,7 @@ mod tests {
                 "openai:gpt-5.4".to_string(),
                 "openai:gpt-6-luna".to_string(),
             ],
+            voice_device: "USB Audio Microphone".to_string(),
         };
         save_to(&path, &prefs).unwrap_or_else(|error| panic!("{error:?}"));
         assert_eq!(load_from(&path), prefs);
@@ -297,19 +303,22 @@ mod tests {
         let old = load_from(&path);
         assert_eq!(old.theme, "ink");
         assert!(old.picker_models.is_empty());
+        assert!(old.voice_device.is_empty());
         assert!(!old.setup_done);
         std::fs::write(
             &path,
-            "picker_models = [\" openai:gpt-5.4 \", \"openai:gpt-5.4\", \"\", \"openai:gpt-6-luna\"]\n",
+            "picker_models = [\" openai:gpt-5.4 \", \"openai:gpt-5.4\", \"\", \"openai:gpt-6-luna\"]\nvoice_device = \"  Built-in Mic  \"\n",
         )
         .unwrap_or_else(|error| panic!("{error:?}"));
+        let loaded = load_from(&path);
         assert_eq!(
-            load_from(&path).picker_models,
+            loaded.picker_models,
             vec![
                 "openai:gpt-5.4".to_string(),
                 "openai:gpt-6-luna".to_string()
             ]
         );
+        assert_eq!(loaded.voice_device, "Built-in Mic");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

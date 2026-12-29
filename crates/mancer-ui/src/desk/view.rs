@@ -223,7 +223,10 @@ impl Desk {
         }
 
         let running = self.is_current_running();
-        let ready = !self.is_current_busy() && !self.composer.read(cx).value().trim().is_empty();
+        let voice = self.voice.phase();
+        let ready = !self.is_current_busy()
+            && voice == super::voice::VoicePhase::Idle
+            && !self.composer.read(cx).value().trim().is_empty();
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         let show_mentions = has_folder && self.mention.is_some() && !self.paths.is_empty();
         let paths = if show_mentions {
@@ -285,6 +288,7 @@ impl Desk {
                     usage,
                     ready,
                     running,
+                    voice,
                     focused,
                     show_mentions,
                     paths,

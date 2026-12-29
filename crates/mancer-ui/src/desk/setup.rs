@@ -1,4 +1,4 @@
-//! First-launch setup. It walks through the key, appearance, agents, and features.
+//! First-launch setup. It walks through the key, appearance, agents, features, and voice.
 
 use gpui::{Context, IntoElement, SharedString, div, prelude::*, px, relative};
 use gpui_kit::component::StyledExt as _;
@@ -12,17 +12,20 @@ use super::Desk;
 use super::settings::{self, Section};
 use crate::control::button;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SetupStep {
     Welcome,
     Key,
     Appearance,
     Agents,
     Features,
+    Voice,
     Done,
 }
 
 impl SetupStep {
+    const TOTAL: u8 = 7;
+
     fn title(self) -> &'static str {
         match self {
             Self::Welcome => "Welcome",
@@ -30,6 +33,7 @@ impl SetupStep {
             Self::Appearance => "Appearance",
             Self::Agents => "Agents",
             Self::Features => "Features",
+            Self::Voice => "Voice",
             Self::Done => "Done",
         }
     }
@@ -41,7 +45,8 @@ impl SetupStep {
             Self::Appearance => 3,
             Self::Agents => 4,
             Self::Features => 5,
-            Self::Done => 6,
+            Self::Voice => 6,
+            Self::Done => 7,
         }
     }
 
@@ -51,7 +56,8 @@ impl SetupStep {
             Self::Key => Self::Appearance,
             Self::Appearance => Self::Agents,
             Self::Agents => Self::Features,
-            Self::Features => Self::Done,
+            Self::Features => Self::Voice,
+            Self::Voice => Self::Done,
             Self::Done => Self::Done,
         }
     }
@@ -63,7 +69,8 @@ impl SetupStep {
             Self::Appearance => Self::Key,
             Self::Agents => Self::Appearance,
             Self::Features => Self::Agents,
-            Self::Done => Self::Features,
+            Self::Voice => Self::Features,
+            Self::Done => Self::Voice,
         }
     }
 }
@@ -177,6 +184,12 @@ fn view(desk: &mut Desk, cx: &mut Context<Desk>) -> impl IntoElement {
             ))
         }
         SetupStep::Features => body.child(settings::features(cx, desk.features, true)),
+        SetupStep::Voice => body.child(settings::voice(
+            cx,
+            &desk.voice_devices,
+            desk.voice_devices_loading,
+            true,
+        )),
         SetupStep::Done => body.child(done(cx)),
     };
     let busy = desk.setup_saving || (step == SetupStep::Agents && desk.saving_agents);
@@ -233,7 +246,7 @@ fn header(cx: &mut Context<Desk>, step: SetupStep) -> impl IntoElement {
             div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(format!("Step {} of 6", step.index())),
+                .child(format!("Step {} of {}", step.index(), SetupStep::TOTAL)),
         )
 }
 
@@ -250,6 +263,7 @@ fn intro(cx: &mut Context<Desk>, step: SetupStep) -> impl IntoElement {
         SetupStep::Features => {
             "Each switch turns one part of the desk on. Off stops that part. Saved work stays."
         }
+        SetupStep::Voice => "Choose the microphone used for voice input in the composer.",
         SetupStep::Done => "The desk is next. The tray lists threads that are working.",
     };
     div()
@@ -358,6 +372,9 @@ fn actions(cx: &mut Context<Desk>, step: SetupStep, saving: bool) -> impl IntoEl
                 .disabled(step == SetupStep::Welcome || saving)
                 .on_click(cx.listener(|desk, _, _, cx| {
                     desk.setup_step = desk.setup_step.prev();
+                    if desk.setup_step == SetupStep::Voice {
+                        desk.refresh_voice_devices(cx);
+                    }
                     desk.setup_error.clear();
                     cx.notify();
                 })),
@@ -381,7 +398,7 @@ fn skip_or_next(cx: &mut Context<Desk>, step: SetupStep, saving: bool) -> impl I
                 .disabled(saving)
                 .on_click(cx.listener(|desk, _, _, cx| {
                     desk.setup_error.clear();
-                    desk.advance_setup();
+                    desk.advance_setup(cx);
                     cx.notify();
                 })),
         );
@@ -413,7 +430,7 @@ fn skip_or_next(cx: &mut Context<Desk>, step: SetupStep, saving: bool) -> impl I
                     return;
                 }
                 desk.setup_error.clear();
-                desk.advance_setup();
+                desk.advance_setup(cx);
                 cx.notify();
             })),
     )
@@ -433,8 +450,11 @@ impl Desk {
         cx.notify();
     }
 
-    pub(super) fn advance_setup(&mut self) {
+    pub(super) fn advance_setup(&mut self, cx: &mut Context<Self>) {
         self.setup_step = self.setup_step.next();
+        if self.setup_step == SetupStep::Voice {
+            self.refresh_voice_devices(cx);
+        }
     }
 
     pub(super) fn submit_key(&mut self, cx: &mut Context<Self>) {
@@ -442,7 +462,7 @@ impl Desk {
             let url = self.gateway_url.read(cx).value().to_string();
             let key = self.gateway_key.read(cx).value().to_string();
             if url.trim().is_empty() && key.trim().is_empty() {
-                self.advance_setup();
+                self.advance_setup(cx);
                 cx.notify();
                 return;
             }
@@ -450,7 +470,7 @@ impl Desk {
         } else {
             let key = self.openai_key.read(cx).value().to_string();
             if key.trim().is_empty() {
-                self.advance_setup();
+                self.advance_setup(cx);
                 cx.notify();
                 return;
             }
@@ -490,12 +510,51 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::should_show;
+    use super::{SetupStep, should_show};
 
     #[test]
     fn setup_stays_closed_after_it_is_done() {
         assert!(!should_show(true, false));
         assert!(should_show(false, false));
         assert!(!should_show(false, true));
+    }
+
+    #[test]
+    fn setup_steps_walk_through_voice_before_done() {
+        let mut forward = vec![SetupStep::Welcome];
+        while let Some(&last) = forward.last() {
+            let next = last.next();
+            if next == last {
+                break;
+            }
+            forward.push(next);
+        }
+        assert_eq!(
+            forward,
+            vec![
+                SetupStep::Welcome,
+                SetupStep::Key,
+                SetupStep::Appearance,
+                SetupStep::Agents,
+                SetupStep::Features,
+                SetupStep::Voice,
+                SetupStep::Done,
+            ]
+        );
+        assert_eq!(forward.len(), usize::from(SetupStep::TOTAL));
+        for (idx, step) in forward.iter().enumerate() {
+            assert_eq!(usize::from(step.index()), idx + 1);
+        }
+
+        let mut backward = vec![SetupStep::Done];
+        while let Some(&last) = backward.last() {
+            let prev = last.prev();
+            if prev == last {
+                break;
+            }
+            backward.push(prev);
+        }
+        backward.reverse();
+        assert_eq!(backward, forward);
     }
 }

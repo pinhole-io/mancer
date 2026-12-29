@@ -17,6 +17,7 @@ mod settings;
 mod setup;
 mod transcript;
 mod view;
+mod voice;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -502,12 +503,20 @@ pub(super) struct Desk {
     tree: FileTree,
     editor: Entity<CodeEditor>,
     terminal: Entity<TerminalView>,
+    voice: voice::VoiceState,
+    voice_devices: Vec<String>,
+    voice_devices_loading: bool,
+    voice_devices_task: Option<gpui::Task<()>>,
+    voice_task: Option<gpui::Task<()>>,
     pub(crate) guide: Option<crate::guide::GuideShowcase>,
 }
 
 impl EventEmitter<DeskEvent> for Desk {}
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [Clock, Code, FileDiff, GitBranch, Pencil]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [Clock, Code, FileDiff, GitBranch, MicOff, Pencil]
+);
 
 struct MancerAssets;
 

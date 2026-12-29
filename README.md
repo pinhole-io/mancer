@@ -2,7 +2,7 @@
 
 Mancer is a chief of staff for one developer. This tree is the first slice: a closed daemon, Harn's turn loop, Lua rules, and a GPL desktop client.
 
-The client links `mancer-protocol` only. It does not link the daemon.
+The client links `mancer-protocol`, MIT `skald`, and MIT `superglue`. It does not link the daemon.
 
 ## Licenses
 
@@ -15,6 +15,8 @@ The client links `mancer-protocol` only. It does not link the daemon.
 ## Requirements
 
 - Rust 1.100.1 (`rust-toolchain.toml` pins the channel)
+- Sibling `../skald` and `../superglue` checkouts
+- `libasound2-dev` on Linux for microphone capture
 - `sccache` on `PATH`
 - `mold` on Linux
 - Linux with a Unix socket
@@ -50,7 +52,7 @@ A finished `ask_user` card shows the question, each option, and the selected ans
 The tray posts the same notices after the window closes.
 
 A first launch with no model key opens setup before the desk.
-The steps are the key, appearance, agents, and features.
+The steps are the key, appearance, agents, features, and voice.
 The daemon stores the key in `~/.mancer/credentials`.
 The file mode is `0600`. An environment variable wins over the file.
 Finish or skip opens the desk and does not show setup again.
@@ -107,7 +109,9 @@ export PATH="$PWD/target/debug:$PATH"
 
 `MANCER_SOCKET` selects a socket path. The default path is the daemon socket.
 
-The window shows the transcript, a composer, and Allow / Deny when a permission is waiting.
+The window shows the transcript, a composer, a microphone button for voice input, and Allow / Deny when a permission is waiting.
+
+Click the microphone button to record on the configured input device (or system default, chosen under Settings -> Voice or in setup) and click again to stop. The window transcribes the in-memory WAV clip through `superglue` (using `SUPERGLUE_GATEWAY_URL` and `SUPERGLUE_GATEWAY_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`, `XAI_API_KEY`, or `~/.mancer/credentials`) and inserts the text into the composer without sending.
 
 ## Chief ideas and background runs
 

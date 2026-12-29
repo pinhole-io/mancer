@@ -128,7 +128,6 @@ mod tests {
             "lockbox",
             "porque",
             "jig",
-            "superglue",
             "harn",
         ];
         for (crate_name, path) in manifests {

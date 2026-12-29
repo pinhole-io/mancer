@@ -10,7 +10,8 @@ Chief-of-staff slice at `projects/mancer/`.
 ## Boundary
 
 - `mancer-protocol` is MIT. The client and the daemon both use it.
-- `mancer-ui` is GPL-3.0-only. It depends on `mancer-protocol` and `gpui` only.
+- `mancer-ui` is GPL-3.0-only. It depends on `mancer-protocol`, `gpui`, MIT `skald`, and MIT `superglue` only.
+- Voice audio stays in the window (`skald` capture, `superglue` transcription). The daemon does not receive the clip.
 - `mancer-acp`, `mancer-stub-agent`, `mancer-lua`, `mancer-daemon`, `mancer-mcp`, `mancer-schedule`, and `mancer-services` are closed.
 - Do not add a dependency from `mancer-ui` to a closed crate.
 

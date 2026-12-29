@@ -36,6 +36,7 @@ pub(crate) enum Section {
     Appearance,
     Editor,
     Features,
+    Voice,
     Permissions,
     Rules,
     Models,
@@ -76,6 +77,7 @@ const NAV: &[(&str, Section)] = &[
     ("Appearance", Section::Appearance),
     ("Editor", Section::Editor),
     ("Features", Section::Features),
+    ("Voice", Section::Voice),
     ("Permissions", Section::Permissions),
     ("Rules", Section::Rules),
     ("Models", Section::Models),
@@ -175,6 +177,9 @@ fn nav_row(
             if page == Section::Rules {
                 desk.link.rules();
             }
+            if page == Section::Voice {
+                desk.refresh_voice_devices(cx);
+            }
             cx.notify();
         }))
         .child(label)
@@ -185,6 +190,9 @@ fn page(desk: &mut Desk, cx: &mut Context<Desk>, section: Section, fonts: &[Stri
         Section::Appearance => appearance(cx, fonts, false).into_any_element(),
         Section::Editor => editor(cx).into_any_element(),
         Section::Features => features(cx, desk.features, false).into_any_element(),
+        Section::Voice => {
+            voice(cx, &desk.voice_devices, desk.voice_devices_loading, false).into_any_element()
+        }
         Section::Permissions => permissions_page(desk, cx).into_any_element(),
         Section::Rules => rules_page(desk, cx).into_any_element(),
         Section::Models => models_page(desk, cx).into_any_element(),
@@ -516,6 +524,106 @@ pub(super) fn features(
         return body.into_any_element();
     }
     scroll_page(cx, "Features", false, |_, _| {}, body).into_any_element()
+}
+
+pub(super) fn voice_device_choices(
+    devices: &[String],
+    current: &str,
+) -> Vec<(SharedString, SharedString)> {
+    let mut items = vec![(SharedString::from(""), SharedString::from("System default"))];
+    for name in devices {
+        items.push((
+            SharedString::from(name.clone()),
+            SharedString::from(name.clone()),
+        ));
+    }
+    let current = current.trim();
+    if !current.is_empty() && !devices.iter().any(|name| name == current) {
+        items.push((
+            SharedString::from(current.to_string()),
+            SharedString::from(format!("{current} (unavailable)")),
+        ));
+    }
+    items
+}
+
+fn voice_dirty() -> bool {
+    !prefs::current().voice_device.is_empty()
+}
+
+pub(super) fn voice(
+    cx: &mut Context<Desk>,
+    devices: &[String],
+    loading: bool,
+    bare: bool,
+) -> gpui::AnyElement {
+    let current = prefs::current().voice_device;
+    let options = voice_device_choices(devices, &current);
+    let desk = cx.entity();
+    let reset_desk = desk.clone();
+    let refresh_desk = desk.clone();
+    let device_note = if loading {
+        "Scanning input devices..."
+    } else if devices.is_empty() {
+        "No microphone input devices were detected."
+    } else {
+        "Scan again after connecting or removing a microphone."
+    };
+    let refresh_label = if loading { "Scanning..." } else { "Refresh" };
+    let body = div()
+        .flex()
+        .flex_col()
+        .child(choice_row(
+            cx,
+            ChoiceSpec {
+                title: "Microphone",
+                sentence: "Input device for composer voice recording. System default uses the host default.",
+                id: "settings-voice-device",
+                options,
+                current: SharedString::from(current),
+                scrollable: true,
+            },
+            move |value, _, cx| {
+                prefs::update(|prefs| prefs.voice_device = value.to_string());
+                desk.update(cx, |_, cx| cx.notify());
+            },
+        ))
+        .child(field_row(
+            cx,
+            "Input devices",
+            device_note,
+            button("settings-voice-refresh")
+                .label(refresh_label)
+                .outline()
+                .small()
+                .disabled(loading)
+                .on_click(move |_, _, cx| {
+                    refresh_desk.update(cx, |desk, cx| {
+                        desk.refresh_voice_devices(cx);
+                    });
+                }),
+        ))
+        .child(
+            div()
+                .pt_3()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("Voice transcription uses the SuperGlue gateway or an OpenAI, Groq, or xAI key from the environment or ~/.mancer/credentials."),
+        );
+    if bare {
+        return body.into_any_element();
+    }
+    scroll_page(
+        cx,
+        "Voice",
+        voice_dirty(),
+        move |_, cx| {
+            prefs::update(|prefs| prefs.voice_device.clear());
+            reset_desk.update(cx, |_, cx| cx.notify());
+        },
+        body,
+    )
+    .into_any_element()
 }
 
 const ASK_CHOICES: &[(&str, &str)] = &[
@@ -1502,7 +1610,7 @@ impl Desk {
                 if self.setup_advance_agents {
                     self.setup_advance_agents = false;
                     self.setup_error.clear();
-                    self.advance_setup();
+                    self.advance_setup(cx);
                 } else {
                     cx.emit(DeskEvent::NotifySuccess("Agents saved.".into()));
                 }
@@ -1715,4 +1823,48 @@ pub(super) fn collect_agents(
         });
     }
     Ok(agents)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::SharedString;
+
+    use super::voice_device_choices;
+
+    #[test]
+    fn voice_device_choices_include_system_default_and_missing_saved_device() {
+        let devices = vec!["Built-in Mic".to_string(), "Headset Mic".to_string()];
+        assert_eq!(
+            voice_device_choices(&devices, ""),
+            vec![
+                (SharedString::from(""), SharedString::from("System default")),
+                (
+                    SharedString::from("Built-in Mic"),
+                    SharedString::from("Built-in Mic"),
+                ),
+                (
+                    SharedString::from("Headset Mic"),
+                    SharedString::from("Headset Mic"),
+                ),
+            ]
+        );
+        assert_eq!(
+            voice_device_choices(&devices, "USB Mic"),
+            vec![
+                (SharedString::from(""), SharedString::from("System default")),
+                (
+                    SharedString::from("Built-in Mic"),
+                    SharedString::from("Built-in Mic"),
+                ),
+                (
+                    SharedString::from("Headset Mic"),
+                    SharedString::from("Headset Mic"),
+                ),
+                (
+                    SharedString::from("USB Mic"),
+                    SharedString::from("USB Mic (unavailable)"),
+                ),
+            ]
+        );
+    }
 }

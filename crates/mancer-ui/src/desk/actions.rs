@@ -300,6 +300,11 @@ impl Desk {
             tree,
             editor,
             terminal,
+            voice: voice::VoiceState::Idle,
+            voice_devices: Vec::new(),
+            voice_devices_loading: false,
+            voice_devices_task: None,
+            voice_task: None,
             guide: None,
         }
     }
@@ -593,7 +598,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_current_busy() {
+        if self.is_current_busy() || self.voice.is_active() {
             return;
         }
         let text = text.trim();
@@ -872,6 +877,110 @@ impl Desk {
         let mark = mark.to_string();
         self.composer.update(cx, |composer, cx| {
             composer.insert(&mark, window, cx);
+            composer.focus(window, cx);
+        });
+    }
+
+    pub(super) fn refresh_voice_devices(&mut self, cx: &mut Context<Self>) {
+        if self.voice_devices_loading {
+            return;
+        }
+        self.voice_devices_loading = true;
+        let background = cx.background_executor().clone();
+        self.voice_devices_task = Some(cx.spawn(async move |desk, cx| {
+            let devices = background
+                .spawn(async { skald::list_input_devices() })
+                .await;
+            let _ = desk.update(cx, |desk, cx| {
+                desk.voice_devices = devices;
+                desk.voice_devices_loading = false;
+                desk.voice_devices_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn toggle_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match std::mem::replace(&mut self.voice, voice::VoiceState::Idle) {
+            voice::VoiceState::Idle => {
+                let device = voice::selected_device_name(&crate::prefs::current().voice_device);
+                match skald::VoiceCapture::start(device) {
+                    Ok(capture) => {
+                        self.voice = voice::VoiceState::Recording(capture);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        self.push_note(voice::capture_error_message(&error));
+                        cx.notify();
+                    }
+                }
+            }
+            voice::VoiceState::Recording(capture) => {
+                self.voice = voice::VoiceState::Transcribing;
+                let desk = cx.weak_entity();
+                let background = cx.background_executor().clone();
+                self.voice_task = Some(window.spawn(cx, async move |async_cx| {
+                    let outcome = background
+                        .spawn(async move { voice::stop_and_transcribe(capture) })
+                        .await;
+                    let _ = async_cx.update(|window, cx| {
+                        let _ = desk.update(cx, |desk, cx| {
+                            desk.finish_voice(outcome, window, cx);
+                        });
+                    });
+                }));
+                cx.notify();
+            }
+            voice::VoiceState::Transcribing => {
+                self.voice = voice::VoiceState::Transcribing;
+            }
+        }
+    }
+
+    fn finish_voice(
+        &mut self,
+        outcome: Result<voice::VoiceResult, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.voice = voice::VoiceState::Idle;
+        self.voice_task = None;
+        match outcome {
+            Ok(result) => {
+                if result.text.is_empty() {
+                    self.push_note("No speech was transcribed.");
+                } else {
+                    self.insert_transcript(&result.text, window, cx);
+                    if result.truncated {
+                        self.push_note(
+                            "Voice recording reached the maximum length and was truncated.",
+                        );
+                    }
+                }
+            }
+            Err(message) => {
+                self.push_note(message);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn insert_transcript(
+        &mut self,
+        transcript: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self.composer.read(cx).value().to_string();
+        let insertion = voice::transcript_insertion(&existing, transcript);
+        if insertion.is_empty() {
+            return;
+        }
+        self.composer.update(cx, |composer, cx| {
+            let end = composer.text().len();
+            composer.set_selected_range(end..end, cx);
+            composer.insert(&insertion, window, cx);
             composer.focus(window, cx);
         });
     }

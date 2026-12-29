@@ -222,7 +222,7 @@ impl Desk {
                     if self.setup_saving {
                         self.setup_saving = false;
                         self.setup_error.clear();
-                        self.advance_setup();
+                        self.advance_setup(cx);
                     } else if key_present && !self.setup_forced {
                         self.setup_open = false;
                     } else if super::setup::should_show(

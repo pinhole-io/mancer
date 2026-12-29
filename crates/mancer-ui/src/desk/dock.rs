@@ -1644,6 +1644,11 @@ fn open_or_focus_settings(
     window: &mut Window,
     cx: &mut Context<DockArea>,
 ) {
+    desk.update(cx, |desk, cx| {
+        if desk.section == super::settings::Section::Voice {
+            desk.refresh_voice_devices(cx);
+        }
+    });
     if let Some(id) = find_panel_by_name(area, SettingsPanel::NAME, cx) {
         area.select_panel(id, window, cx);
         return;
