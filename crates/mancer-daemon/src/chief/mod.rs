@@ -1532,4 +1532,119 @@ mod tests {
         assert_eq!(truncated.cached_tokens, None);
         Ok(())
     }
+
+    async fn cache_eval_chief(
+        dir: &std::path::Path,
+        base_url: Option<&str>,
+    ) -> Result<Arc<ChiefHost>, Box<dyn std::error::Error>> {
+        let lua = Arc::new(Runtime::open(None, Arc::new(InMemoryStore::default()))?);
+        let hub = Arc::new(Hub::new(dir.to_path_buf(), Arc::new(Titles::open(None))));
+        let mut settings = Settings::new(dir.to_path_buf(), dir.join("mancer.sock"))
+            .with_config_dir(Some(dir.to_path_buf()));
+        if let Some(url) = base_url {
+            settings.model_base_url = Some(url.to_string());
+            settings.model_api_key = Some("test-key".to_string());
+        }
+        let bots = BotHost::open(
+            &settings,
+            Arc::clone(&lua),
+            Arc::clone(&hub),
+            None,
+            CancellationToken::new(),
+        )
+        .await?;
+        let jobs = Arc::new(JobHost::open(&lua, None)?);
+        let services = ServiceHost::new(open_services(&lua, true)?, None);
+        let chief = ChiefHost::open(
+            &settings,
+            ChiefDeps {
+                hub,
+                lua,
+                bots,
+                jobs,
+                services,
+                sessions: Arc::new(EmptyDesk),
+                porque: None,
+            },
+        )?;
+        chief.state.lock().unwrap_or_else(|p| p.into_inner()).model =
+            coven::DEFAULT_MODEL.to_string();
+        Ok(chief)
+    }
+
+    fn chief_called(chief: &ChiefHost, tool: &str) -> bool {
+        let state = chief.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.threads.get("main").is_some_and(|entry| {
+            entry
+                .transcript
+                .iter()
+                .flat_map(|message| message.tool_calls.iter().flatten())
+                .any(|call| call.function.name == tool)
+        })
+    }
+
+    #[tokio::test]
+    async fn cache_eval_consecutive_chief_turns_reuse_the_prefix()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use jig::cache_eval::{CaptureServer, Reply, check_turns};
+
+        let server = CaptureServer::start(|_, call| {
+            let start = call.current_user_index().unwrap_or(0);
+            if call.has_tools() && !call.history[start..].iter().any(|s| s.tool_result) {
+                Reply::tool("sessions_list", json!({}))
+            } else {
+                Reply::text("The desk has no threads.")
+            }
+        })
+        .await?;
+        let tmp = tempfile::tempdir()?;
+        let chief = cache_eval_chief(tmp.path(), Some(server.url())).await?;
+        let mut turns = Vec::new();
+        for text in ["List the threads.", "List them again.", "Check once more."] {
+            let reply = chief
+                .run_prompt("main", text, None, false, None, CancellationToken::new())
+                .await?;
+            assert_eq!(reply, "The desk has no threads.");
+            turns.push(server.take());
+        }
+        check_turns("mancer chief", &turns, 6)?;
+        assert!(chief_called(&chief, "sessions_list"));
+        assert!(!turns[2][0].earlier_history().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "calls live providers"]
+    async fn cache_eval_live_chief_turns() -> Result<(), Box<dyn std::error::Error>> {
+        use jig::cache_eval::{RECALL_FACT, UsageLog, check_context_followed, check_recall};
+
+        let tmp = tempfile::tempdir()?;
+        let chief = cache_eval_chief(tmp.path(), None).await?;
+        let provider = superglue::providers::parse_model_ref(coven::DEFAULT_MODEL).provider;
+        if !crate::models::provider_credentials(&chief.settings).has_key(provider) {
+            return Err(format!("set {}", provider.env_var_for_key()).into());
+        }
+        let log = UsageLog::attach_live(&chief.completer);
+        let prompts = [
+            format!("Remember this dock code: {RECALL_FACT}. Reply briefly."),
+            "What dock code did I give you? Include that code in a short reply.".to_string(),
+            "Call the sessions_list tool and tell me what it returns.".to_string(),
+            "Say goodbye.".to_string(),
+        ];
+        for (index, prompt) in prompts.iter().enumerate() {
+            log.label(format!("turn {}", index + 1));
+            let reply = chief
+                .run_prompt("main", prompt, None, false, None, CancellationToken::new())
+                .await?;
+            if index == 1 {
+                check_recall(&reply)?;
+            }
+            if index == 2 {
+                assert!(chief_called(&chief, "sessions_list"), "{reply}");
+            }
+            check_context_followed(&reply)?;
+        }
+        log.finish("mancer chief")?;
+        Ok(())
+    }
 }

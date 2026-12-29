@@ -34,6 +34,7 @@ tokio-util = "0.7"
 uuid = { version = "1", features = ["v5"] }
 
 [dev-dependencies]
+jig = { path = "../../../jig", features = ["test-util"] }
 kevin = { path = "../../../kevin/crates/kevin", features = ["test-util"] }
 tempfile = "3"
 wiremock = "0.6"
