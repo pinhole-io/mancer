@@ -700,10 +700,10 @@ impl RulePane {
             origin: String::new(),
             editable: true,
             id: cx.new(|cx| InputState::new(window, cx).placeholder("name")),
-            extra: cx.new(|cx| InputState::new(window, cx)),
+            extra: cx.new(|cx| InputState::new(window, cx).placeholder("description or paths")),
             body: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .auto_grow(3, 8)
+                    .auto_grow(2, 8)
                     .placeholder("Rule text")
             }),
         }
@@ -719,11 +719,11 @@ const RULE_CHOICES: &[(&str, &str)] = &[
 fn rules_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
     let entity = cx.entity();
     let pane = &desk.rule_pane;
-    let mut body = div().flex().flex_col().gap_2().child(
+    let mut body = div().flex().flex_col().gap_1().child(
         div()
-            .text_sm()
+            .text_xs()
             .text_color(cx.theme().muted_foreground)
-            .child("A rule joins the prompt for every Harn agent. Always apply is on every turn. LLM choice is followed when its description fits. Paths apply when the message names a matching path."),
+            .child("A rule joins the prompt for every Harn agent."),
     );
     if !pane.error.is_empty() {
         body = body.child(Alert::error("settings-rules-error", pane.error.clone()));
@@ -758,7 +758,7 @@ fn rules_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
                 .id(SharedString::from(format!("settings-rule-{index}")))
                 .w_full()
                 .px_2()
-                .py_1()
+                .py_0p5()
                 .rounded(cx.theme().radius)
                 .text_sm()
                 .cursor_pointer()
@@ -796,97 +796,72 @@ fn rules_page(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
 }
 
 fn rule_editor(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
-    let entity = cx.entity();
     let pane = &desk.rule_pane;
-    let current = SharedString::from(pane.mode.as_str());
-    let options = RULE_CHOICES
-        .iter()
-        .map(|(value, label)| (SharedString::from(*value), SharedString::from(*label)))
-        .collect();
-    let mode_desk = entity.clone();
-    let mut column = div().flex().flex_col().gap_2();
+    let mut column = div()
+        .id("settings-rule-editor")
+        .debug_selector(|| "settings-rule-editor".to_string())
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .pt_1();
     if pane.editable {
         let id_state = pane.id.clone();
         let body_state = pane.body.clone();
-        column = column
-            .child(div().text_sm().child("Name"))
-            .child(crate::clipboard::primary_input(
-                id_state.clone(),
-                Input::new(&id_state).small(),
-            ))
-            .child(choice_row(
-                cx,
-                ChoiceSpec {
-                    title: "Mode",
-                    sentence: "Always apply joins every prompt. LLM choice follows the description. Paths match an @path.",
-                    id: "settings-rule-mode",
-                    options,
-                    current,
-                    scrollable: false,
-                },
-                move |value, _, cx| {
-                    let Some(mode) = RuleApply::parse(value.as_ref()) else {
-                        return;
-                    };
-                    mode_desk.update(cx, |desk, cx| {
-                        desk.rule_pane.mode = mode;
-                        cx.notify();
-                    });
-                },
-            ));
-        if pane.mode == RuleApply::Choice {
+        let mut top = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                field_slot(id_state.clone())
+                    .id("settings-rule-name")
+                    .debug_selector(|| "settings-rule-name".to_string())
+                    .w(px(180.))
+                    .flex_none(),
+            )
+            .child(rule_mode_button(cx, pane.mode));
+        if pane.mode == RuleApply::Choice || pane.mode == RuleApply::Paths {
             let extra_state = pane.extra.clone();
-            column = column.child(div().text_sm().child("Description")).child(
+            top = top.child(
                 crate::clipboard::primary_input(
                     extra_state.clone(),
                     Input::new(&extra_state).small(),
-                ),
+                )
+                .id("settings-rule-extra")
+                .debug_selector(|| "settings-rule-extra".to_string())
+                .flex_1()
+                .min_w(px(160.)),
             );
         }
-        if pane.mode == RuleApply::Paths {
-            let extra_state = pane.extra.clone();
-            column = column.child(div().text_sm().child("Paths")).child(
-                crate::clipboard::primary_input(
-                    extra_state.clone(),
-                    Input::new(&extra_state).small(),
-                ),
-            );
-        }
-        column =
-            column
-                .child(div().text_sm().child("Text"))
-                .child(crate::clipboard::primary_input(
-                    body_state.clone(),
-                    Textarea::new(&body_state).small(),
-                ));
-        let save_desk = entity.clone();
-        column = column.child(
-            div().flex().gap_2().child(
-                button("settings-save-rule")
-                    .label("Save")
-                    .small()
-                    .primary()
-                    .on_click(cx.listener(move |desk, _, _, cx| {
-                        let _ = &save_desk;
-                        desk.save_rule(cx);
-                        cx.notify();
-                    })),
-            ),
+        column = column.child(top).child(
+            crate::clipboard::primary_input(body_state.clone(), Textarea::new(&body_state).small())
+                .w_full(),
+        );
+        let mut actions = div().flex().items_center().gap_2().child(
+            button("settings-save-rule")
+                .label("Save")
+                .small()
+                .primary()
+                .on_click(cx.listener(|desk, _, _, cx| {
+                    desk.save_rule(cx);
+                    cx.notify();
+                })),
         );
         if !pane.origin.is_empty() {
-            column = column.child(
-                div().child(
-                    button("settings-remove-rule")
-                        .label("Remove")
-                        .small()
-                        .outline()
-                        .on_click(cx.listener(|desk, _, _, cx| {
-                            desk.remove_rule();
-                            cx.notify();
-                        })),
-                ),
+            actions = actions.child(
+                button("settings-remove-rule")
+                    .label("Remove")
+                    .small()
+                    .outline()
+                    .on_click(cx.listener(|desk, _, _, cx| {
+                        desk.remove_rule();
+                        cx.notify();
+                    })),
             );
         }
+        column = column.child(actions);
     } else if let Some(rule) = pane
         .rules
         .iter()
@@ -895,7 +870,7 @@ fn rule_editor(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
         column = column
             .child(
                 div()
-                    .text_sm()
+                    .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child("A project rule stays in the project folder."),
             )
@@ -913,6 +888,45 @@ fn rule_editor(desk: &Desk, cx: &mut Context<Desk>) -> impl gpui::IntoElement {
         column = column.child(div().text_sm().child(rule.body.clone()));
     }
     column
+}
+
+fn rule_mode_button(cx: &mut Context<Desk>, mode: RuleApply) -> impl gpui::IntoElement + use<> {
+    let current = SharedString::from(mode.as_str());
+    let label = SharedString::from(rule_mode_label(mode));
+    let options = RULE_CHOICES
+        .iter()
+        .map(|(value, label)| (SharedString::from(*value), SharedString::from(*label)))
+        .collect::<Vec<_>>();
+    let desk = cx.entity();
+    div()
+        .id("settings-rule-mode-wrap")
+        .debug_selector(|| "settings-rule-mode".to_string())
+        .child(
+            button("settings-rule-mode")
+                .label(label)
+                .dropdown_caret(true)
+                .outline()
+                .small()
+                .accessibility_label(format!("Mode: {}", rule_mode_label(mode)))
+                .dropdown_menu_with_anchor(gpui::Anchor::TopLeft, move |menu, _, _| {
+                    let desk = desk.clone();
+                    menu_rows(
+                        menu,
+                        &options,
+                        current.as_ref(),
+                        false,
+                        move |value, _, cx| {
+                            let Some(mode) = RuleApply::parse(value.as_ref()) else {
+                                return;
+                            };
+                            desk.update(cx, |desk, cx| {
+                                desk.rule_pane.mode = mode;
+                                cx.notify();
+                            });
+                        },
+                    )
+                }),
+        )
 }
 
 fn rule_mode_label(mode: RuleApply) -> &'static str {
@@ -1355,7 +1369,7 @@ pub(super) fn agents(
         .min_w(px(0.))
         .flex()
         .flex_col()
-        .gap_3();
+        .gap_2();
     if !bare {
         body = body.flex_1().h_full().overflow_y_scroll().p_4().child(
             div()
@@ -1384,7 +1398,10 @@ pub(super) fn agents(
     if !error.is_empty() {
         body = body.child(Alert::error("settings-error", error.to_string()));
     }
-    let mut rows = div().flex().flex_col().gap_2();
+    let mut rows = div().flex().flex_col();
+    if !drafts.is_empty() {
+        rows = rows.child(agent_head(cx));
+    }
     for (index, draft) in drafts.iter().enumerate() {
         rows = rows.child(agent_row(cx, index, draft, from_cli));
     }
@@ -1451,9 +1468,34 @@ fn agent_notes(cx: &mut Context<Desk>) -> gpui::Div {
         .gap_1()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child("Each card is a name, a program, and its arguments. This page does not store API keys.")
+        .child("Each row is a name, a program, and its arguments. This page does not store API keys.")
         .child("Claude Code runs claude-agent-acp. Codex runs codex-acp. Cursor runs agent acp.")
         .child("Log in with that CLI before the first prompt. A missing package is installed with npm.")
+}
+
+fn agent_head(cx: &gpui::App) -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_2()
+        .pb_1()
+        .child(agent_col_name().child(field_label(cx, "Name")))
+        .child(agent_col_program().child(field_label(cx, "Program")))
+        .child(agent_col_args().child(field_label(cx, "Arguments")))
+        .child(div().w(px(88.)).flex_shrink_0())
+}
+
+fn agent_col_name() -> gpui::Div {
+    div().w(px(160.)).flex_shrink_0().min_w(px(0.))
+}
+
+fn agent_col_program() -> gpui::Div {
+    div().flex_1().min_w(px(140.))
+}
+
+fn agent_col_args() -> gpui::Div {
+    div().flex_1().min_w(px(120.))
 }
 
 fn agent_row(
@@ -1462,9 +1504,16 @@ fn agent_row(
     draft: &AgentDraft,
     from_cli: bool,
 ) -> impl gpui::IntoElement + use<> {
-    let mut args = div().w_full().flex().flex_wrap().items_center().gap_2();
+    let mut args = div()
+        .id(SharedString::from(format!("settings-agent-args-{index}")))
+        .debug_selector(move || format!("settings-agent-args-{index}"))
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1();
     for (arg_index, field) in draft.args.iter().enumerate() {
-        args = args.child(field_slot(field.clone()).min_w(px(140.)));
+        args = args.child(field_slot(field.clone()).w(px(112.)).flex_none());
         if !from_cli {
             let row = index;
             args = args.child(
@@ -1492,7 +1541,13 @@ fn agent_row(
                 })),
         );
     }
-    let mut end = div().flex().items_center().gap_2();
+    let mut end = div()
+        .w(px(88.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap_1();
     if !draft.state.is_empty() {
         end = end.child(
             div()
@@ -1515,30 +1570,44 @@ fn agent_row(
                 })),
         );
     }
-    let title = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(field_label(cx, "Name"))
-        .child(end);
     let mut block = div()
+        .id(SharedString::from(format!("settings-agent-row-{index}")))
+        .debug_selector(move || format!("settings-agent-row-{index}"))
         .w_full()
         .min_w(px(0.))
-        .p_3()
+        .py_1()
         .flex()
         .flex_col()
+        .gap_1()
+        .border_b_1()
+        .border_color(cx.theme().border);
+    let line = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
         .gap_2()
-        .border_1()
-        .border_color(cx.theme().border)
-        .rounded(cx.theme().radius)
-        .child(title)
-        .child(field_block(draft.name.clone()))
-        .child(field_label(cx, "Program"))
-        .child(field_block(draft.program.clone()))
-        .child(field_label(cx, "Arguments"))
-        .child(args);
+        .child(
+            agent_col_name().child(
+                field_slot(draft.name.clone())
+                    .id(SharedString::from(format!("settings-agent-name-{index}")))
+                    .debug_selector(move || format!("settings-agent-name-{index}"))
+                    .w_full(),
+            ),
+        )
+        .child(
+            agent_col_program().child(
+                field_slot(draft.program.clone())
+                    .id(SharedString::from(format!(
+                        "settings-agent-program-{index}"
+                    )))
+                    .debug_selector(move || format!("settings-agent-program-{index}"))
+                    .w_full(),
+            ),
+        )
+        .child(agent_col_args().child(args))
+        .child(end);
+    block = block.child(line);
     if !draft.error.is_empty() {
         block = block.child(Alert::error(
             SharedString::from(format!("agent-error-{index}")),
@@ -1553,10 +1622,6 @@ fn field_label(cx: &gpui::App, text: &'static str) -> gpui::Div {
         .text_xs()
         .text_color(cx.theme().muted_foreground)
         .child(text)
-}
-
-fn field_block(field: Entity<InputState>) -> gpui::Div {
-    crate::clipboard::primary_input(field.clone(), Input::new(&field).small()).w_full()
 }
 
 fn field_slot(field: Entity<InputState>) -> gpui::Div {
@@ -1828,6 +1893,7 @@ pub(super) fn collect_agents(
 #[cfg(test)]
 mod tests {
     use gpui::SharedString;
+    use mancer_protocol::{PromptRule, RuleApply};
 
     use super::voice_device_choices;
 
@@ -1865,6 +1931,187 @@ mod tests {
                     SharedString::from("USB Mic (unavailable)"),
                 ),
             ]
+        );
+    }
+
+    #[gpui::test]
+    fn agents_page_keeps_name_program_and_arguments_on_one_row(cx: &mut gpui::TestAppContext) {
+        use crate::session::Link;
+        use gpui::{Context, Entity, Render, Window, div, prelude::*, px};
+
+        struct AgentsProbe {
+            desk: Entity<crate::desk::Desk>,
+        }
+
+        impl Render for AgentsProbe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let page = self.desk.update(cx, |desk, cx| {
+                    let names = desk
+                        .drafts
+                        .iter()
+                        .map(|draft| draft.name.read(cx).value().trim().to_string())
+                        .collect::<Vec<_>>();
+                    super::agents(cx, &desk.drafts, &names, false, "", true).into_any_element()
+                });
+                div().w(px(900.)).h(px(640.)).child(page)
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_mancer_theme(cx);
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let desk = cx.new(|cx| crate::desk::Desk::build_for_window(Link::pair().0, window, cx));
+            desk.update(cx, |desk, cx| {
+                desk.drafts = vec![
+                    desk.make_draft("harn", "harn", ["acp"], "running", "", window, cx),
+                    desk.make_draft(
+                        "claude-code",
+                        "claude-agent-acp",
+                        std::iter::empty(),
+                        "running",
+                        "",
+                        window,
+                        cx,
+                    ),
+                    desk.make_draft(
+                        "codex",
+                        "codex-acp",
+                        std::iter::empty(),
+                        "running",
+                        "",
+                        window,
+                        cx,
+                    ),
+                    desk.make_draft("cursor", "agent", ["acp"], "running", "", window, cx),
+                ];
+            });
+            AgentsProbe { desk }
+        });
+        let _ = view;
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let rows = [
+            (
+                "settings-agent-row-0",
+                "settings-agent-name-0",
+                "settings-agent-program-0",
+                "settings-agent-args-0",
+            ),
+            (
+                "settings-agent-row-1",
+                "settings-agent-name-1",
+                "settings-agent-program-1",
+                "settings-agent-args-1",
+            ),
+            (
+                "settings-agent-row-2",
+                "settings-agent-name-2",
+                "settings-agent-program-2",
+                "settings-agent-args-2",
+            ),
+            (
+                "settings-agent-row-3",
+                "settings-agent-name-3",
+                "settings-agent-program-3",
+                "settings-agent-args-3",
+            ),
+        ];
+        for (index, (row_id, name_id, program_id, args_id)) in rows.into_iter().enumerate() {
+            let row = cx
+                .debug_bounds(row_id)
+                .unwrap_or_else(|| panic!("agent row {index} missing"));
+            let name = cx
+                .debug_bounds(name_id)
+                .unwrap_or_else(|| panic!("agent name {index} missing"));
+            let program = cx
+                .debug_bounds(program_id)
+                .unwrap_or_else(|| panic!("agent program {index} missing"));
+            let args = cx
+                .debug_bounds(args_id)
+                .unwrap_or_else(|| panic!("agent arguments {index} missing"));
+            assert!(
+                row.size.height <= px(48.),
+                "agent row {index} is too tall: {row:?}"
+            );
+            assert!(
+                (name.origin.y - program.origin.y).abs() <= px(2.),
+                "name and program left one row: name={name:?} program={program:?}"
+            );
+            assert!(
+                (name.origin.y - args.origin.y).abs() <= px(2.),
+                "name and arguments left one row: name={name:?} args={args:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn rules_editor_keeps_name_and_mode_on_one_row(cx: &mut gpui::TestAppContext) {
+        use crate::session::Link;
+        use gpui::{Context, Entity, Render, Window, div, prelude::*, px};
+
+        struct RulesProbe {
+            desk: Entity<crate::desk::Desk>,
+        }
+
+        impl Render for RulesProbe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let page = self.desk.update(cx, |desk, cx| {
+                    super::rules_page(desk, cx).into_any_element()
+                });
+                div().w(px(900.)).h(px(640.)).child(page)
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_mancer_theme(cx);
+        });
+
+        let rule = PromptRule {
+            id: "style".into(),
+            mode: RuleApply::Always,
+            description: String::new(),
+            paths: Vec::new(),
+            body: "Keep the reply short.".into(),
+            editable: true,
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let desk = cx.new(|cx| crate::desk::Desk::build_for_window(Link::pair().0, window, cx));
+            desk.update(cx, |desk, cx| {
+                desk.rule_pane.loaded = true;
+                desk.rule_pane.rules = vec![rule.clone()];
+                desk.open_rule(&rule, window, cx);
+            });
+            RulesProbe { desk }
+        });
+        let _ = view;
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let Some(name) = cx.debug_bounds("settings-rule-name") else {
+            panic!("rule name missing");
+        };
+        let Some(mode) = cx.debug_bounds("settings-rule-mode") else {
+            panic!("rule mode missing");
+        };
+        let Some(editor) = cx.debug_bounds("settings-rule-editor") else {
+            panic!("rule editor missing");
+        };
+        assert!(
+            editor.size.height <= px(160.),
+            "rule editor is too tall: {editor:?}"
+        );
+        assert!(
+            (name.origin.y - mode.origin.y).abs() <= px(4.),
+            "name and mode left one row: name={name:?} mode={mode:?}"
         );
     }
 }
