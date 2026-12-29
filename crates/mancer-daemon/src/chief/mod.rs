@@ -517,10 +517,8 @@ impl ChiefHost {
             }
             None => None,
         };
+        let stable = chief.system.as_slice();
         let mut volatile = Vec::new();
-        if let Some(system) = chief.system.as_ref().filter(|text| !text.is_empty()) {
-            volatile.push(system.clone());
-        }
         if let Some(pkt) = &porque_packet
             && !pkt.dynamic_prompt_md.trim().is_empty()
         {
@@ -594,6 +592,7 @@ impl ChiefHost {
                 history: &prior_history,
                 transcript: &prior_transcript,
                 user_text,
+                stable,
                 volatile: &volatile,
                 cancel,
                 single: true,
