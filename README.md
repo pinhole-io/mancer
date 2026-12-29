@@ -144,6 +144,7 @@ mancer.permissions.for_source("schedule", {
 cargo fmt
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+bash scripts/check-max-lines.sh
 ```
 
 ## Docs
