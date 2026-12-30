@@ -4,6 +4,8 @@ Mancer is a chief of staff for one developer. This tree is the first slice: a cl
 
 The client links `mancer-protocol`, MIT `skald`, and MIT `superglue`. It does not link the daemon.
 
+Writing: [A GPL editor and a closed daemon cannot share a crate](https://blog.nyoung.dev/posts/a-gpl-editor-and-a-closed-daemon-cannot-share-a-crate/)
+
 ## Licenses
 
 | Path | License |
