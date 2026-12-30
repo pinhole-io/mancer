@@ -87,7 +87,8 @@ pub(in super::super) fn dispatch(conn_id: ConnId, bytes: &[u8], parts: &SharedPa
         | ClientFrame::ServiceStart { .. }
         | ClientFrame::ServiceStop { .. }
         | ClientFrame::ServiceRestart { .. }
-        | ClientFrame::ServicePersist { .. }) => dispatch_service_frame(conn_id, frame, parts),
+        | ClientFrame::ServicePersist { .. }
+        | ClientFrame::ServiceSet { .. }) => dispatch_service_frame(conn_id, frame, parts),
         frame @ (ClientFrame::JobList { .. }
         | ClientFrame::JobRun { .. }
         | ClientFrame::JobPause { .. }

@@ -64,6 +64,16 @@ pub enum RestartPolicy {
     Always,
 }
 
+impl RestartPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::OnFailure => "on-failure",
+            Self::Always => "always",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnCrash {
     Report,
@@ -164,6 +174,7 @@ impl Spec {
         format!("local/{}", self.name)
     }
 
+    /// True when both specs run the same process. Supervision fields are not compared.
     pub fn same_process(&self, other: &Self) -> bool {
         self.name == other.name
             && self.project == other.project
@@ -171,9 +182,6 @@ impl Spec {
             && self.env == other.env
             && self.health == other.health
             && self.depends_on == other.depends_on
-            && self.policy == other.policy
-            && self.max_starts == other.max_starts
-            && self.on_crash == other.on_crash
     }
 }
 
@@ -318,11 +326,7 @@ pub fn lua_source(spec: &Spec) -> String {
         depends.push_str(&lua_string(dep));
     }
     depends.push_str(" }");
-    let policy = match spec.policy {
-        RestartPolicy::Never => "never",
-        RestartPolicy::OnFailure => "on-failure",
-        RestartPolicy::Always => "always",
-    };
+    let policy = spec.policy.as_str();
     format!(
         "mancer.service({{\n  name = {},\n  project = {},\n  run = {},\n  env = {env},\n  health = {health},\n  depends_on = {depends},\n  restart = {{ policy = {}, backoff = \"exp\", max = {} }},\n  on_crash = {},\n}})\n",
         lua_string(&spec.name),

@@ -331,3 +331,146 @@ fn http_health_parses_a_loopback_port() -> Result<(), String> {
     };
     Ok(())
 }
+
+fn alive(pid: &str) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    stat.rsplit_once(')')
+        .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+}
+
+async fn wait_log(supervisor: &Supervisor, id: &str, marker: &str) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let logs = supervisor.logs(id).map_err(|error| error.to_string())?;
+        if logs.contains(marker) {
+            return Ok(logs);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Err(format!("logs never held {marker}"))
+}
+
+#[tokio::test]
+async fn stop_keeps_an_always_restart_service_stopped() -> Result<(), String> {
+    let supervisor = Supervisor::attach();
+    let mut spec = ephemeral("echo up\nsleep 30");
+    spec.policy = RestartPolicy::Always;
+    let status = supervisor
+        .start_ephemeral(spec)
+        .map_err(|error| error.to_string())?;
+    wait_log(&supervisor, &status.id, "up").await?;
+    supervisor
+        .stop(&status.id)
+        .map_err(|error| error.to_string())?;
+    wait_for(&supervisor, &status.id, State::Stopped).await?;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let logs = supervisor.logs(&status.id).unwrap_or_default();
+    let state = supervisor.status(&status.id).map(|row| row.state);
+    supervisor.shutdown().await;
+    if logs.matches("up").count() != 1 || state != Some(State::Stopped) {
+        return Err(format!("the service came back: {logs}"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_reaps_a_grandchild_that_ignores_term() -> Result<(), String> {
+    let supervisor = Supervisor::attach();
+    let spec =
+        ephemeral("sh -c 'trap \"\" TERM; echo grandchild=$$; while :; do sleep 1; done' &\nwait");
+    let status = supervisor
+        .start_ephemeral(spec)
+        .map_err(|error| error.to_string())?;
+    wait_log(&supervisor, &status.id, "grandchild=").await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let logs = supervisor.logs(&status.id).unwrap_or_default();
+    let pid = logs
+        .split("grandchild=")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .ok_or_else(|| format!("no pid in {logs}"))?
+        .trim()
+        .to_string();
+    supervisor
+        .stop(&status.id)
+        .map_err(|error| error.to_string())?;
+    wait_for(&supervisor, &status.id, State::Stopped).await?;
+    let left = alive(&pid);
+    if left {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid])
+            .status();
+    }
+    supervisor.shutdown().await;
+    if left {
+        return Err(format!("grandchild {pid} outlived the stop"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_restart_changes_policy_and_keeps_the_process() -> Result<(), String> {
+    let supervisor = Supervisor::attach();
+    let status = supervisor
+        .start_ephemeral(ephemeral("echo up\nsleep 0.4\nexit 1"))
+        .map_err(|error| error.to_string())?;
+    wait_log(&supervisor, &status.id, "up").await?;
+    let changed = supervisor
+        .set_restart(&status.id, RestartPolicy::Never)
+        .map_err(|error| error.to_string())?;
+    if changed.restart != RestartPolicy::Never || changed.state != State::Running {
+        return Err(format!("status was {changed:?}"));
+    }
+    wait_for(&supervisor, &status.id, State::Failed).await?;
+    let logs = supervisor.logs(&status.id).unwrap_or_default();
+    supervisor.shutdown().await;
+    if logs.matches("up").count() != 1 {
+        return Err(format!("the process ran again: {logs}"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_policy_only_reconcile_keeps_the_process() -> Result<(), String> {
+    let supervisor = Supervisor::attach();
+    let draft = Draft::persistent("api", project(), script("echo once\nsleep 30"));
+    let spec = Spec::parse(draft).map_err(|error| error.to_string())?;
+    supervisor
+        .reconcile(vec![spec.clone()])
+        .map_err(|error| error.to_string())?;
+    let id = spec.id();
+    wait_log(&supervisor, &id, "once").await?;
+    let mut next = spec;
+    next.policy = RestartPolicy::Always;
+    supervisor
+        .reconcile(vec![next])
+        .map_err(|error| error.to_string())?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let logs = supervisor.logs(&id).unwrap_or_default();
+    let policy = supervisor.status(&id).map(|row| row.restart);
+    supervisor.shutdown().await;
+    if logs.matches("once").count() != 1 || policy != Some(RestartPolicy::Always) {
+        return Err(format!("reconcile left {policy:?}: {logs}"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_and_wait_returns_after_the_service_stops() -> Result<(), String> {
+    let supervisor = Supervisor::attach();
+    let status = supervisor
+        .start_ephemeral(ephemeral("echo up\nsleep 30"))
+        .map_err(|error| error.to_string())?;
+    wait_log(&supervisor, &status.id, "up").await?;
+    supervisor
+        .stop_and_wait(&status.id)
+        .map_err(|error| error.to_string())?;
+    let state = supervisor.status(&status.id).map(|row| row.state);
+    supervisor.shutdown().await;
+    if state != Some(State::Stopped) {
+        return Err(format!("state was {state:?}"));
+    }
+    Ok(())
+}

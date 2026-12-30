@@ -110,6 +110,14 @@ impl Desk {
         self.link.service_restart(id);
     }
 
+    pub(in super::super) fn set_service_restart(
+        &mut self,
+        id: String,
+        restart: mancer_protocol::ServiceRestart,
+    ) {
+        self.link.service_set(id, restart);
+    }
+
     pub(in super::super) fn show_review(&mut self, id: String, cx: &mut Context<Self>) {
         if self.review.review_id.as_deref() == Some(id.as_str()) {
             self.review.review_id = None;

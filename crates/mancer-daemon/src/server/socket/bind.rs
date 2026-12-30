@@ -21,6 +21,20 @@ pub(super) fn watch_stop_signals(stop: Arc<AtomicBool>, cancel: CancellationToke
         }
     });
 
+    // `kill` and systemd send SIGTERM. Without a handler the daemon dies at once
+    // and leaves each service running in its own process group.
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        let stop = Arc::clone(&stop);
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            if term.recv().await.is_some() {
+                stop.store(true, Ordering::Relaxed);
+                cancel.cancel();
+            }
+        });
+    }
+
     tokio::spawn(async move {
         while !stop.load(Ordering::Relaxed) {
             tokio::select! {

@@ -16,8 +16,8 @@ mod types;
 pub use job::{
     AgentSection, FsEntry, FsEntryKind, FsFile, FsListing, FsWritten, JobList, JobRun, JobSave,
     JobStatus, ModelList, PathList, PlanStep, ReviewDiff, ReviewList, ReviewRow, ServiceList,
-    ServiceLogs, ServiceStatus, SetupKey, SetupProvider, SetupStatus, TerminalOpened,
-    WorkspacePlan, WorktreeConfig,
+    ServiceLogs, ServiceRestart, ServiceStatus, SetupKey, SetupProvider, SetupStatus,
+    TerminalOpened, WorkspacePlan, WorktreeConfig,
 };
 #[cfg(test)]
 pub use plan::MAX_PLAN_CONTENT;
@@ -69,6 +69,7 @@ pub const METHOD_SERVICE_START: &str = "service/start";
 pub const METHOD_SERVICE_STOP: &str = "service/stop";
 pub const METHOD_SERVICE_RESTART: &str = "service/restart";
 pub const METHOD_SERVICE_PERSIST: &str = "service/persist";
+pub const METHOD_SERVICE_SET: &str = "service/set";
 pub const METHOD_REVIEW_LIST: &str = "review/list";
 pub const METHOD_REVIEW_DIFF: &str = "review/diff";
 pub const METHOD_REVIEW_ACCEPT: &str = "review/accept";

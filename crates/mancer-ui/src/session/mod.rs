@@ -11,8 +11,8 @@ use mancer_protocol::{
     FeatureFlags, FsEntry, FsFile, FsWritten, GitBranchList, GitCommitMessage, GitDiff, GitGraph,
     GitRepoInfo, GitStatus, JobList, JobSave, LiveViewOpened, LogRecord, MAX_LOG_PAGE, ModelList,
     OpenTarget, OpenedThread, PermissionRequest, PromptRule, QuestionAnswer, QuestionRequest,
-    RequestId, ReviewRow, ServerNotice, ServiceStatus, SessionId, SetupKey, ThreadLogPage,
-    ThreadRow, TurnSource, WorkspacePlan, WorktreeConfig, valid_host_folder,
+    RequestId, ReviewRow, ServerNotice, ServiceRestart, ServiceStatus, SessionId, SetupKey,
+    ThreadLogPage, ThreadRow, TurnSource, WorkspacePlan, WorktreeConfig, valid_host_folder,
 };
 
 mod bot;

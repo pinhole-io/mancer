@@ -12,6 +12,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use super::rail::ServiceView;
 use super::*;
 
+mod detail;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StatusKind {
     Running,
@@ -142,6 +144,7 @@ pub(super) fn service_pane_body(
         if is_open {
             let stop_id = service.id.clone();
             let restart_id = service.id.clone();
+            item = item.child(detail::service_detail(cx, service));
             item = item.child(fault_row(cx, &service.id, logs, trace));
             item = item.child(
                 h_flex()

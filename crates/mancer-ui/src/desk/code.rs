@@ -202,6 +202,23 @@ impl Desk {
                 };
                 self.link.fs_read(folder, path.clone());
             }
+            EditorEvent::OpenDefinition { path, folder } => {
+                let open = self.editor.read(cx).contains(path);
+                let open_folder = self.editor.read(cx).folder_of(path);
+                // A read file is filed under the active folder.
+                if !can_open_workspace_path(path)
+                    || active.as_deref() != Some(folder.as_str())
+                    || (open && open_folder != *folder)
+                {
+                    self.editor.update(cx, |editor, _| editor.drop_jump(path));
+                } else if open {
+                    self.editor
+                        .update(cx, |editor, cx| editor.focus_path(path, cx));
+                    cx.emit(DeskEvent::OpenFile(path.clone()));
+                } else {
+                    self.open_changed_file(path, cx);
+                }
+            }
             EditorEvent::PaneClosed => cx.notify(),
         }
     }

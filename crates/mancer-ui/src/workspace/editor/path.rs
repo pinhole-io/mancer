@@ -11,6 +11,7 @@ impl CodeEditor {
             force: Vec::new(),
             wants_focus: false,
             applied: None,
+            linting: lint::Linting::default(),
         }
     }
 
@@ -114,10 +115,12 @@ impl CodeEditor {
         }
         self.conflict = None;
         self.status = "saved".to_string();
+        self.lint_saved(path);
         cx.notify();
     }
 
     pub(crate) fn note_failed(&mut self, path: &str, message: &str, cx: &mut Context<Self>) {
+        self.drop_jump(path);
         if self.tabs.iter().any(|tab| tab.path == path) {
             self.status = message.to_string();
             if message == "the file changed" {
@@ -133,6 +136,7 @@ impl CodeEditor {
 
     pub(super) fn sync_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let options = EditorOptions::current();
+        let mut refreshed = Vec::new();
         for index in 0..self.tabs.len() {
             let needs_create = self.tabs[index].state.is_none();
             if needs_create {
@@ -161,18 +165,25 @@ impl CodeEditor {
                     {
                         tab.dirty = true;
                         editor.status.clear();
+                        editor.hide_hover(cx);
+                        editor.schedule_lint(&path_for_sub, cx);
                         cx.notify();
                     }
                 });
                 self.tabs[index].state = Some(state);
                 self.tabs[index]._sub = Some(sub);
+                refreshed.extend(self.tabs.get(index).map(|tab| tab.path.clone()));
             } else if let Some(pending_text) = self.tabs[index].pending_text.take()
                 && let Some(state) = self.tabs[index].state.clone()
             {
                 state.update(cx, |s, cx| s.set_value(&pending_text, window, cx));
                 self.tabs[index].dirty = false;
                 self.tabs[index].pending = None;
+                refreshed.extend(self.tabs.get(index).map(|tab| tab.path.clone()));
             }
+        }
+        for path in refreshed {
+            self.schedule_lint(&path, cx);
         }
 
         if self.wants_focus {
@@ -183,6 +194,7 @@ impl CodeEditor {
             }
             self.wants_focus = false;
         }
+        self.finish_jump(window, cx);
         if self.applied != Some(options) {
             self.applied = Some(options);
             self.apply_options(options, window, cx);
@@ -190,7 +202,7 @@ impl CodeEditor {
     }
 
     pub(super) fn apply_options(
-        &self,
+        &mut self,
         options: EditorOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -209,6 +221,7 @@ impl CodeEditor {
                 state.set_smart_indent(options.smart_indent, window, cx);
             });
         }
+        self.apply_features(options.features, cx);
     }
 
     pub(super) fn save_path(&mut self, path: &str, overwrite: bool, cx: &mut Context<Self>) {
@@ -232,8 +245,12 @@ impl CodeEditor {
     }
 
     pub(super) fn close_index(&mut self, index: usize, cut: TabCut, cx: &mut Context<Self>) {
+        let closed = self.tabs.get(index).map(|tab| tab.path.clone());
         if !close_tabs(&mut self.tabs, &mut self.active, index, cut) {
             return;
+        }
+        if let Some(path) = closed {
+            self.lint_closed(&path);
         }
         self.conflict = None;
         self.status.clear();

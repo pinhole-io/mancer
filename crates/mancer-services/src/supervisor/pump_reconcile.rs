@@ -27,9 +27,15 @@ impl Supervisor {
                 if let Some((id, slot)) = slots.iter_mut().find(|(_, slot)| {
                     slot.spec.name == spec.name && slot.spec.same_process(spec) && !slot.retire
                 }) {
-                    if !matches!(slot.spec.lifetime, Lifetime::Persistent) {
+                    let changed = slot.spec.policy != spec.policy
+                        || slot.spec.max_starts != spec.max_starts
+                        || slot.spec.on_crash != spec.on_crash;
+                    if changed || !matches!(slot.spec.lifetime, Lifetime::Persistent) {
                         promoted.push(id.clone());
                     }
+                    slot.spec.policy = spec.policy;
+                    slot.spec.max_starts = spec.max_starts;
+                    slot.spec.on_crash = spec.on_crash;
                     slot.spec.lifetime = Lifetime::Persistent;
                     kept.insert(id.clone());
                 } else {
@@ -90,6 +96,24 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Stops the service and blocks until its process group is gone.
+    ///
+    /// Call this off the runtime thread that drives the service task.
+    pub fn stop_and_wait(&self, id: &str) -> Result<(), ServiceError> {
+        self.stop(id)?;
+        let deadline = Instant::now() + IDLE_WAIT;
+        loop {
+            let state = lock(&self.shared.slots).get(id).map(|slot| slot.state);
+            if matches!(state, None | Some(State::Stopped | State::Failed)) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(message("the service did not stop"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Stops the service and drops its record.
     ///
     /// A stopped or failed service has no task left to reap the slot, so this
@@ -103,7 +127,7 @@ impl Supervisor {
             }
         }
         self.retire(id);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + IDLE_WAIT;
         loop {
             if self.drop_if_idle(id) {
                 return Ok(());
@@ -139,18 +163,24 @@ impl Supervisor {
                 .map(|slot| slot.spec.clone())
                 .ok_or_else(|| message("unknown service"))?
         };
-        self.stop(id)?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            let state = lock(&self.shared.slots).get(id).map(|slot| slot.state);
-            if matches!(state, None | Some(State::Stopped) | Some(State::Failed)) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        self.stop_and_wait(id)?;
         let id = self.launch(spec)?;
         self.status(&id)
             .ok_or_else(|| message("the service did not start"))
+    }
+
+    /// Changes the crash-restart policy and leaves the running process alone.
+    pub fn set_restart(&self, id: &str, policy: RestartPolicy) -> Result<Status, ServiceError> {
+        let status = {
+            let mut slots = lock(&self.shared.slots);
+            let Some(slot) = slots.get_mut(id).filter(|slot| !slot.retire) else {
+                return Err(message("unknown service"));
+            };
+            slot.spec.policy = policy;
+            status_of(id, slot)
+        };
+        announce(&self.shared, id);
+        Ok(status)
     }
 
     pub fn list(&self) -> Vec<Status> {
@@ -210,7 +240,7 @@ impl Supervisor {
         for flag in flags {
             flag.signal();
         }
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + IDLE_WAIT;
         while Instant::now() < deadline {
             let busy = lock(&self.shared.slots)
                 .values()

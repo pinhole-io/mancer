@@ -76,6 +76,24 @@ impl Client {
         Ok(())
     }
 
+    /// Change the crash-restart policy of one service.
+    pub fn service_set(
+        &self,
+        session: &SessionId,
+        service_id: &str,
+        restart: ServiceRestart,
+    ) -> Result<ServiceStatus, ProtocolError> {
+        let value = self.call(
+            METHOD_SERVICE_SET,
+            json!({
+                "session_id": session.as_str(),
+                "service_id": service_id,
+                "restart": restart,
+            }),
+        )?;
+        serde_json::from_value(value).map_err(|source| ProtocolError::Json(source.to_string()))
+    }
+
     pub fn reviews(
         &self,
         session: &SessionId,

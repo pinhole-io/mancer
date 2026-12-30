@@ -191,6 +191,7 @@ fn frame_id(frame: &ClientFrame) -> Option<u64> {
         | ClientFrame::ServiceStop { id, .. }
         | ClientFrame::ServiceRestart { id, .. }
         | ClientFrame::ServicePersist { id, .. }
+        | ClientFrame::ServiceSet { id, .. }
         | ClientFrame::ReviewList { id, .. }
         | ClientFrame::ReviewDiff { id, .. }
         | ClientFrame::ReviewAccept { id, .. }
@@ -249,4 +250,56 @@ fn frame_id(frame: &ClientFrame) -> Option<u64> {
         | ClientFrame::WorktreeCleanup { id, .. } => Some(*id),
         ClientFrame::Reject { id, .. } => *id,
     }
+}
+
+#[test]
+fn service_set_round_trips_the_restart_policy() -> Result<(), ProtocolError> {
+    let dir = std::env::temp_dir().join(format!("mancer-protocol-set-{}", std::process::id()));
+    prepare_socket_dir(&dir)?;
+    let path = dir.join("test.sock");
+    let _ = std::fs::remove_file(&path);
+    let io = |source| ProtocolError::Io {
+        path: path.clone(),
+        source,
+    };
+    let listener = UnixListener::bind(&path).map_err(io)?;
+    let server = std::thread::spawn(move || -> Result<(), ProtocolError> {
+        let io = |source| ProtocolError::Io {
+            path: std::path::PathBuf::from("socket"),
+            source,
+        };
+        let (stream, _) = listener.accept().map_err(io)?;
+        let mut write = stream.try_clone().map_err(io)?;
+        let mut read = BufReader::new(stream);
+        let bytes = read_frame(&mut read)?;
+        let ClientFrame::ServiceSet {
+            id,
+            service_id,
+            restart,
+            ..
+        } = decode_client_frame(&bytes)
+        else {
+            return Err(ProtocolError::Message("expected service/set".to_string()));
+        };
+        let row = ServiceStatus {
+            id: service_id,
+            name: "api".to_string(),
+            state: "running".to_string(),
+            port: 41000,
+            on_crash: "report".to_string(),
+            restart,
+        };
+        write_frame(&mut write, &encode_result(id, &row)?)?;
+        let _ = read_frame(&mut read);
+        Ok(())
+    });
+    let client = Client::connect(&path)?;
+    let session = SessionId::new("s-1")?;
+    let row = client.service_set(&session, "local/api", ServiceRestart::Never)?;
+    assert_eq!(row.id, "local/api");
+    assert_eq!(row.restart, ServiceRestart::Never);
+    drop(client);
+    server.join().map_err(|_| ProtocolError::Stopped)??;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
 }

@@ -13,7 +13,16 @@ use gpui_kit::component::input::{Editor, EditorState, InputEvent, TabSize};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 
+mod hover;
+mod install;
+mod jump;
+mod language;
+mod lint;
+mod lsp;
 mod path;
+mod syntax;
+
+pub(crate) use language::language_from_path;
 
 actions!(mancer_editor, [SaveFile]);
 
@@ -30,6 +39,8 @@ pub(crate) enum EditorEvent {
         /// Host folder the file was opened from. Empty means the active folder.
         folder: String,
     },
+    /// Open the file that holds a definition.
+    OpenDefinition { path: String, folder: String },
     /// The last file tab closed.
     PaneClosed,
 }
@@ -43,6 +54,7 @@ pub(crate) struct CodeEditor {
     force: Vec<String>,
     wants_focus: bool,
     applied: Option<EditorOptions>,
+    linting: lint::Linting,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +65,7 @@ struct EditorOptions {
     tab_size: u8,
     auto_close: bool,
     smart_indent: bool,
+    features: lsp::Features,
 }
 
 impl EditorOptions {
@@ -65,6 +78,14 @@ impl EditorOptions {
             tab_size: prefs.tab_size,
             auto_close: prefs.auto_close,
             smart_indent: prefs.smart_indent,
+            features: lsp::Features {
+                // Unit tests must not start the servers of the machine that runs them.
+                servers: prefs.language_servers && !cfg!(test),
+                completion: prefs.completion,
+                actions: prefs.code_actions,
+                hover: prefs.hover,
+                definition: prefs.go_to_definition,
+            },
         }
     }
 }
@@ -79,6 +100,7 @@ struct FileTab {
     pending_text: Option<String>,
     state: Option<Entity<EditorState>>,
     _sub: Option<Subscription>,
+    lint: lint::FileLint,
 }
 
 impl FileTab {
@@ -92,6 +114,7 @@ impl FileTab {
             pending_text: Some(text.to_string()),
             state: None,
             _sub: None,
+            lint: lint::FileLint::default(),
         }
     }
 
@@ -175,8 +198,11 @@ impl CodeEditor {
             root = root.child(conflict_bar(cx, path.to_string()));
         }
 
-        root.child(div().flex_1().min_h(px(0.)).w_full().child(active_editor))
+        let hover = self.hover_card(path, window, cx);
+        root.capture_key_down(cx.listener(|editor, _, _, cx| editor.hide_hover(cx)))
+            .child(div().flex_1().min_h(px(0.)).w_full().child(active_editor))
             .child(status_bar(self, path, cx))
+            .children(hover)
             .into_any_element()
     }
 }
@@ -195,26 +221,6 @@ enum TabCut {
 
 fn tab_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
-}
-
-pub(crate) fn language_from_path(path: &str) -> &'static str {
-    let ext = path
-        .rsplit('.')
-        .next()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    match ext.as_str() {
-        "rs" => "rust",
-        "py" | "pyi" => "python",
-        "js" | "mjs" | "cjs" => "javascript",
-        "ts" | "mts" | "cts" | "tsx" | "jsx" => "typescript",
-        "lua" => "lua",
-        "sh" | "bash" | "zsh" => "bash",
-        "md" | "markdown" => "markdown",
-        "toml" => "toml",
-        "json" | "jsonc" => "json",
-        _ => "text",
-    }
 }
 
 fn close_tabs(tabs: &mut Vec<FileTab>, active: &mut usize, index: usize, cut: TabCut) -> bool {
@@ -286,8 +292,9 @@ fn conflict_bar(cx: &mut Context<CodeEditor>, path: String) -> impl IntoElement 
         )
 }
 
-fn status_bar(editor: &CodeEditor, path: &str, cx: &App) -> impl IntoElement {
+fn status_bar(editor: &CodeEditor, path: &str, cx: &mut Context<CodeEditor>) -> impl IntoElement {
     let tab = editor.tabs.iter().find(|tab| tab.path == path);
+    let lint = tab.map(|tab| lint::lint_status(editor, tab, cx));
     let dirty = tab.is_some_and(|tab| tab.dirty);
     let (path, line, column, language) = tab
         .map(|tab| {
@@ -324,6 +331,8 @@ fn status_bar(editor: &CodeEditor, path: &str, cx: &App) -> impl IntoElement {
         .right(
             h_flex()
                 .gap_3()
+                .items_center()
+                .children(lint)
                 .child(format!("Ln {line}, Col {column}"))
                 .child(language)
                 .when(!state_text.is_empty(), |row| row.child(state_text)),

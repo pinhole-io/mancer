@@ -87,6 +87,21 @@ pub(crate) struct WindowPrefs {
     /// Indent the next line from the line above.
     #[serde(default = "default_true")]
     pub smart_indent: bool,
+    /// Run installed language servers for open files.
+    #[serde(default)]
+    pub language_servers: bool,
+    /// Suggest completions from a language server.
+    #[serde(default = "default_true")]
+    pub completion: bool,
+    /// Offer suggested fixes from a language server.
+    #[serde(default = "default_true")]
+    pub code_actions: bool,
+    /// Show documentation under the pointer.
+    #[serde(default = "default_true")]
+    pub hover: bool,
+    /// Jump to the definition of a symbol.
+    #[serde(default = "default_true")]
+    pub go_to_definition: bool,
     /// Model ids the Mancer picker offers. Empty keeps the full Mancer catalog.
     /// An ACP agent keeps the list it sends.
     #[serde(default)]
@@ -112,6 +127,11 @@ impl Default for WindowPrefs {
             tab_size: default_tab_size(),
             auto_close: true,
             smart_indent: true,
+            language_servers: false,
+            completion: true,
+            code_actions: true,
+            hover: true,
+            go_to_definition: true,
             picker_models: Vec::new(),
             voice_device: String::new(),
             setup_done: false,
@@ -284,6 +304,11 @@ mod tests {
             tab_size: 4,
             auto_close: false,
             smart_indent: false,
+            language_servers: true,
+            completion: false,
+            code_actions: false,
+            hover: false,
+            go_to_definition: false,
             setup_done: false,
             picker_models: vec![
                 "openai:gpt-5.4".to_string(),
@@ -305,6 +330,8 @@ mod tests {
         assert!(old.picker_models.is_empty());
         assert!(old.voice_device.is_empty());
         assert!(!old.setup_done);
+        assert!(!old.language_servers);
+        assert!(old.completion && old.code_actions && old.hover && old.go_to_definition);
         std::fs::write(
             &path,
             "picker_models = [\" openai:gpt-5.4 \", \"openai:gpt-5.4\", \"\", \"openai:gpt-6-luna\"]\nvoice_device = \"  Built-in Mic  \"\n",

@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use super::Desk;
 use super::page_host::{
-    NavSnapshot, PageCursor, PageHost, PollArm, WakeSignal, history_file_path, inspector_base_url,
+    DialogKind, MenuItem, NavSnapshot, OptionMenu, PageCursor, PageHost, PagePrompt, PollArm,
+    PopupSurface, PromptAnswer, ScriptDialog, WakeSignal, history_file_path, inspector_base_url,
     refresh_rate_mhz, resolve_inspector_target_url, unicode_to_keysym,
 };
 use crate::control::{button, icon_button};
@@ -37,6 +38,8 @@ mod history;
 mod mask;
 mod page;
 mod panel;
+mod popup;
+mod prompt;
 
 #[cfg(test)]
 use history::record_history;
@@ -106,6 +109,27 @@ struct PageHandles {
     panel: Rc<RefCell<Option<Entity<BrowserPanel>>>>,
     blur_page: Rc<Cell<bool>>,
     blur_devtools: Rc<Cell<bool>>,
+    popup_slot: Rc<RefCell<PageSlot>>,
+    blur_popup: Rc<Cell<bool>>,
+    popup_target: Rc<Cell<Option<PopupSurface>>>,
+}
+
+/// One of the pages a Browser tab shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageKind {
+    Main,
+    Devtools,
+    Popup,
+}
+
+impl PageHandles {
+    fn slot_for(&self, kind: PageKind) -> &Rc<RefCell<PageSlot>> {
+        match kind {
+            PageKind::Main => &self.slot,
+            PageKind::Devtools => &self.devtools_slot,
+            PageKind::Popup => &self.popup_slot,
+        }
+    }
 }
 
 pub(super) struct BrowserPanel {
@@ -124,6 +148,11 @@ pub(super) struct BrowserPanel {
     history: Vec<HistoryEntry>,
     devtools_open: bool,
     devtools_task: Option<Task<()>>,
+    popup_surface: Option<WindowCompositionSurface>,
+    popup_focus: FocusHandle,
+    popup_title: String,
+    prompt: Option<prompt::OpenPrompt>,
+    prompt_focus: FocusHandle,
     handles: PageHandles,
     _subscription: Subscription,
     _display_subscription: Subscription,

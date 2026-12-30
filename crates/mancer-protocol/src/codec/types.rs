@@ -112,6 +112,12 @@ pub enum ClientFrame {
         session_id: SessionId,
         service_id: String,
     },
+    ServiceSet {
+        id: u64,
+        session_id: SessionId,
+        service_id: String,
+        restart: crate::message::ServiceRestart,
+    },
     ReviewList {
         id: u64,
         session_id: SessionId,

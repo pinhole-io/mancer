@@ -13,6 +13,8 @@ use mancer_services::{Draft, Lifetime, Spec, Supervisor, lua_source};
 
 use crate::DaemonError;
 
+mod restart;
+
 pub struct ServiceHost {
     pub supervisor: Supervisor,
     pub config_dir: Option<PathBuf>,
@@ -32,6 +34,10 @@ pub enum ServiceOp {
     Stop(String),
     Restart(String),
     Persist(String),
+    Set {
+        id: String,
+        restart: mancer_protocol::ServiceRestart,
+    },
     Delete(String),
 }
 
@@ -78,7 +84,7 @@ pub fn run(host: &ServiceHost, lua: &Runtime, op: ServiceOp) -> Result<serde_jso
         }
         ServiceOp::Stop(id) => {
             host.supervisor
-                .stop(&id)
+                .stop_and_wait(&id)
                 .map_err(|error| error.to_string())?;
             Ok(serde_json::json!({}))
         }
@@ -94,6 +100,10 @@ pub fn run(host: &ServiceHost, lua: &Runtime, op: ServiceOp) -> Result<serde_jso
         ServiceOp::Persist(id) => {
             persist(host, lua, &id)?;
             Ok(serde_json::json!({}))
+        }
+        ServiceOp::Set { id, restart } => {
+            let status = restart::set(host, lua, &id, restart)?;
+            Ok(status_json(&status))
         }
         ServiceOp::Delete(id) => {
             delete(host, lua, &id)?;
@@ -202,6 +212,7 @@ fn status_json(status: &mancer_services::Status) -> serde_json::Value {
         state: status.state.as_str().to_string(),
         port: status.port,
         on_crash: status.on_crash.as_str().to_string(),
+        restart: restart::from_policy(status.restart),
     };
     serde_json::to_value(&row).unwrap_or_else(|_| serde_json::json!({}))
 }
@@ -321,5 +332,46 @@ mod tests {
             assert!(started.is_err());
             Ok(())
         })
+    }
+
+    #[test]
+    fn a_persistent_restart_policy_is_saved_to_its_lua_file() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("mancer-svc-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let services = dir.join("services");
+        std::fs::create_dir_all(&services).map_err(|error| error.to_string())?;
+        let project = std::fs::canonicalize(&dir).map_err(|error| error.to_string())?;
+        let file = services.join("api.lua");
+        let source = format!(
+            "-- keep me\nmancer.service({{ name = \"api\", project = \"{}\", run = \"sleep 30\" }})\n",
+            project.display()
+        );
+        std::fs::write(&file, source).map_err(|error| error.to_string())?;
+        let lua = Runtime::open(Some(dir.clone()), Arc::new(InMemoryStore::default()))
+            .map_err(|error| error.to_string())?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let supervisor = runtime
+            .block_on(async { open(&lua, true) })
+            .map_err(|error| error.to_string())?;
+        let host = ServiceHost::new(supervisor, Some(dir.clone()));
+        let row = run(
+            &host,
+            &lua,
+            ServiceOp::Set {
+                id: "local/api".to_string(),
+                restart: mancer_protocol::ServiceRestart::Never,
+            },
+        );
+        runtime.block_on(host.supervisor.shutdown());
+        let saved = std::fs::read_to_string(&file).map_err(|error| error.to_string())?;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(row?["restart"], "never");
+        assert!(saved.starts_with("-- keep me\n"));
+        assert!(saved.contains("policy = \"never\""));
+        Ok(())
     }
 }

@@ -212,6 +212,7 @@ fn a_service_notice_reloads_the_list_for_an_existing_row() {
             state: "running".into(),
             port: 41000,
             on_crash: "report".into(),
+            restart: mancer_protocol::ServiceRestart::OnFailure,
         }],
         service_id: Some("local/api".into()),
         service_logs: "old".into(),

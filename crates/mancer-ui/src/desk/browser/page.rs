@@ -6,15 +6,14 @@ use super::*;
 
 pub(super) fn page_canvas(
     handles: &PageHandles,
-    slot: &Rc<RefCell<PageSlot>>,
-    is_devtools: bool,
+    kind: PageKind,
     surface: WindowCompositionSurface,
 ) -> impl IntoElement {
     let handles = handles.clone();
-    let slot_paint = slot.clone();
+    let slot_paint = handles.slot_for(kind).clone();
     canvas(
         move |bounds, window, cx| {
-            place_page(&handles, is_devtools, window, cx, &surface, bounds);
+            place_page(&handles, kind, window, cx, &surface, bounds);
         },
         move |bounds, _, window, _cx| {
             // The native page blocks the desk hit test, so a cursor on
@@ -36,7 +35,7 @@ pub(super) fn page_canvas(
 
 pub(super) fn place_page(
     handles: &PageHandles,
-    is_devtools: bool,
+    kind: PageKind,
     window: &mut Window,
     cx: &App,
     surface: &WindowCompositionSurface,
@@ -57,10 +56,12 @@ pub(super) fn place_page(
             gpui::DevicePixels((logical.1 as f32 * scale).round().max(1.0) as i32);
     }
     let device = (device_bounds.size.width.0, device_bounds.size.height.0);
-    let (slot, notice) = if is_devtools {
-        (&handles.devtools_slot, &handles.devtools_notice)
+    let slot = handles.slot_for(kind);
+    let is_devtools = kind == PageKind::Devtools;
+    let notice = if is_devtools {
+        &handles.devtools_notice
     } else {
-        (&handles.slot, &handles.notice)
+        &handles.notice
     };
     let mut page = match slot.try_borrow_mut() {
         Ok(page) => page,
@@ -80,6 +81,11 @@ pub(super) fn place_page(
         };
         match open_host(window, cx, surface, size, is_devtools, &url) {
             Ok(host) => {
+                if kind == PageKind::Main
+                    && let Some(target) = handles.popup_target.get()
+                {
+                    host.set_popup_surface(target);
+                }
                 page.pending_url = None;
                 page.host = Some(host);
                 if let Ok(mut note) = notice.try_borrow_mut() {
@@ -114,13 +120,7 @@ pub(super) fn place_page(
 
 /// Drive WebKit on demand from GLib fd readiness while the Browser tab is active.
 pub(super) fn start_page_driver(handles: PageHandles, window: &Window, cx: &App) {
-    let armed_next = handles.armed.clone();
     let driver = handles.driver.clone();
-    let slot = handles.slot;
-    let devtools_slot = handles.devtools_slot;
-    let panel = handles.panel;
-    let blur_page = handles.blur_page;
-    let blur_devtools = handles.blur_devtools;
     let background = cx.background_executor().clone();
     let task = window.spawn(cx, async move |async_cx| {
         enum Step {
@@ -129,34 +129,55 @@ pub(super) fn start_page_driver(handles: PageHandles, window: &Window, cx: &App)
             Stop,
         }
         loop {
-            if !armed_next.get() {
+            if !handles.armed.get() {
                 break;
             }
-            let mut cursor_changed = false;
-            let mut nav_snapshot = None;
-            let focus_page = blur_page.take();
-            let focus_devtools = blur_devtools.take();
-            let step = match (slot.try_borrow(), devtools_slot.try_borrow()) {
-                (Ok(page), Ok(devtools)) => {
-                    let mut hosts = Vec::with_capacity(2);
-                    if let Some(host) = page.host.as_ref() {
-                        hosts.push(host);
-                    }
-                    if let Some(host) = devtools.host.as_ref() {
-                        hosts.push(host);
-                    }
-                    if let Some(first) = hosts.first().copied() {
+            let mut turn = Turn::default();
+            for (kind, flag) in [
+                (PageKind::Main, &handles.blur_page),
+                (PageKind::Devtools, &handles.blur_devtools),
+                (PageKind::Popup, &handles.blur_popup),
+            ] {
+                if flag.take() {
+                    turn.focus = Some(kind);
+                }
+            }
+            let step = match (
+                handles.slot.try_borrow(),
+                handles.devtools_slot.try_borrow(),
+                handles.popup_slot.try_borrow(),
+            ) {
+                (Ok(page), Ok(devtools), Ok(popup)) => {
+                    let shown: Vec<(PageKind, &PageHost)> = [
+                        (PageKind::Main, &page),
+                        (PageKind::Devtools, &devtools),
+                        (PageKind::Popup, &popup),
+                    ]
+                    .into_iter()
+                    .filter_map(|(kind, slot)| slot.host.as_ref().map(|host| (kind, host)))
+                    .collect();
+                    if let Some((_, first)) = shown.first().copied() {
+                        let hosts: Vec<&PageHost> = shown.iter().map(|(_, host)| *host).collect();
                         let poll_arm = PageHost::pump_hosts(&hosts);
-                        if let Some(host) = page.host.as_ref() {
-                            cursor_changed |= host.cursor_changed();
-                            nav_snapshot = host.take_nav_snapshot();
+                        for (kind, host) in shown {
+                            turn.cursor_changed |= host.cursor_changed();
+                            if let Some(change) = host.take_prompt_change() {
+                                turn.prompts.push((kind, change));
+                            }
+                            match kind {
+                                PageKind::Main => {
+                                    turn.nav = host.take_nav_snapshot();
+                                    turn.popup = host.take_popup();
+                                }
+                                PageKind::Popup => {
+                                    turn.popup_nav = host.take_nav_snapshot();
+                                    turn.popup_closed = host.take_close_request();
+                                }
+                                PageKind::Devtools => {}
+                            }
                         }
-                        if let Some(host) = devtools.host.as_ref() {
-                            cursor_changed |= host.cursor_changed();
-                        }
-                        let signal = first.wake_signal();
                         match poll_arm {
-                            PollArm::Wait => Step::Wait(signal),
+                            PollArm::Wait => Step::Wait(first.wake_signal()),
                             PollArm::Yield => Step::Yield,
                         }
                     } else {
@@ -165,24 +186,11 @@ pub(super) fn start_page_driver(handles: PageHandles, window: &Window, cx: &App)
                 }
                 _ => Step::Yield,
             };
-            if focus_page || focus_devtools || cursor_changed || nav_snapshot.is_some() {
-                let entity = panel.borrow().clone();
+            if !turn.is_empty() {
+                let entity = handles.panel.borrow().clone();
                 if let Some(entity) = entity {
                     let _ = async_cx.update(|window, cx| {
-                        entity.update(cx, |this, cx| {
-                            if let Some(snapshot) = nav_snapshot {
-                                this.apply_nav_snapshot(snapshot, window, cx);
-                            }
-                            if focus_page {
-                                this.page_focus.focus(window, cx);
-                            }
-                            if focus_devtools {
-                                this.devtools_focus.focus(window, cx);
-                            }
-                            if cursor_changed {
-                                cx.notify();
-                            }
-                        });
+                        entity.update(cx, |this, cx| this.apply_turn(turn, window, cx));
                     });
                 }
             }
@@ -194,10 +202,34 @@ pub(super) fn start_page_driver(handles: PageHandles, window: &Window, cx: &App)
                 Step::Wait(signal) => signal.wait().await,
             }
         }
-        armed_next.set(false);
+        handles.armed.set(false);
     });
     if let Ok(mut slot) = driver.try_borrow_mut() {
         *slot = Some(task);
+    }
+}
+
+/// What one pump turn changed for the panel.
+#[derive(Default)]
+pub(super) struct Turn {
+    pub(super) focus: Option<PageKind>,
+    pub(super) cursor_changed: bool,
+    pub(super) nav: Option<NavSnapshot>,
+    pub(super) popup: Option<PageHost>,
+    pub(super) popup_nav: Option<NavSnapshot>,
+    pub(super) popup_closed: bool,
+    pub(super) prompts: Vec<(PageKind, Option<PagePrompt>)>,
+}
+
+impl Turn {
+    fn is_empty(&self) -> bool {
+        self.focus.is_none()
+            && !self.cursor_changed
+            && self.nav.is_none()
+            && self.popup.is_none()
+            && self.popup_nav.is_none()
+            && !self.popup_closed
+            && self.prompts.is_empty()
     }
 }
 

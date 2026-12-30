@@ -14,19 +14,14 @@ path = "src/main.rs"
 [dependencies]
 alacritty_terminal = "0.25"
 base64 = "0.22"
+flate2 = "1"
 gpui-kit = { version = "0.11.0", features = [
     "gpui-fast",
-    "tree-sitter-bash",
-    "tree-sitter-javascript",
-    "tree-sitter-lua",
-    "tree-sitter-markdown",
-    "tree-sitter-python",
-    "tree-sitter-rust",
-    "tree-sitter-toml",
-    "tree-sitter-typescript",
+    "tree-sitter-languages",
 ] }
 jiff = "1.0"
 ksni = { version = "0.3.9", features = ["blocking"] }
+lsp-types = { version = "0.97.0", features = ["proposed"] }
 mancer-protocol.workspace = true
 notify-rust = "4.19"
 png = "0.18"
@@ -34,10 +29,13 @@ raw-window-handle = "0.6"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
 skald = { path = "../../../skald" }
 superglue = { path = "../../../superglue", default-features = false }
+tar = { version = "0.4", default-features = false }
 tokio.workspace = true
 toml = "0.8"
+zip = { version = "8", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 gpui-kit = { version = "0.11.0", features = ["gpui-fast", "test-support"] }

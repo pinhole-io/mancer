@@ -84,6 +84,23 @@ pub(super) fn dispatch_service_frame(conn_id: ConnId, frame: ClientFrame, parts:
             &parts.lua,
             ServiceOp::Persist(service_id),
         ),
+        ClientFrame::ServiceSet {
+            id,
+            session_id,
+            service_id,
+            restart,
+        } => service_call(
+            hub,
+            conn_id,
+            id,
+            &session_id,
+            &parts.services,
+            &parts.lua,
+            ServiceOp::Set {
+                id: service_id,
+                restart,
+            },
+        ),
         // `dispatch` routes only the frames above to this helper.
         _ => {}
     }

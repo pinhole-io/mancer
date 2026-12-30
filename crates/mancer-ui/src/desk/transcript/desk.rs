@@ -196,6 +196,14 @@ impl Desk {
                         && (card_active || summary_card.is_some_and(|card| card.output.is_empty()));
                     let finished = !active
                         && (!waiting || summary_card.is_some_and(|card| !card.output.is_empty()));
+                    // Harn always writes output when a child ends, so an empty
+                    // summary after the parent turn means the child never ended.
+                    let summary_output =
+                        if finished && summary_card.is_some() && summary_output.is_empty() {
+                            "Interrupted"
+                        } else {
+                            summary_output
+                        };
                     let status = sub_agent_status_label(active, finished, summary_output, &nested);
                     let open_card = self
                         .open_tool

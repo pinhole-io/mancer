@@ -74,6 +74,12 @@ impl WakeSignal {
         }
     }
 
+    /// Drop a wake that the coming pump turn already answers.
+    pub(super) fn clear(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        state.ready = false;
+    }
+
     pub(in super::super) fn wait(&self) -> WakeFuture {
         WakeFuture {
             signal: self.clone(),

@@ -36,6 +36,38 @@ pub struct ServiceStatus {
     pub state: String,
     pub port: u16,
     pub on_crash: String,
+    /// What the supervisor does after the process exits on its own.
+    #[serde(default)]
+    pub restart: ServiceRestart,
+}
+
+/// Crash-restart policy of one service. A missing value is `OnFailure`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceRestart {
+    Never,
+    #[default]
+    OnFailure,
+    Always,
+}
+
+impl ServiceRestart {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::OnFailure => "on-failure",
+            Self::Always => "always",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "never" => Some(Self::Never),
+            "on-failure" => Some(Self::OnFailure),
+            "always" => Some(Self::Always),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

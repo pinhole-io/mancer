@@ -370,6 +370,58 @@ fn reply_after_finished_wave_does_not_join_previous_reply() -> Result<(), String
     Ok(())
 }
 
+#[test]
+fn new_sentence_after_child_card_starts_a_new_reply() {
+    let mut lines = vec![named_card("agent-abc", "workspace-survey")];
+    append_reply(
+        &mut lines,
+        true,
+        "Stopping here until its result comes back.",
+    );
+    lines.push(named_card("agent-abc-1", "workspace-survey: List ."));
+    append_reply(&mut lines, true, "The workspace is empty");
+    assert!(
+        matches!(&lines[1], Entry::Reply(text) if text == "Stopping here until its result comes back."),
+        "{lines:?}"
+    );
+    assert!(
+        matches!(lines.last(), Some(Entry::Reply(text)) if text == "The workspace is empty"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn new_sentence_after_in_place_child_update_starts_a_new_reply() {
+    let mut lines = vec![named_card("agent-abc", "workspace-survey")];
+    append_reply(
+        &mut lines,
+        true,
+        "Stopping here until its result comes back.",
+    );
+    if let Entry::Tool(card) = &mut lines[0] {
+        card.output = "Done".to_string();
+    }
+    append_reply(&mut lines, true, "The workspace is empty");
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(
+        matches!(&lines[2], Entry::Reply(text) if text == "The workspace is empty"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn spaced_sentence_continuation_joins_across_child_card() {
+    let mut lines = vec![named_card("agent-abc", "workspace-survey")];
+    append_reply(&mut lines, true, "The wave returned.");
+    lines.push(named_card("agent-abc-1", "workspace-survey: List ."));
+    append_reply(&mut lines, true, " Reading the results now.");
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(
+        matches!(&lines[1], Entry::Reply(text) if text == "The wave returned. Reading the results now."),
+        "{lines:?}"
+    );
+}
+
 fn named_card(id: &str, title: &str) -> Entry {
     Entry::Tool(ToolCard {
         id: id.to_string(),

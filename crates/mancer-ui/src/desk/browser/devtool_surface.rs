@@ -67,6 +67,7 @@ impl BrowserPanel {
     pub(super) fn close_devtools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.devtools_open = false;
         self.devtools_task = None;
+        self.forget_prompt(PageKind::Devtools);
         {
             let mut page = self.handles.devtools_slot.borrow_mut();
             page.host = None;
@@ -146,7 +147,7 @@ impl BrowserPanel {
             &composition,
             self.handles.slot.clone(),
             self.handles.blur_page.clone(),
-            false,
+            PageKind::Main,
         );
     }
 
@@ -164,7 +165,7 @@ impl BrowserPanel {
             &composition,
             self.handles.devtools_slot.clone(),
             self.handles.blur_devtools.clone(),
-            true,
+            PageKind::Devtools,
         );
     }
 
@@ -173,47 +174,53 @@ impl BrowserPanel {
         composition: &WindowComposition<'_>,
         slot: Rc<RefCell<PageSlot>>,
         blur_target: Rc<Cell<bool>>,
-        is_devtools: bool,
+        kind: PageKind,
     ) -> Option<WindowCompositionSurface> {
-        let surface = match composition.create_native_surface() {
-            Ok(surface) => surface,
-            Err(_) => {
-                if is_devtools {
+        let surface = composition
+            .create_native_surface()
+            .ok()
+            .and_then(|surface| {
+                if composition
+                    .on_input(surface.id(), move |input| {
+                        dispatch_page_input(&slot, &blur_target, input)
+                    })
+                    .is_err()
+                {
+                    let _ = composition.remove_surface(surface.id());
+                    return None;
+                }
+                Some(surface)
+            });
+        if surface.is_none() {
+            match kind {
+                PageKind::Main => {
+                    self.composition_error = Some("The window cannot host a page.".into());
+                }
+                PageKind::Devtools => {
                     if let Ok(mut note) = self.handles.devtools_notice.try_borrow_mut() {
                         *note = Some("The window cannot host DevTools.".into());
                     }
-                } else {
-                    self.composition_error = Some("The window cannot host a page.".into());
                 }
-                return None;
+                // Without a spare surface the page cannot open popups.
+                PageKind::Popup => {}
             }
-        };
-        if composition
-            .on_input(surface.id(), move |input| {
-                dispatch_page_input(&slot, &blur_target, input)
-            })
-            .is_err()
-        {
-            if is_devtools {
-                if let Ok(mut note) = self.handles.devtools_notice.try_borrow_mut() {
-                    *note = Some("The window cannot host DevTools.".into());
-                }
-            } else {
-                self.composition_error = Some("The window cannot host a page.".into());
-            }
-            let _ = composition.remove_surface(surface.id());
-            return None;
         }
-        Some(surface)
+        surface
     }
 
     pub(super) fn detach(&mut self, window: &mut Window) {
         self.handles.armed.set(false);
         self.devtools_task = None;
         *self.handles.driver.borrow_mut() = None;
+        self.prompt = None;
+        self.handles.popup_target.set(None);
+        self.handles.popup_slot.borrow_mut().host = None;
         self.handles.devtools_slot.borrow_mut().host = None;
         self.handles.slot.borrow_mut().host = None;
         if let Ok(composition) = window.enable_window_composition() {
+            if let Some(surface) = self.popup_surface.take() {
+                let _ = composition.remove_surface(surface.id());
+            }
             if let Some(surface) = self.devtools_surface.take() {
                 let _ = composition.remove_surface(surface.id());
             }
@@ -221,6 +228,7 @@ impl BrowserPanel {
                 let _ = composition.remove_surface(surface.id());
             }
         } else {
+            self.popup_surface = None;
             self.devtools_surface = None;
             self.surface = None;
         }

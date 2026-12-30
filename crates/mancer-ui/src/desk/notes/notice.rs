@@ -35,15 +35,16 @@ impl Desk {
             ServerNotice::TurnEnded { source } => self.on_turn_ended(source, cx),
             ServerNotice::Error { source, message } => {
                 if let Some(source) = source {
+                    let message = SharedString::from(message);
                     if self.thread.target.as_ref() == Some(&source) {
-                        self.push_note(message);
+                        self.push_note(message.clone());
                     } else if let Some(run) = self.runs.get_mut(&source) {
-                        run.lines.push(Entry::Note(message.into()));
+                        run.lines.push(Entry::Note(message.clone()));
                         trim_entry_vec(&mut run.lines, &mut run.tools);
                     } else {
-                        self.push_note(message);
+                        self.push_note(message.clone());
                     }
-                    self.notify_turn_failed(&source, cx);
+                    self.notify_turn_failed(&source, message, cx);
                 } else {
                     self.push_note(message);
                 }

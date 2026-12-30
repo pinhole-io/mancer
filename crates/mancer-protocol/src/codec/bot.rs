@@ -84,6 +84,15 @@ pub(super) fn service_id_params(params: &Value) -> Result<(SessionId, String), S
     Ok((session_id, service_id))
 }
 
+pub(super) fn service_set_params(
+    params: &Value,
+) -> Result<(SessionId, String, crate::message::ServiceRestart), String> {
+    let (session_id, service_id) = service_id_params(params)?;
+    let restart = crate::message::ServiceRestart::parse(&required_str(params, "restart")?)
+        .ok_or_else(|| "restart must be never, on-failure, or always".to_string())?;
+    Ok((session_id, service_id, restart))
+}
+
 pub(super) fn service_start_params(
     params: &Value,
 ) -> Result<(SessionId, String, String, String), String> {

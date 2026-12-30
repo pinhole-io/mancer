@@ -148,6 +148,7 @@ pub fn decode_client_frame(bytes: &[u8]) -> ClientFrame {
         | METHOD_SERVICE_STOP
         | METHOD_SERVICE_RESTART
         | METHOD_SERVICE_PERSIST
+        | METHOD_SERVICE_SET
         | METHOD_REVIEW_LIST
         | METHOD_REVIEW_DIFF
         | METHOD_REVIEW_ACCEPT

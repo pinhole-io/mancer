@@ -26,6 +26,8 @@ impl BrowserPanel {
         let devtools_slot = Rc::new(RefCell::new(PageSlot::new()));
         let slot_display = slot.clone();
         let devtools_display = devtools_slot.clone();
+        let popup_slot = Rc::new(RefCell::new(PageSlot::new()));
+        let popup_display = popup_slot.clone();
         let display_subscription = window.observe_window_display(move |window, cx| {
             let rate = refresh_rate_mhz(window.refresh_interval(cx));
             if let Ok(mut page) = slot_display.try_borrow_mut()
@@ -34,6 +36,11 @@ impl BrowserPanel {
                 host.set_target_refresh_rate(rate);
             }
             if let Ok(mut page) = devtools_display.try_borrow_mut()
+                && let Some(host) = page.host.as_mut()
+            {
+                host.set_target_refresh_rate(rate);
+            }
+            if let Ok(mut page) = popup_display.try_borrow_mut()
                 && let Some(host) = page.host.as_mut()
             {
                 host.set_target_refresh_rate(rate);
@@ -58,7 +65,15 @@ impl BrowserPanel {
             history,
             devtools_open: false,
             devtools_task: None,
+            popup_surface: None,
+            popup_focus: cx.focus_handle(),
+            popup_title: String::new(),
+            prompt: None,
+            prompt_focus: cx.focus_handle(),
             handles: PageHandles {
+                popup_slot,
+                blur_popup: Rc::new(Cell::new(false)),
+                popup_target: Rc::new(Cell::new(None)),
                 slot,
                 notice: Rc::new(RefCell::new(None)),
                 devtools_slot,
@@ -104,6 +119,7 @@ impl BrowserPanel {
     pub(super) fn open_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.rejected = None;
         self.history_open = false;
+        self.close_popup(window, cx);
         self.current_url = url.to_string();
         let shown = url.to_string();
         self.address

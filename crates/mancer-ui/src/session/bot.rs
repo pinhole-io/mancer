@@ -200,6 +200,10 @@ impl Link {
         let _ = self.commands.send(Command::ServiceRestart(id));
     }
 
+    pub(crate) fn service_set(&self, id: String, restart: ServiceRestart) {
+        let _ = self.commands.send(Command::ServiceSet { id, restart });
+    }
+
     pub(crate) fn review_diff(&self, folder: String, id: String) {
         let _ = self.commands.send(Command::ReviewDiff { folder, id });
     }

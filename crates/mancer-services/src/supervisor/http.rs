@@ -65,6 +65,7 @@ pub(super) async fn command_ok(spec: &Spec, port: u16, run: &str) -> bool {
     command.stdout(Stdio::null());
     command.stderr(Stdio::null());
     command.kill_on_drop(true);
+    command.process_group(0);
     let Ok(mut child) = command.spawn() else {
         return false;
     };

@@ -80,6 +80,10 @@ pub(crate) enum Command {
     ServiceLogs(String),
     ServiceStop(String),
     ServiceRestart(String),
+    ServiceSet {
+        id: String,
+        restart: ServiceRestart,
+    },
     ReviewDiff {
         folder: String,
         id: String,

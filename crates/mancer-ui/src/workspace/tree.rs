@@ -9,7 +9,9 @@ use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use mancer_protocol::{FsEntry, FsEntryKind};
 
+use super::file_look::file_look;
 use crate::desk::Desk;
+use crate::theme::ansi16;
 
 const PLACEHOLDER_PREFIX: &str = "__mancer_placeholder__:";
 
@@ -177,16 +179,6 @@ pub(crate) fn view(cx: &mut Context<Desk>, file_tree: &FileTree) -> impl gpui::I
             let is_open = entry.is_expanded();
             let desk = desk.clone();
 
-            let icon_name = if is_folder {
-                if is_open {
-                    IconName::FolderOpen
-                } else {
-                    IconName::Folder
-                }
-            } else {
-                IconName::File
-            };
-
             let mut row = h_flex()
                 .w_full()
                 .min_w(px(0.))
@@ -209,11 +201,13 @@ pub(crate) fn view(cx: &mut Context<Desk>, file_tree: &FileTree) -> impl gpui::I
                 row = row.child(div().w(px(12.)).flex_none());
             }
             if !is_placeholder {
-                row = row.child(Icon::new(icon_name).xsmall().text_color(if selected {
-                    cx.theme().foreground
-                } else {
-                    cx.theme().muted_foreground
-                }));
+                let look = file_look(path.as_ref(), is_folder, is_open);
+                let color = match look.color {
+                    Some(ansi) => ansi16(ansi.index()).into(),
+                    None if selected => cx.theme().foreground,
+                    None => cx.theme().muted_foreground,
+                };
+                row = row.child(Icon::new(look.icon).xsmall().text_color(color));
             }
             row = row.child(
                 div()

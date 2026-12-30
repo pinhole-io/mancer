@@ -54,12 +54,20 @@ impl Desk {
         }
     }
 
-    pub(super) fn notify_turn_failed(&mut self, source: &TurnSource, cx: &mut Context<Self>) {
-        if self.turn_outcomes.contains_key(source) {
+    pub(super) fn notify_turn_failed(
+        &mut self,
+        source: &TurnSource,
+        message: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(outcome) = self.turn_outcomes.get_mut(source) {
+            if let TurnOutcome::Failed(kept) = outcome {
+                *kept = message;
+            }
             return;
         }
         self.turn_outcomes
-            .insert(source.clone(), TurnOutcome::Failed);
+            .insert(source.clone(), TurnOutcome::Failed(message));
         let title = self.thread_title_for(source);
         let notice = crate::notify::build_thread_notice(
             crate::notify::NoticeKind::Failed,
@@ -152,6 +160,9 @@ impl Desk {
             }
         } else if !keep_lines {
             self.lines = mapped_history;
+            if let Some(TurnOutcome::Failed(message)) = self.turn_outcomes.get(&target) {
+                self.lines.push(Entry::Note(message.clone()));
+            }
             self.tools.clear();
             self.tool_open = None;
             self.open_tool = None;

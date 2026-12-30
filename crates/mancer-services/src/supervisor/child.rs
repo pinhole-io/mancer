@@ -16,13 +16,16 @@ pub(super) async fn wait_child(
         port,
     } = *watch;
     let every = health_every(&spec.health);
+    let group = child.id();
     loop {
         tokio::select! {
+            biased;
             () = stop.cancelled() => {
                 stop_child(child).await;
                 return None;
             }
             status = child.wait() => {
+                reap_group(group).await;
                 return status.ok().and_then(|status| status.code());
             }
             chunk = pumps.recv() => {
@@ -32,7 +35,17 @@ pub(super) async fn wait_child(
             }
             () = tokio::time::sleep(every) => {
                 let alive = child.id().is_some();
-                let healthy = alive && health_ok(spec, port).await;
+                let healthy = if alive {
+                    tokio::select! {
+                        () = stop.cancelled() => {
+                            stop_child(child).await;
+                            return None;
+                        }
+                        healthy = health_ok(spec, port) => healthy,
+                    }
+                } else {
+                    false
+                };
                 let state = if healthy { State::Running } else { State::Unhealthy };
                 set_state(shared, id, generation, state);
             }
@@ -144,10 +157,52 @@ pub(super) async fn stop_child(child: &mut Child) {
         return;
     };
     signal_group(pid, 15);
-    if tokio::time::timeout(STOP_WAIT, child.wait()).await.is_err() {
+    let deadline = tokio::time::Instant::now() + STOP_WAIT;
+    if tokio::time::timeout_at(deadline, child.wait())
+        .await
+        .is_err()
+    {
         signal_group(pid, 9);
         let _ = child.wait().await;
     }
+    end_group(pid, deadline).await;
+}
+
+/// Ends the members a finished leader left in its process group.
+async fn reap_group(group: Option<u32>) {
+    let Some(pid) = group else {
+        return;
+    };
+    if !group_alive(pid) {
+        return;
+    }
+    signal_group(pid, 15);
+    end_group(pid, tokio::time::Instant::now() + STOP_WAIT).await;
+}
+
+async fn end_group(pid: u32, deadline: tokio::time::Instant) {
+    if group_gone_by(pid, deadline).await {
+        return;
+    }
+    signal_group(pid, 9);
+    group_gone_by(pid, tokio::time::Instant::now() + KILL_WAIT).await;
+}
+
+async fn group_gone_by(pid: u32, deadline: tokio::time::Instant) -> bool {
+    while group_alive(pid) {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
+fn group_alive(pid: u32) -> bool {
+    i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .is_some_and(|pid| rustix::process::test_kill_process_group(pid).is_ok())
 }
 
 pub(super) fn signal_group(pid: u32, signal: i32) {

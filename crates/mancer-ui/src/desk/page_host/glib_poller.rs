@@ -80,7 +80,7 @@ impl GlibPoller {
 
     pub(super) fn arm_next(&mut self, has_pending: bool) -> PollArm {
         if self.open_prepare.is_some() {
-            self.finish_prepared(true);
+            self.begin_turn();
         }
         let acquired = unsafe {
             // SAFETY: called on the GPUI main thread for the default context.
@@ -155,6 +155,15 @@ impl GlibPoller {
         *guard = PollRequest::Poll { fds, timeout_ms };
         condvar.notify_one();
         PollArm::Wait
+    }
+
+    /// Close the open poll cycle before a pump turn.
+    ///
+    /// The worker wakes the driver when its poll ends. A wake left over from
+    /// that poll would end the next wait at once and spin the main thread.
+    pub(super) fn begin_turn(&mut self) {
+        self.finish_prepared(true);
+        self.wake.clear();
     }
 
     pub(super) fn pause(&mut self) {

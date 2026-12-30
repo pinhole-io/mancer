@@ -309,6 +309,18 @@ pub(crate) fn app_key_bindings(cx: &gpui::App) -> Vec<KeyBinding> {
         bind_key("secondary-`", Box::new(ToggleTerminal), None, cx),
         bind_key("secondary-shift-g", Box::new(ToggleGit), None, cx),
         bind_key("secondary-s", Box::new(SaveFile), Some("CodeEditor"), cx),
+        bind_key(
+            "ctrl-space",
+            Box::new(gpui_kit::component::input::ShowCompletions),
+            Some("CodeEditor"),
+            cx,
+        ),
+        bind_key(
+            "f12",
+            Box::new(gpui_kit::component::input::GoToDefinition),
+            Some("CodeEditor"),
+            cx,
+        ),
         // Standard CUA and hardware clipboard keys for gpui-kit inputs.
         bind_key("ctrl-insert", Box::new(Copy), Some("Input"), cx),
         bind_key("copy", Box::new(Copy), Some("Input"), cx),

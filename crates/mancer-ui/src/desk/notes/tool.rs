@@ -197,6 +197,7 @@ pub(super) fn apply_service(
             state,
             port: 0,
             on_crash,
+            restart: mancer_protocol::ServiceRestart::default(),
         });
     }
     link.services();

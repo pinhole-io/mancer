@@ -34,10 +34,11 @@ pub(super) fn poll_worker(shared: Arc<(Mutex<PollRequest>, Condvar)>, wake: Wake
                 condvar.notify_all();
                 return;
             }
+            // Wake before `Done` is visible, so `begin_turn` can drop this wake.
+            wake.wake();
             *guard = PollRequest::Done { fds };
             condvar.notify_all();
         }
-        wake.wake();
     }
 }
 
@@ -108,6 +109,9 @@ impl HostInner {
             cursor_dirty: AtomicBool::new(false),
             nav: Mutex::new(NavSnapshot::default()),
             nav_dirty: AtomicBool::new(false),
+            prompt: RefCell::default(),
+            popup: RefCell::default(),
+            close_requested: Cell::new(false),
             scale_wait: Cell::new(0),
             viewport_dirty: Cell::new(true),
             started_at: Instant::now(),
@@ -302,6 +306,9 @@ impl HostInner {
 
     pub(super) fn shutdown(&mut self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        pause_shared_poller(false);
+        self.answer_prompt(PromptAnswer::Dismiss);
+        self.drop_pending_popup();
         let self_ptr = self as *mut HostInner as *mut c_void;
         let manager = self.user_content_manager;
         self.user_content_manager = ptr::null_mut();

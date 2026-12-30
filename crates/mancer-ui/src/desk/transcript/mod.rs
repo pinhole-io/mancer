@@ -117,18 +117,47 @@ pub(super) enum Entry {
 
 pub(super) fn append_reply(lines: &mut Vec<Entry>, sending: bool, text: &str) {
     if sending {
-        if let Some(Entry::Reply(current)) = lines.last_mut() {
-            current.push_str(text);
-            return;
-        }
-        if let Some(reply_index) = active_reply_across_child_steps(lines)
-            && let Some(Entry::Reply(current)) = lines.get_mut(reply_index)
+        let target = if matches!(lines.last(), Some(Entry::Reply(_))) {
+            Some(lines.len() - 1)
+        } else {
+            active_reply_across_child_steps(lines)
+        };
+        if let Some(reply_index) = target
+            && let Some(Entry::Reply(current)) = lines.get(reply_index)
         {
-            current.push_str(text);
-            return;
+            // A sub-agent card updates in place, so a new lead reply can follow
+            // the previous one with no entry between them.
+            let split = starts_new_reply(current, text)
+                && turn_has_sub_agent(lines.get(..reply_index).unwrap_or_default());
+            if !split && let Some(Entry::Reply(current)) = lines.get_mut(reply_index) {
+                current.push_str(text);
+                return;
+            }
         }
     }
     lines.push(Entry::Reply(text.to_string()));
+}
+
+/// True when `current` ends a sentence and `next` opens another one with no
+/// whitespace between them. One stream puts a space or newline there.
+fn starts_new_reply(current: &str, next: &str) -> bool {
+    let ended = current.trim_end_matches(['*', '_', '`', '"', '\'', ')', ']']);
+    if !ended.ends_with(['.', '!', '?', '…']) {
+        return false;
+    }
+    let opened = next.trim_start_matches(['*', '_', '`', '#', '"', '\'', '(', '[']);
+    opened.chars().next().is_some_and(char::is_uppercase)
+}
+
+fn turn_has_sub_agent(lines: &[Entry]) -> bool {
+    lines
+        .iter()
+        .rev()
+        .take_while(|entry| !matches!(entry, Entry::User(_)))
+        .any(|entry| {
+            matches!(entry, Entry::Tool(card)
+                if sub_agent_summary_card(card).is_some() || sub_agent_card(card).is_some())
+        })
 }
 
 /// Find a trailing active reply only when every entry after it is a step from

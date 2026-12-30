@@ -23,14 +23,14 @@ use crate::message::{
     METHOD_QUESTION_LIST, METHOD_REVIEW_ACCEPT, METHOD_REVIEW_DIFF, METHOD_REVIEW_LIST,
     METHOD_REVIEW_TOSS, METHOD_RULES_DELETE, METHOD_RULES_LIST, METHOD_RULES_PUT,
     METHOD_SERVICE_LIST, METHOD_SERVICE_LOGS, METHOD_SERVICE_PERSIST, METHOD_SERVICE_RESTART,
-    METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_SETUP_SAVE_KEY, METHOD_SETUP_STATUS,
-    METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN, METHOD_TERMINAL_RESIZE,
-    METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREAD_COMMENT, METHOD_THREAD_LOG,
-    METHOD_THREAD_MOUNT, METHOD_THREAD_REWIND, METHOD_THREADS, METHOD_WORKTREE_CLEANUP,
-    METHOD_WORKTREE_GET, OpenTarget, RequestId, RuleApply, ServerNotice, SessionId, SetupKey,
-    TurnSource, WorkspacePlan, parse_setup_key, valid_agent_name, valid_agent_word,
-    valid_host_folder, valid_job_target, valid_terminal_grid, valid_terminal_id, valid_thread_id,
-    valid_workspace_path,
+    METHOD_SERVICE_SET, METHOD_SERVICE_START, METHOD_SERVICE_STOP, METHOD_SETUP_SAVE_KEY,
+    METHOD_SETUP_STATUS, METHOD_START, METHOD_TERMINAL_CLOSE, METHOD_TERMINAL_OPEN,
+    METHOD_TERMINAL_RESIZE, METHOD_TERMINAL_WRITE, METHOD_THINKING, METHOD_THREAD_COMMENT,
+    METHOD_THREAD_LOG, METHOD_THREAD_MOUNT, METHOD_THREAD_REWIND, METHOD_THREADS,
+    METHOD_WORKTREE_CLEANUP, METHOD_WORKTREE_GET, OpenTarget, RequestId, RuleApply, ServerNotice,
+    SessionId, SetupKey, TurnSource, WorkspacePlan, parse_setup_key, valid_agent_name,
+    valid_agent_word, valid_host_folder, valid_job_target, valid_terminal_grid, valid_terminal_id,
+    valid_thread_id, valid_workspace_path,
 };
 use crate::socket::{MAX_FRAME_BYTES, set_mode};
 
@@ -49,7 +49,7 @@ mod types;
 use bot::{
     answer_params, bot_id_params, bot_live_view_params, bot_save_params, bot_wake_params,
     decide_params, fs_path_params, fs_write_params, reject_params, service_id_params,
-    service_start_params,
+    service_set_params, service_start_params,
 };
 pub use client::decode_client_frame;
 use encode_rule::{

@@ -609,10 +609,10 @@ Params:
 Result:
 
 ```json
-{ "services": [ { "id": "local/api", "name": "api", "state": "running", "port": 41000, "on_crash": "report" } ] }
+{ "services": [ { "id": "local/api", "name": "api", "state": "running", "port": 41000, "on_crash": "report", "restart": "on-failure" } ] }
 ```
 
-`state` is `stopped`, `starting`, `running`, `unhealthy`, `backing_off`, or `failed`. `on_crash` is `report` or `investigate`.
+`state` is `stopped`, `starting`, `running`, `unhealthy`, `backing_off`, or `failed`. `on_crash` is `report` or `investigate`. `restart` is `never`, `on-failure`, or `always`.
 
 ### `service/logs`
 
@@ -650,6 +650,8 @@ Params:
 
 Result: `{}`
 
+`mancerd` stops the process group and waits until the service is `stopped`. The `restart` policy does not apply to this stop.
+
 ### `service/restart`
 
 Params:
@@ -671,6 +673,18 @@ Params:
 Result: `{}`
 
 This call writes `automations/agent/<name>.lua` with mode `0600` and reloads the config.
+
+### `service/set`
+
+Params:
+
+```json
+{ "session_id": "...", "service_id": "local/api", "restart": "never" }
+```
+
+Result: one `ServiceStatus` object.
+
+`restart` is `never`, `on-failure`, or `always`. The running process keeps running. For a persistent service, `mancerd` also writes the new policy into the Lua file that defines the service.
 
 ## Review methods
 

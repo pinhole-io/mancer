@@ -29,6 +29,8 @@ use http::http_request;
 
 const LOG_LIMIT: usize = 64 * 1024;
 const STOP_WAIT: Duration = Duration::from_secs(2);
+const KILL_WAIT: Duration = Duration::from_millis(500);
+const IDLE_WAIT: Duration = Duration::from_secs(5);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +40,7 @@ pub struct Status {
     pub state: State,
     pub port: u16,
     pub on_crash: OnCrash,
+    pub restart: RestartPolicy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,13 +70,14 @@ impl StopFlag {
     }
 
     async fn cancelled(&self) {
-        loop {
-            let notified = self.notify.notified();
-            if self.stopped.load(Ordering::SeqCst) {
-                return;
-            }
-            notified.await;
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        // Register before the check so a signal between the two is not lost.
+        notified.as_mut().enable();
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
         }
+        notified.await;
     }
 
     fn is_stopped(&self) -> bool {
@@ -144,6 +148,7 @@ fn status_of(id: &str, slot: &Slot) -> Status {
         state: slot.state,
         port: slot.port,
         on_crash: slot.spec.on_crash,
+        restart: slot.spec.policy,
     }
 }
 
@@ -176,6 +181,10 @@ async fn supervise(shared: Arc<Shared>, id: String, generation: u64, stop: Arc<S
         let Some((spec, port)) = snapshot(&shared, &id, generation) else {
             return;
         };
+        if stop.is_stopped() {
+            finish(&shared, &id, generation, State::Stopped);
+            return;
+        }
         let mut child = match spawn_child(&spec, port) {
             Ok(child) => child,
             Err(error) => {
@@ -185,7 +194,14 @@ async fn supervise(shared: Arc<Shared>, id: String, generation: u64, stop: Arc<S
                     generation,
                     &format!("the process did not start: {error}\n"),
                 );
-                if !backoff(&shared, &id, generation, &stop, &spec, &mut starts).await {
+                let Some((live, _)) = snapshot(&shared, &id, generation) else {
+                    return;
+                };
+                if stop.is_stopped() {
+                    finish(&shared, &id, generation, State::Stopped);
+                    return;
+                }
+                if !backoff(&shared, &id, generation, &stop, &live, &mut starts).await {
                     return;
                 }
                 continue;
@@ -217,7 +233,10 @@ async fn supervise(shared: Arc<Shared>, id: String, generation: u64, stop: Arc<S
             .map(|code| code.to_string())
             .unwrap_or_else(|| "signal".to_string());
         push_log(&shared, &id, generation, &format!("exit {code_text}\n"));
-        if !should_restart(spec.policy, code) {
+        let Some((live, _)) = snapshot(&shared, &id, generation) else {
+            return;
+        };
+        if !should_restart(live.policy, code) {
             let state = if code == Some(0) {
                 State::Stopped
             } else {
@@ -226,7 +245,7 @@ async fn supervise(shared: Arc<Shared>, id: String, generation: u64, stop: Arc<S
             finish(&shared, &id, generation, state);
             return;
         }
-        if !backoff(&shared, &id, generation, &stop, &spec, &mut starts).await {
+        if !backoff(&shared, &id, generation, &stop, &live, &mut starts).await {
             return;
         }
     }
@@ -248,6 +267,10 @@ async fn backoff(
     spec: &Spec,
     starts: &mut u32,
 ) -> bool {
+    if stop.is_stopped() {
+        finish(shared, id, generation, State::Stopped);
+        return false;
+    }
     *starts = starts.saturating_add(1);
     if *starts >= spec.max_starts {
         finish(shared, id, generation, State::Failed);
@@ -262,7 +285,14 @@ async fn backoff(
             finish(shared, id, generation, State::Stopped);
             false
         }
-        () = tokio::time::sleep(delay) => true,
+        () = tokio::time::sleep(delay) => {
+            let live = snapshot(shared, id, generation).map(|(spec, _)| spec.policy);
+            if live == Some(RestartPolicy::Never) && spec.policy != RestartPolicy::Never {
+                finish(shared, id, generation, State::Failed);
+                return false;
+            }
+            true
+        }
     }
 }
 

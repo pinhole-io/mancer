@@ -1,46 +1,79 @@
 use super::mount::warm_gio_singletons;
 use super::page_inspector::browser_dirs;
 use super::program_cursor::{c_path, navigation_uri};
+use super::pump::ViewSource;
 use super::*;
 
+unsafe extern "C" {
+    fn webkit_web_view_new_with_related_view(
+        backend: *mut c_void,
+        related: *mut c_void,
+    ) -> *mut c_void;
+}
+
+fn new_context() -> Result<*mut c_void, String> {
+    let (data_dir, cache_dir) = browser_dirs()?;
+    let data = c_path(&data_dir)?;
+    let cache = c_path(&cache_dir)?;
+    let lib_dir = c_path(Path::new(env!("MANCER_WPE_LIBDIR")))?;
+    let manager = unsafe {
+        // SAFETY: both paths are nul-terminated and live for this call.
+        mancer_page_data_manager(data.as_ptr(), cache.as_ptr())
+    };
+    if manager.is_null() {
+        return Err("The page data directory could not be created.".into());
+    }
+    let context = unsafe {
+        // SAFETY: `manager` is the reference created above.
+        let context = webkit_web_context_new_with_website_data_manager(manager);
+        g_object_unref(manager.cast());
+        context
+    };
+    if context.is_null() {
+        return Err("The page surface failed to start.".into());
+    }
+    unsafe {
+        // SAFETY: the context is a new WebKit context. The sandbox stays on.
+        // The library directory is bind-mounted read-only so the web process
+        // can load WPE without receiving the daemon socket.
+        webkit_web_context_set_sandbox_enabled(context, 1);
+        webkit_web_context_add_path_to_sandbox(context, lib_dir.as_ptr(), 1);
+    }
+    Ok(context)
+}
+
 impl HostInner {
-    pub(super) fn open_view(&mut self, url: &str) -> Result<(), String> {
+    pub(super) fn open_view(&mut self, source: ViewSource<'_>) -> Result<(), String> {
         warm_gio_singletons();
-        let (data_dir, cache_dir) = browser_dirs()?;
-        let data = c_path(&data_dir)?;
-        let cache = c_path(&cache_dir)?;
-        let manager = unsafe {
-            // SAFETY: both paths are nul-terminated and live for this call.
-            mancer_page_data_manager(data.as_ptr(), cache.as_ptr())
+        let context = match source {
+            ViewSource::Page(_) | ViewSource::Inspector(_) => new_context()?,
+            ViewSource::Related(_) => ptr::null_mut(),
         };
-        if manager.is_null() {
-            return Err("The page data directory could not be created.".into());
-        }
-        let context = unsafe { webkit_web_context_new_with_website_data_manager(manager) };
-        unsafe { g_object_unref(manager.cast()) };
-        if context.is_null() {
-            return Err("The page surface failed to start.".into());
-        }
-        let lib_dir = c_path(Path::new(env!("MANCER_WPE_LIBDIR")))?;
-        unsafe {
-            // SAFETY: the context is a new WebKit context. The sandbox stays on.
-            // The library directory is bind-mounted read-only so the web process
-            // can load WPE without receiving the daemon socket.
-            webkit_web_context_set_sandbox_enabled(context, 1);
-            webkit_web_context_add_path_to_sandbox(context, lib_dir.as_ptr(), 1);
-        }
         let exportable = self.exportable.load(Ordering::Acquire);
         let backend = unsafe {
             // SAFETY: WebKit takes the backend. The destroy notify frees the exportable.
             webkit_web_view_backend_new(self.backend, Some(destroy_exportable), exportable)
         };
         if backend.is_null() {
-            unsafe { g_object_unref(context.cast()) };
+            if !context.is_null() {
+                unsafe { g_object_unref(context.cast()) };
+            }
             return Err("The page surface failed to start.".into());
         }
         self.handed_off = true;
-        let view = unsafe { webkit_web_view_new_with_context(backend, context) };
-        unsafe { g_object_unref(context.cast()) };
+        let view = match source {
+            ViewSource::Related(opener) => unsafe {
+                // SAFETY: `opener` is the live view inside its `create` signal.
+                // The new view shares its sandboxed context.
+                webkit_web_view_new_with_related_view(backend, opener.view)
+            },
+            ViewSource::Page(_) | ViewSource::Inspector(_) => unsafe {
+                // SAFETY: `context` is the reference from `new_context`.
+                let view = webkit_web_view_new_with_context(backend, context);
+                g_object_unref(context.cast());
+                view
+            },
+        };
         if view.is_null() {
             return Err("The page surface failed to start.".into());
         }
@@ -124,7 +157,16 @@ impl HostInner {
             }
         }
         self.install_cursor();
-        self.load(url);
+        self.install_prompts();
+        match source {
+            ViewSource::Page(url) => {
+                self.install_popup_opener();
+                self.load(url);
+            }
+            ViewSource::Inspector(url) => self.load(url),
+            // WebKit loads the popup address after `create` returns.
+            ViewSource::Related(_) => self.install_popup_close(),
+        }
         Ok(())
     }
 

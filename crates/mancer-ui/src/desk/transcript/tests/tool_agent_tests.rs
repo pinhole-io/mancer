@@ -232,3 +232,89 @@ fn a_tool_ask_shows_its_name() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[gpui::test]
+fn a_reopened_thread_keeps_the_turn_failure_note(cx: &mut gpui::TestAppContext) {
+    use gpui::{Context, Entity, Render, Window, div, prelude::*};
+    use mancer_protocol::{LineRole, OpenedThread, ServerNotice, TranscriptLine, TurnSource};
+
+    use crate::session::{Link, Note};
+
+    struct Probe {
+        desk: Entity<crate::desk::Desk>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::apply_mancer_theme(cx);
+    });
+    let (view, cx) = cx.add_window_view(|window, cx| Probe {
+        desk: cx.new(|cx| crate::desk::Desk::build_for_window(Link::pair().0, window, cx)),
+    });
+    let error = "connection failed: error decoding response body";
+    let notes = cx.update(|_, cx| {
+        view.update(cx, |probe, cx| {
+            probe.desk.update(cx, |desk, cx| {
+                let source = TurnSource::Agent {
+                    agent: "harn".to_string(),
+                    thread_id: "t-1".to_string(),
+                };
+                desk.apply(
+                    vec![
+                        Note::Notice(ServerNotice::TurnStarted {
+                            source: source.clone(),
+                            text: "build".to_string(),
+                        }),
+                        Note::Notice(ServerNotice::Error {
+                            source: Some(source.clone()),
+                            message: error.to_string(),
+                        }),
+                        Note::Notice(ServerNotice::TurnEnded {
+                            source: source.clone(),
+                        }),
+                        Note::PromptFailed {
+                            target: source.clone(),
+                            message: "the turn failed".to_string(),
+                        },
+                    ],
+                    cx,
+                );
+                desk.show_thread(OpenedThread {
+                    target: source,
+                    folder: None,
+                    title: "build".to_string(),
+                    updated_at: String::new(),
+                    model: String::new(),
+                    thinking: String::new(),
+                    levels: Vec::new(),
+                    models: Vec::new(),
+                    lines: vec![TranscriptLine {
+                        role: LineRole::User,
+                        text: "build".to_string(),
+                    }],
+                    commands: Vec::new(),
+                    plan: Vec::new(),
+                    plan_title: String::new(),
+                    plan_body: String::new(),
+                    usage: None,
+                    records: Vec::new(),
+                    log_seq: 0,
+                });
+                desk.lines
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Entry::Note(text) => Some(text.to_string()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    assert_eq!(notes, [error]);
+}

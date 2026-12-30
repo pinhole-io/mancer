@@ -134,9 +134,49 @@ fn close_one_keeps_the_other_files() {
 #[test]
 fn language_from_path_maps_supported_extensions() {
     assert_eq!(language_from_path("src/main.rs"), "rust");
-    assert_eq!(language_from_path("app.tsx"), "typescript");
+    assert_eq!(language_from_path("app.tsx"), "tsx");
     assert_eq!(language_from_path("Cargo.toml"), "toml");
     assert_eq!(language_from_path("README.md"), "markdown");
     assert_eq!(language_from_path("notes.txt"), "text");
     assert_eq!(tab_name("crates/mancer-ui/src/main.rs"), "main.rs");
+}
+
+#[gpui_kit::test]
+fn editor_shows_syntax_errors_and_clears_them_after_a_fix(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::apply_mancer_theme(cx);
+    });
+    let holder: Rc<RefCell<Option<Entity<CodeEditor>>>> = Rc::new(RefCell::new(None));
+    let slot = holder.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let editor = cx.new(CodeEditor::new);
+        *slot.borrow_mut() = Some(editor.clone());
+        Root::new(editor, window, cx)
+    });
+    let editor = holder.borrow_mut().take().unwrap();
+    let count = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let state = editor.read(cx).tabs[0].state.clone().unwrap();
+            state.read(cx).diagnostics().map_or(0, |set| set.len())
+        })
+    };
+    cx.update(|window, cx| {
+        editor.update(cx, |ed, cx| {
+            ed.open_file("main.rs", "fn main( {\n", "v1", cx);
+            ed.sync_tabs(window, cx);
+        });
+    });
+    assert!(count(cx) > 0);
+    cx.update(|window, cx| {
+        editor.update(cx, |ed, cx| {
+            ed.open_file("main.rs", "fn main() {}\n", "v2", cx);
+            ed.sync_tabs(window, cx);
+        });
+    });
+    assert_eq!(count(cx), 0);
 }

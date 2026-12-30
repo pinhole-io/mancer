@@ -100,3 +100,16 @@ fn port_substitution_touches_only_the_port_token() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn a_supervision_change_keeps_the_same_process() -> Result<(), String> {
+    let before = Spec::parse(draft("api")).map_err(|error| error.to_string())?;
+    let mut after = before.clone();
+    after.policy = RestartPolicy::Never;
+    after.max_starts = 2;
+    after.on_crash = OnCrash::Investigate;
+    assert!(before.same_process(&after));
+    after.run = "sleep 2".to_string();
+    assert!(!before.same_process(&after));
+    Ok(())
+}

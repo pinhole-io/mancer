@@ -11,6 +11,7 @@ mod jobs;
 mod memory;
 mod permissions;
 mod runtime;
+mod service_source;
 mod services;
 
 pub use bots::BotSpec;
@@ -24,6 +25,7 @@ pub use runtime::{
     AgentSpec, DecideQuery, HookBudget, HookNote, HookScope, JobFire, PromptEffect, Reload,
     Runtime, TurnEnd, UpdateEffect, UpdateInput, WaitScope,
 };
+pub use service_source::with_restart_policy;
 
 pub const PROMPT_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
 pub const UPDATE_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);

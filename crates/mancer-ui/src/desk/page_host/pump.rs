@@ -5,6 +5,15 @@ use super::types::Axis2dEvent;
 use super::view::on_exported_image;
 use super::*;
 
+/// How a new view starts.
+#[derive(Clone, Copy)]
+pub(super) enum ViewSource<'a> {
+    Page(&'a str),
+    Inspector(&'a str),
+    /// A popup that shares the process and opener of this live page.
+    Related(&'a HostInner),
+}
+
 /// One page bound to one composition surface.
 pub(in super::super) struct PageHost {
     pub(super) inner: Box<HostInner>,
@@ -30,8 +39,7 @@ impl PageHost {
             device,
             scale,
             refresh_mhz,
-            url,
-            false,
+            ViewSource::Page(url),
         )
     }
 
@@ -52,12 +60,10 @@ impl PageHost {
             device,
             scale,
             refresh_mhz,
-            url,
-            true,
+            ViewSource::Inspector(url),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_with_kind(
         display: *mut c_void,
         surface: *mut c_void,
@@ -65,19 +71,30 @@ impl PageHost {
         device: (i32, i32),
         scale: f32,
         refresh_mhz: u32,
-        url: &str,
-        inspector_view: bool,
+        source: ViewSource<'_>,
     ) -> Result<Self, String> {
+        let inspector_view = matches!(source, ViewSource::Inspector(_));
         if display.is_null() || surface.is_null() || logical.0 == 0 || logical.1 == 0 {
             return Err("The window cannot host a page.".into());
         }
         if !page_helpers_ready() {
             return Err("The page engine is not installed.".into());
         }
-        prepare_runtime()?;
-        let poller = shared_poller()?;
-        pause_shared_poller(true);
-        let wake_signal = poller.borrow().wake_signal();
+        let (poller, wake_signal) = if let ViewSource::Related(opener) = source {
+            // `create` can run while the poller is borrowed for a dispatch.
+            let poller = opener
+                .poller
+                .borrow()
+                .clone()
+                .ok_or_else(|| "The page surface failed to start.".to_string())?;
+            (poller, opener.wake_signal.clone())
+        } else {
+            prepare_runtime()?;
+            let poller = shared_poller()?;
+            pause_shared_poller(true);
+            let wake_signal = poller.borrow().wake_signal();
+            (poller, wake_signal)
+        };
         let mut inner = Box::new(HostInner::empty(wake_signal, poller, inspector_view));
         inner.connect_egl(display, surface, device)?;
         inner.init_fdo()?;
@@ -108,7 +125,7 @@ impl PageHost {
         inner.logical = logical;
         inner.device = device;
         inner.scale = scale;
-        inner.open_view(url)?;
+        inner.open_view(source)?;
         // The web process resets the size when it starts, and it drops a scale
         // sent before that. Send both after the view exists.
         inner.apply_geometry();
@@ -127,11 +144,13 @@ impl PageHost {
         if same {
             return;
         }
+        self.pause_pump();
         self.inner.logical = logical;
         self.inner.device = device;
         self.inner.scale = scale;
         self.inner.scale_wait.set(0);
         self.inner.apply_geometry();
+        self.inner.wake_signal.wake();
     }
 
     pub(in super::super) fn set_target_refresh_rate(&mut self, refresh_mhz: u32) {
@@ -182,7 +201,7 @@ impl PageHost {
         if let Some(poller_rc) = poller.as_ref()
             && let Ok(mut poller) = poller_rc.try_borrow_mut()
         {
-            poller.finish_prepared(true);
+            poller.begin_turn();
         }
         for _ in 0..MAX_GLIB_TURNS {
             let dispatched = unsafe {
@@ -234,7 +253,13 @@ impl PageHost {
     }
 
     pub(in super::super) fn set_shown(&mut self, shown: bool) {
+        if self.inner.shown == shown {
+            return;
+        }
         self.pause_pump();
+        if !shown {
+            self.inner.answer_prompt(PromptAnswer::Dismiss);
+        }
         self.inner.set_shown(shown);
         if shown {
             self.inner.wake_signal.wake();

@@ -167,10 +167,11 @@ struct SeenThread {
     lines: Vec<Entry>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum TurnOutcome {
     Done,
-    Failed,
+    /// The thread log does not store turn errors, so the desk keeps the message.
+    Failed(SharedString),
     Cancelled,
 }
 
@@ -357,5 +358,21 @@ pub(super) struct ServicePane {
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
-    [Clock, Code, FileDiff, GitBranch, MicOff, Pencil]
+    [
+        Archive,
+        Clock,
+        Code,
+        Database,
+        FileBraces,
+        FileCode,
+        FileCog,
+        FileDiff,
+        FileImage,
+        FileLock,
+        FileTerminal,
+        FolderGit,
+        GitBranch,
+        MicOff,
+        Pencil,
+    ]
 );

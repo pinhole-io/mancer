@@ -10,7 +10,11 @@ impl Render for BrowserPanel {
         if self.handles.blur_devtools.take() {
             self.devtools_focus.focus(window, cx);
         }
+        if self.handles.blur_popup.take() {
+            self.popup_focus.focus(window, cx);
+        }
         self.ensure_surface(window);
+        self.ensure_popup_surface(window);
         if self.devtools_open {
             self.ensure_devtools_surface(window);
         }
@@ -26,11 +30,11 @@ impl Render for BrowserPanel {
         let page = self
             .surface
             .clone()
-            .map(|surface| page_canvas(&self.handles, &self.handles.slot, false, surface));
+            .map(|surface| page_canvas(&self.handles, PageKind::Main, surface));
         let devtools_page = if self.devtools_open {
-            self.devtools_surface.clone().map(|surface| {
-                page_canvas(&self.handles, &self.handles.devtools_slot, true, surface)
-            })
+            self.devtools_surface
+                .clone()
+                .map(|surface| page_canvas(&self.handles, PageKind::Devtools, surface))
         } else {
             None
         };
@@ -134,6 +138,9 @@ impl Render for BrowserPanel {
             None
         };
 
+        let popup_pane = self.render_popup(cx);
+        let prompt = self.render_prompt(window, cx);
+
         div()
             .size_full()
             .flex()
@@ -210,40 +217,51 @@ impl Render for BrowserPanel {
             }))
             .children(history_drawer)
             .child(
-                div()
-                    .id("browser-page")
+                h_flex()
                     .flex_1()
                     .min_h(px(0.))
-                    .track_focus(&self.page_focus)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.page_focus.focus(window, cx);
-                        }),
+                    .w_full()
+                    .items_stretch()
+                    .child(
+                        div()
+                            .id("browser-page")
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .track_focus(&self.page_focus)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.page_focus.focus(window, cx);
+                                }),
+                            )
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if !event.keystroke.modifiers.control
+                                    && !event.keystroke.modifiers.alt
+                                    && !event.keystroke.modifiers.platform
+                                    && event.keystroke.key == "f5"
+                                {
+                                    this.reload(cx);
+                                    return;
+                                }
+                                this.forward_key(&this.handles.slot, &event.keystroke, true);
+                            }))
+                            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                                this.forward_key(&this.handles.slot, &event.keystroke, false);
+                            }))
+                            .children(page),
                     )
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if !event.keystroke.modifiers.control
-                            && !event.keystroke.modifiers.alt
-                            && !event.keystroke.modifiers.platform
-                            && event.keystroke.key == "f5"
-                        {
-                            this.reload(cx);
-                            return;
-                        }
-                        this.forward_key(&this.handles.slot, &event.keystroke, true);
-                    }))
-                    .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
-                        this.forward_key(&this.handles.slot, &event.keystroke, false);
-                    }))
-                    .children(page),
+                    .children(popup_pane),
             )
             .children(devtools_pane)
+            .children(prompt)
     }
 }
 
 impl BrowserPanel {
     pub(super) fn set_page_shown(&mut self, shown: bool, window: &mut Window, cx: &App) {
         if !shown {
+            self.prompt = None;
             self.handles.armed.set(false);
             if let Ok(mut driver) = self.handles.driver.try_borrow_mut() {
                 *driver = None;
@@ -258,6 +276,17 @@ impl BrowserPanel {
             && let Some(host) = devtools.host.as_mut()
         {
             host.set_shown(shown && self.devtools_open);
+        }
+        let popup_open = self.popup_open();
+        if let Ok(mut popup) = self.handles.popup_slot.try_borrow_mut()
+            && let Some(host) = popup.host.as_mut()
+        {
+            host.set_shown(shown);
+        }
+        if let Some(surface) = self.popup_surface.as_ref()
+            && let Ok(platform) = surface.platform_surface()
+        {
+            let _ = platform.set_visible(shown && popup_open);
         }
         if let Some(surface) = self.surface.as_ref()
             && let Ok(platform) = surface.platform_surface()

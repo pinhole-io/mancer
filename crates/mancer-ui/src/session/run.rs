@@ -231,6 +231,13 @@ pub(crate) fn run_command(slot: &Slot, command: Command, notes: &Sender<Note>) {
             },
             Err(error) => Note::CallFailed(error.to_string()),
         },
+        Command::ServiceSet { id, restart } => match client.service_set(&session, &id, restart) {
+            Ok(_) => match client.services(&session) {
+                Ok(rows) => Note::Services(rows),
+                Err(error) => Note::CallFailed(error.to_string()),
+            },
+            Err(error) => Note::CallFailed(error.to_string()),
+        },
         Command::ReviewDiff { folder, id } => match client.review_diff(&session, &folder, &id) {
             Ok(text) => Note::ReviewDiff { id, text },
             Err(error) => Note::ReviewFailed {

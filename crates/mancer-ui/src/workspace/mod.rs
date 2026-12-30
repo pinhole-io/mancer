@@ -3,6 +3,7 @@
 //! The tree stays in the right dock. An open file is a center tab.
 
 mod editor;
+mod file_look;
 mod git;
 mod git_graph;
 mod terminal;

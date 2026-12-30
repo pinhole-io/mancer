@@ -18,15 +18,19 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod cursor;
 mod glib_poller;
 mod mount;
 mod page_inspector;
+mod popup;
 mod program_cursor;
+mod prompt;
 mod pump;
 mod shared;
 mod types;
 mod view;
 
+use cursor::CURSOR_SCRIPT;
 use glib_poller::GlibPoller;
 #[cfg(test)]
 use mount::{device_px, frame_is_soft, warm_gio_singletons};
@@ -36,9 +40,11 @@ pub(super) use page_inspector::{
 };
 #[cfg(test)]
 use page_inspector::{page_cursor, parse_inspector_target_url};
+pub(super) use popup::PopupSurface;
 #[cfg(test)]
 use program_cursor::{link_stays_in_dir, timestamp_ms};
 pub(super) use program_cursor::{refresh_rate_mhz, unicode_to_keysym};
+pub(super) use prompt::{DialogKind, MenuItem, OptionMenu, PagePrompt, PromptAnswer, ScriptDialog};
 pub(super) use pump::PageHost;
 use types::{AxisEvent, GPollFD, KeyEvent, PointerEvent};
 pub(super) use types::{NavSnapshot, PollArm, WakeSignal};
@@ -95,12 +101,6 @@ const FRAGMENT_SHADER: &CStr = c"precision highp float; varying vec2 v_uv; unifo
 const QUAD: [f32; 16] = [
     -1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0,
 ];
-
-/// Reports the CSS cursor under the pointer. This WebKit build drops that event.
-///
-/// Uses passive listeners and `requestAnimationFrame` coalescing so rapid
-/// pointer moves do not force synchronous style recalculation per event.
-const CURSOR_SCRIPT: &CStr = c"(function(){var last='';var target=null;var scheduled=false;function send(name){if(!name||name===last)return;last=name;try{window.webkit.messageHandlers.mancer_cursor.postMessage(name);}catch(e){}}function isTextInput(el){if(el.tagName==='TEXTAREA'||el.isContentEditable)return true;if(el.tagName!=='INPUT')return false;var t=(el.type||'text').toLowerCase();return t==='text'||t==='search'||t==='url'||t==='email'||t==='password'||t==='tel'||t==='number';}function resolve(event){var el=event.target;if(el&&el.shadowRoot&&event.composedPath){var path=event.composedPath();if(path.length)el=path[0];}while(el&&el.nodeType!==1)el=el.parentElement;return el;}function flush(){scheduled=false;var el=target;if(!el||!el.isConnected)return;var view=el.ownerDocument&&el.ownerDocument.defaultView;if(!view)return;var cursor=view.getComputedStyle(el).cursor||'auto';if(cursor==='auto'){send(isTextInput(el)?'text':'default');return;}var cut=cursor.indexOf(',');send((cut<0?cursor:cursor.slice(0,cut)).trim());}function onEvent(event){target=resolve(event);if(!scheduled){scheduled=true;requestAnimationFrame(flush);}}var opts={capture:true,passive:true};addEventListener('mousemove',onEvent,opts);addEventListener('mouseover',onEvent,opts);}());";
 
 /// The cursor the page wants. The desk maps this onto its own pointer.
 #[repr(u8)]
@@ -171,6 +171,9 @@ struct HostInner {
     cursor_dirty: AtomicBool,
     nav: Mutex<NavSnapshot>,
     nav_dirty: AtomicBool,
+    prompt: RefCell<prompt::PromptSlot>,
+    popup: RefCell<popup::PopupLink>,
+    close_requested: Cell<bool>,
     /// Pumps to wait before sending the device scale again.
     scale_wait: Cell<u8>,
     viewport_dirty: Cell<bool>,
@@ -190,6 +193,8 @@ unsafe extern "C" {
     fn syscall(number: i64, ...) -> i64;
 }
 
+#[cfg(test)]
+mod cursor_tests;
 #[cfg(test)]
 mod tests;
 

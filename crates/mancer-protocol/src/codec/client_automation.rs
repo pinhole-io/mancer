@@ -49,6 +49,15 @@ pub(super) fn decode_automation_frame(id: u64, method: &str, params: &Value) -> 
             },
             Err(message) => reject_params(id, message),
         },
+        METHOD_SERVICE_SET => match service_set_params(params) {
+            Ok((session_id, service_id, restart)) => ClientFrame::ServiceSet {
+                id,
+                session_id,
+                service_id,
+                restart,
+            },
+            Err(message) => reject_params(id, message),
+        },
         METHOD_REVIEW_LIST => match folder_params(params) {
             Ok((session_id, folder)) => ClientFrame::ReviewList {
                 id,

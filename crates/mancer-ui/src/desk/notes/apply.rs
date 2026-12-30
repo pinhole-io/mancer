@@ -41,14 +41,22 @@ impl Desk {
                 }
                 Note::PromptFailed { target, message } => {
                     self.runs.remove(&target);
-                    if self.thread.target.as_ref() == Some(&target) {
-                        self.push_note(message);
-                    } else if let Some(seen) = self.thread.seen.get_mut(&target) {
-                        seen.lines.push(Entry::Note(message.into()));
-                    } else {
-                        self.push_note(message);
+                    // The daemon sends the cause first and then a generic reply.
+                    if matches!(
+                        self.turn_outcomes.get(&target),
+                        Some(TurnOutcome::Failed(_))
+                    ) {
+                        continue;
                     }
-                    self.notify_turn_failed(&target, cx);
+                    let message = SharedString::from(message);
+                    if self.thread.target.as_ref() == Some(&target) {
+                        self.push_note(message.clone());
+                    } else if let Some(seen) = self.thread.seen.get_mut(&target) {
+                        seen.lines.push(Entry::Note(message.clone()));
+                    } else {
+                        self.push_note(message.clone());
+                    }
+                    self.notify_turn_failed(&target, message, cx);
                 }
                 Note::Cancelled { target } => {
                     self.turn_outcomes

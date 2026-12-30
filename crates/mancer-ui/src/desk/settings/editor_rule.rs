@@ -56,21 +56,15 @@ pub(super) fn editor(cx: &mut Context<Desk>) -> impl gpui::IntoElement {
             "settings-smart-indent",
             prefs.smart_indent,
             |prefs, on| prefs.smart_indent = on,
-            desk,
-        ));
+            desk.clone(),
+        ))
+        .children(language_switches(cx, &prefs, &desk));
     scroll_page(
         cx,
         "Editor",
-        editor_dirty(),
+        differs_from_defaults(&prefs),
         move |_, cx| {
-            prefs::update(|prefs| {
-                prefs.line_numbers = true;
-                prefs.soft_wrap = true;
-                prefs.folding = true;
-                prefs.auto_close = true;
-                prefs.smart_indent = true;
-                prefs.tab_size = 2;
-            });
+            prefs::update(reset_editor);
             apply_window(cx, &reset_desk);
         },
         body,
@@ -187,14 +181,75 @@ pub(super) fn editor_switch(
     })
 }
 
-pub(super) fn editor_dirty() -> bool {
-    let prefs = prefs::current();
-    !(prefs.line_numbers
-        && prefs.soft_wrap
-        && prefs.folding
-        && prefs.auto_close
-        && prefs.smart_indent
-        && prefs.tab_size == 2)
+fn language_switches(
+    cx: &mut Context<Desk>,
+    prefs: &prefs::WindowPrefs,
+    desk: &Entity<Desk>,
+) -> Vec<AnyElement> {
+    type Write = fn(&mut prefs::WindowPrefs, bool);
+    let rows: [(&str, &str, &str, bool, Write); 5] = [
+        (
+            "Language servers",
+            "Run installed language servers in every folder. A language server can run project code.",
+            "settings-language-servers",
+            prefs.language_servers,
+            |prefs, on| prefs.language_servers = on,
+        ),
+        (
+            "Autocomplete",
+            "Suggest code as you type. Needs language servers.",
+            "settings-completion",
+            prefs.completion,
+            |prefs, on| prefs.completion = on,
+        ),
+        (
+            "Suggested fixes",
+            "Offer fixes on Ctrl-. when a language server runs.",
+            "settings-code-actions",
+            prefs.code_actions,
+            |prefs, on| prefs.code_actions = on,
+        ),
+        (
+            "Hover documentation",
+            "Show documentation under the pointer. Needs language servers.",
+            "settings-hover",
+            prefs.hover,
+            |prefs, on| prefs.hover = on,
+        ),
+        (
+            "Go to definition",
+            "Jump to a definition on Ctrl-click or F12. Needs language servers.",
+            "settings-go-to-definition",
+            prefs.go_to_definition,
+            |prefs, on| prefs.go_to_definition = on,
+        ),
+    ];
+    rows.into_iter()
+        .map(|(title, sentence, id, on, write)| {
+            editor_switch(cx, title, sentence, id, on, write, desk.clone()).into_any_element()
+        })
+        .collect()
+}
+
+fn reset_editor(prefs: &mut prefs::WindowPrefs) {
+    let defaults = prefs::WindowPrefs::default();
+    prefs.line_numbers = defaults.line_numbers;
+    prefs.soft_wrap = defaults.soft_wrap;
+    prefs.folding = defaults.folding;
+    prefs.auto_close = defaults.auto_close;
+    prefs.smart_indent = defaults.smart_indent;
+    prefs.tab_size = defaults.tab_size;
+    prefs.language_servers = defaults.language_servers;
+    prefs.completion = defaults.completion;
+    prefs.code_actions = defaults.code_actions;
+    prefs.hover = defaults.hover;
+    prefs.go_to_definition = defaults.go_to_definition;
+}
+
+fn differs_from_defaults(prefs: &prefs::WindowPrefs) -> bool {
+    let mut reset = prefs.clone();
+    reset_editor(&mut reset);
+    reset != *prefs
 }
 
 pub(super) fn apply_window(app: &mut gpui::App, desk: &Entity<Desk>) {
@@ -203,4 +258,23 @@ pub(super) fn apply_window(app: &mut gpui::App, desk: &Entity<Desk>) {
         desk.editor.update(cx, |_, cx| cx.notify());
         cx.notify();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_reset_restores_the_language_switches() {
+        let mut prefs = prefs::WindowPrefs::default();
+        assert!(!differs_from_defaults(&prefs));
+        prefs.language_servers = true;
+        prefs.completion = false;
+        prefs.code_actions = false;
+        prefs.hover = false;
+        prefs.go_to_definition = false;
+        assert!(differs_from_defaults(&prefs));
+        reset_editor(&mut prefs);
+        assert_eq!(prefs, prefs::WindowPrefs::default());
+    }
 }

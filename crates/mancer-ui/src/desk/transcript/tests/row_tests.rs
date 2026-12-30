@@ -377,3 +377,57 @@ fn shrinking_waiting_row_splices_without_resetting_scroll_position(cx: &mut gpui
         top_before.item_ix, top_after.item_ix
     );
 }
+
+#[gpui::test]
+fn unfinished_sub_agent_is_interrupted_after_the_turn_ends(cx: &mut gpui::TestAppContext) {
+    use gpui::{Context, Entity, Render, Window, div, prelude::*};
+
+    use super::super::TranscriptRow;
+    use crate::session::Link;
+
+    struct Probe {
+        desk: Entity<crate::desk::Desk>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::apply_mancer_theme(cx);
+    });
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let desk = cx.new(|cx| {
+            let mut desk = crate::desk::Desk::build_for_window(Link::pair().0, window, cx);
+            let mut done = named_card("agent-b2", "catalog-domain");
+            if let Entry::Tool(card) = &mut done {
+                card.output = "Done".to_string();
+            }
+            desk.lines = vec![
+                Entry::User("build".to_string()),
+                named_card("agent-a1", "accounts-domain"),
+                done,
+                Entry::Note("connection failed: error decoding response body".into()),
+            ];
+            desk
+        });
+        Probe { desk }
+    });
+    let statuses = cx.update(|_, cx| {
+        view.update(cx, |probe, cx| {
+            probe.desk.update(cx, |desk, cx| {
+                desk.sync_transcript_states(cx)
+                    .into_iter()
+                    .filter_map(|row| match row {
+                        TranscriptRow::SubAgent { status, .. } => Some(status),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    assert_eq!(statuses, ["Interrupted", "Done"]);
+}

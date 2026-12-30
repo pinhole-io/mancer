@@ -133,8 +133,12 @@ fn parse_inspector_target_url_prefers_matching_page_url() {
     );
 }
 
+/// One thread at a time can own the default GLib context.
+static GLIB_CONTEXT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn glib_poller_wakes_and_shuts_down_while_worker_polls() {
+    let _context = GLIB_CONTEXT.lock().unwrap_or_else(|err| err.into_inner());
     let mut poller = match super::GlibPoller::new() {
         Ok(poller) => poller,
         Err(err) => panic!("failed to start GlibPoller: {err}"),
@@ -157,6 +161,45 @@ fn glib_poller_wakes_and_shuts_down_while_worker_polls() {
     assert!(
         started.elapsed() < std::time::Duration::from_secs(1),
         "GlibPoller::shutdown blocked while worker was polling"
+    );
+}
+
+#[test]
+fn cancelled_poll_does_not_wake_the_next_wait() {
+    use std::future::Future as _;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    let _context = GLIB_CONTEXT.lock().unwrap_or_else(|err| err.into_inner());
+    let mut poller = match super::GlibPoller::new() {
+        Ok(poller) => poller,
+        Err(err) => panic!("failed to start GlibPoller: {err}"),
+    };
+    let mut armed = false;
+    for _ in 0..16 {
+        if poller.arm_next(false) == super::PollArm::Wait {
+            armed = true;
+            break;
+        }
+        unsafe {
+            super::g_main_context_iteration(std::ptr::null_mut(), 0);
+        }
+    }
+    assert!(armed, "expected GlibPoller to enter Wait state");
+
+    // An outside wake ends the wait while the worker still polls.
+    let signal = poller.wake_signal();
+    let mut cx = Context::from_waker(Waker::noop());
+    signal.wake();
+    assert_eq!(Pin::new(&mut signal.wait()).poll(&mut cx), Poll::Ready(()));
+
+    poller.begin_turn();
+    // Give a late wake from the worker time to land.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(
+        Pin::new(&mut signal.wait()).poll(&mut cx),
+        Poll::Pending,
+        "the cancelled poll left a stale wake"
     );
 }
 

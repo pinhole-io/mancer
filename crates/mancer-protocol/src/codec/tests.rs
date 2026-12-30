@@ -395,3 +395,21 @@ fn prompt_frame_decodes_and_validates_resume_user() -> Result<(), ProtocolError>
     ));
     Ok(())
 }
+
+#[test]
+fn service_set_rejects_an_unknown_restart_policy() {
+    let frame = decode_client_frame(
+        br#"{"jsonrpc":"2.0","id":4,"method":"service/set","params":{"session_id":"s1","service_id":"local/api","restart":"sometimes"}}"#,
+    );
+    assert!(!matches!(frame, ClientFrame::ServiceSet { .. }));
+    let frame = decode_client_frame(
+        br#"{"jsonrpc":"2.0","id":5,"method":"service/set","params":{"session_id":"s1","service_id":"local/api","restart":"on-failure"}}"#,
+    );
+    assert!(matches!(
+        frame,
+        ClientFrame::ServiceSet {
+            restart: crate::message::ServiceRestart::OnFailure,
+            ..
+        }
+    ));
+}

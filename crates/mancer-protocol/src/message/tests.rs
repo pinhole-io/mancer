@@ -1,6 +1,6 @@
 use super::{
-    FileChange, LogKind, LogRecord, MAX_PLAN_CONTENT, PlanStep, ServerNotice, SetupStatus,
-    ThreadRow, parse_setup_key,
+    FileChange, LogKind, LogRecord, MAX_PLAN_CONTENT, PlanStep, ServerNotice, ServiceRestart,
+    ServiceStatus, SetupStatus, ThreadRow, parse_setup_key,
 };
 
 #[test]
@@ -190,5 +190,15 @@ fn context_usage_notice_and_opened_thread_round_trip() -> Result<(), serde_json:
             cached: Some(15_104),
         })
     );
+    Ok(())
+}
+
+#[test]
+fn a_service_row_without_restart_uses_on_failure() -> Result<(), serde_json::Error> {
+    let row: ServiceStatus = serde_json::from_str(
+        r#"{"id":"local/api","name":"api","state":"running","port":41000,"on_crash":"report"}"#,
+    )?;
+    assert_eq!(row.restart, ServiceRestart::OnFailure);
+    assert_eq!(serde_json::to_value(&row)?["restart"], "on-failure");
     Ok(())
 }
