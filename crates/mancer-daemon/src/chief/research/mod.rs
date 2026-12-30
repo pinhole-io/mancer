@@ -1,9 +1,10 @@
-//! Chief `research` tool. It runs Charlotte's fixed research graph.
+//! Chief `research` tool. It runs Charlotte's topic research orchestrator.
 
 use std::sync::{Arc, Mutex as StdMutex};
 
 use charlotte::{
-    ResearchEvent, ResearchGraphWatch, ResearchPage, research_chat_options_from, run_research_graph,
+    ResearchEvent, ResearchGraphWatch, ResearchPage, TopicResearchConfig,
+    research_chat_options_from, run_topic_research_with,
 };
 use mancer_protocol::{Decision, RequestSource, ServerNotice, ToolKind, TurnSource};
 use secrecy::{ExposeSecret, SecretString};
@@ -24,6 +25,10 @@ const REPORT_CAP: usize = 16_000;
 const BRIEF_ROUNDS: u32 = 4;
 const STANDARD_ROUNDS: u32 = 20;
 const DEEP_ROUNDS: u32 = 40;
+const BRIEF_FACETS: usize = 2;
+const STANDARD_FACETS: usize = 4;
+const DEEP_FACETS: usize = 8;
+const MAX_FACETS: usize = 8;
 /// No practical cap. The tool loop stops when the model stops, or when the call is cancelled.
 const MAX_ROUNDS: u32 = u32::MAX;
 const LEVELS: &str = "brief, standard, deep, or max";
@@ -35,6 +40,8 @@ const FEED_DETAIL_CHARS: usize = 160;
 #[derive(Debug)]
 struct ResearchDepth {
     rounds: u32,
+    /// Facet width for the topic orchestrator.
+    max_facets: usize,
     /// When true, the report is returned whole.
     full_report: bool,
 }
@@ -91,7 +98,7 @@ impl ResearchSession {
     }
 }
 
-/// Run Charlotte's research graph for one Chief tool call.
+/// Run Charlotte's topic research for one Chief tool call.
 pub(super) async fn exec_research(ctx: &ChiefToolContext, args: &Value) -> Result<Value, String> {
     let query = research_query(args)?;
     let depth = research_depth(args)?;
@@ -107,12 +114,16 @@ pub(super) async fn exec_research(ctx: &ChiefToolContext, args: &Value) -> Resul
     .map_err(|err| err.to_string())?;
     options.reasoning_effort = Some("none".to_string());
     let feed = Arc::clone(&ctx.research_feed);
-    let report = run_research_graph(
+    let report = run_topic_research_with(
         &query,
         &[],
         ctx.research.cancel.clone(),
         options,
-        depth.rounds,
+        TopicResearchConfig {
+            tool_rounds: depth.rounds,
+            max_facets: depth.max_facets,
+            ..TopicResearchConfig::default()
+        },
         ResearchGraphWatch {
             on_node: |_| {},
             on_plan: |_| {},
@@ -148,29 +159,31 @@ fn research_query(args: &Value) -> Result<String, String> {
 /// `max` does not cap those rounds, and it does not cut the report.
 fn research_depth(args: &Value) -> Result<ResearchDepth, String> {
     let Some(value) = args.get("level") else {
-        return Ok(capped(STANDARD_ROUNDS));
+        return Ok(capped(STANDARD_ROUNDS, STANDARD_FACETS));
     };
     if value.is_null() {
-        return Ok(capped(STANDARD_ROUNDS));
+        return Ok(capped(STANDARD_ROUNDS, STANDARD_FACETS));
     }
     let Some(level) = value.as_str() else {
         return Err(format!("invalid `level` (expected {LEVELS})"));
     };
     match level {
-        "brief" => Ok(capped(BRIEF_ROUNDS)),
-        "standard" => Ok(capped(STANDARD_ROUNDS)),
-        "deep" => Ok(capped(DEEP_ROUNDS)),
+        "brief" => Ok(capped(BRIEF_ROUNDS, BRIEF_FACETS)),
+        "standard" => Ok(capped(STANDARD_ROUNDS, STANDARD_FACETS)),
+        "deep" => Ok(capped(DEEP_ROUNDS, DEEP_FACETS)),
         "max" => Ok(ResearchDepth {
             rounds: MAX_ROUNDS,
+            max_facets: MAX_FACETS,
             full_report: true,
         }),
         other => Err(format!("invalid `level` '{other}' (expected {LEVELS})")),
     }
 }
 
-fn capped(rounds: u32) -> ResearchDepth {
+fn capped(rounds: u32, max_facets: usize) -> ResearchDepth {
     ResearchDepth {
         rounds,
+        max_facets,
         full_report: false,
     }
 }

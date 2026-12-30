@@ -2,8 +2,9 @@ use charlotte::ResearchNode;
 use serde_json::json;
 
 use super::{
-    BRIEF_ROUNDS, DEEP_ROUNDS, FEED_CAP, MAX_ROUNDS, REPORT_CAP, ResearchEvent, ResearchLog,
-    ResearchPage, STANDARD_ROUNDS, feed_lines, finish_report, research_depth,
+    BRIEF_FACETS, BRIEF_ROUNDS, DEEP_FACETS, DEEP_ROUNDS, FEED_CAP, MAX_FACETS, MAX_ROUNDS,
+    REPORT_CAP, ResearchEvent, ResearchLog, ResearchPage, STANDARD_FACETS, STANDARD_ROUNDS,
+    feed_lines, finish_report, research_depth,
 };
 
 #[test]
@@ -12,25 +13,23 @@ fn an_omitted_level_is_standard() {
     let null =
         research_depth(&json!({ "level": null })).unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(omitted.rounds, STANDARD_ROUNDS);
+    assert_eq!(omitted.max_facets, STANDARD_FACETS);
     assert!(!omitted.full_report);
     assert_eq!(null.rounds, STANDARD_ROUNDS);
+    assert_eq!(null.max_facets, STANDARD_FACETS);
     assert!(!null.full_report);
 }
 
 #[test]
 fn the_chief_selects_brief_or_deep() {
-    assert_eq!(
-        research_depth(&json!({ "level": "brief" }))
-            .unwrap_or_else(|error| panic!("{error:?}"))
-            .rounds,
-        BRIEF_ROUNDS
-    );
-    assert_eq!(
-        research_depth(&json!({ "level": "deep" }))
-            .unwrap_or_else(|error| panic!("{error:?}"))
-            .rounds,
-        DEEP_ROUNDS
-    );
+    let brief =
+        research_depth(&json!({ "level": "brief" })).unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(brief.rounds, BRIEF_ROUNDS);
+    assert_eq!(brief.max_facets, BRIEF_FACETS);
+    let deep =
+        research_depth(&json!({ "level": "deep" })).unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(deep.rounds, DEEP_ROUNDS);
+    assert_eq!(deep.max_facets, DEEP_FACETS);
 }
 
 #[test]
@@ -38,6 +37,7 @@ fn max_does_not_cap_rounds_or_the_report() {
     let depth =
         research_depth(&json!({ "level": "max" })).unwrap_or_else(|error| panic!("{error:?}"));
     assert_eq!(depth.rounds, MAX_ROUNDS);
+    assert_eq!(depth.max_facets, MAX_FACETS);
     assert!(depth.full_report);
     let report = "x".repeat(REPORT_CAP + 8);
     let value = finish_report(&report, true);

@@ -240,7 +240,7 @@ impl Tool for ChiefTool {
                         (
                             "query",
                             prop_str(
-                                "The user's question plus the context they gave you. Charlotte returns a cited report.",
+                                "The user's question plus the context they gave you. Charlotte covers the question in facets and returns one cited report.",
                             ),
                         ),
                         (
@@ -255,7 +255,7 @@ impl Tool for ChiefTool {
                 ),
             )
             .with_description(
-                "Research a current public-web question. Pass the user's question and the context they gave you. Set level to brief, standard, deep, or max.",
+                "Research a current public-web question. Pass the user's question and the context they gave you. Charlotte investigates facets in parallel and returns one cited report. Set level to brief, standard, deep, or max.",
             ),
             ChiefToolKind::IdeasStart => ToolSpec::new(
                 "ideas_start",
