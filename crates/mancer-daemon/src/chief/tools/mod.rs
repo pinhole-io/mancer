@@ -23,8 +23,8 @@ use crate::server::approvals::{ApprovalSpec, evaluate_approval_async};
 use crate::services::{self, ServiceHost, ServiceOp};
 
 use super::ideas::{
-    exec_ideas_outcome, exec_ideas_read, exec_ideas_start, exec_ideas_topics_list,
-    exec_ideas_topics_save,
+    exec_ideas_expand, exec_ideas_followups, exec_ideas_outcome, exec_ideas_read, exec_ideas_start,
+    exec_ideas_topics_list, exec_ideas_topics_save,
 };
 use super::research::{self, ResearchFeed, ResearchSession};
 
@@ -62,6 +62,8 @@ pub(super) const CHIEF_TOOL_NAMES: &[&str] = &[
     "research",
     "ideas_start",
     "ideas_read",
+    "ideas_expand",
+    "ideas_followups",
     "ideas_outcome",
     "ideas_topics_list",
     "ideas_topics_save",
@@ -139,13 +141,15 @@ enum ChiefToolKind {
     Research,
     IdeasStart,
     IdeasRead,
+    IdeasExpand,
+    IdeasFollowups,
     IdeasOutcome,
     IdeasTopicsList,
     IdeasTopicsSave,
 }
 
 impl ChiefToolKind {
-    const ALL: [Self; 28] = [
+    const ALL: [Self; 30] = [
         Self::BotsList,
         Self::BotsStatus,
         Self::BotsCreate,
@@ -171,6 +175,8 @@ impl ChiefToolKind {
         Self::Research,
         Self::IdeasStart,
         Self::IdeasRead,
+        Self::IdeasExpand,
+        Self::IdeasFollowups,
         Self::IdeasOutcome,
         Self::IdeasTopicsList,
         Self::IdeasTopicsSave,
@@ -203,6 +209,8 @@ impl ChiefToolKind {
             Self::Research => "research",
             Self::IdeasStart => "ideas_start",
             Self::IdeasRead => "ideas_read",
+            Self::IdeasExpand => "ideas_expand",
+            Self::IdeasFollowups => "ideas_followups",
             Self::IdeasOutcome => "ideas_outcome",
             Self::IdeasTopicsList => "ideas_topics_list",
             Self::IdeasTopicsSave => "ideas_topics_save",

@@ -117,12 +117,14 @@ Click the microphone button to record on the configured input device (or system 
 
 ## Chief ideas and background runs
 
-The Chief exposes five ideas tools through `harn`'s shared `ideas` adapters:
+The Chief exposes ideas tools through `harn`'s shared `ideas` adapters:
 
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
 | `ideas_start` | `topic` (optional string), `background` (optional boolean) | Start an ideas run; omit `topic` with `background = true` to select a saved or proposed topic |
-| `ideas_read` | `run_id` (optional UUID), `limit` (optional 1–50, default 10) | Inspect one run or list recent runs |
+| `ideas_read` | `run_id` (optional UUID), `limit` (optional 1–50, default 10) | Inspect one run, including idea rows (`id`, claim, mechanism, status, sources, `parent_idea_id`) and expansion summaries, or list recent runs |
+| `ideas_expand` | `idea_id` (required UUID), `generate_followups` (optional boolean, default `false`) | Expand research on one stored idea and save the cited report; optionally start a follow-on ideas run |
+| `ideas_followups` | `idea_id` (required UUID) | Start a background ideas run that generates refinements and next mechanisms from any stored idea |
 | `ideas_outcome` | `idea_id` (required UUID), `outcome` (`confirmed`, `dismissed`, `tested_ok`, `tested_failed`), `note` (optional string) | Record outcome feedback on one idea |
 | `ideas_topics_list` | none | List saved idea topics ordered oldest `updated_at` first |
 | `ideas_topics_save` | `topic` (required string, 1–300 chars), `active` (optional boolean, default `true`) | Save an active topic or archive an existing one |

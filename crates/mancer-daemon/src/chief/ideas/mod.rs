@@ -6,7 +6,10 @@ use std::sync::Arc;
 use mancer_lua::Outcome;
 use mancer_protocol::{RequestSource, ToolKind};
 use porque::AgentScope;
-use porque::ideas::{IdeaError, IdeaMemoryReader, IdeaModelClient, IdeaStore, IdeaUserOutcome};
+use porque::ideas::{
+    IdeaError, IdeaExpansion, IdeaMemoryReader, IdeaModelClient, IdeaRecord, IdeaStore,
+    IdeaUserOutcome,
+};
 use porque::llm::LlmClient;
 use porque::memory::GoalRecord;
 use porque::storage::{PorqueMemoryStore, PostgresMemoryStore, UpsertGoal};
@@ -219,35 +222,118 @@ pub(super) fn require_saved_background_rule(
     ctx: &ChiefToolContext,
     folder: &Path,
 ) -> Result<(), String> {
+    require_saved_ideas_rule(ctx, folder, "chief.ideas.start", "ideas://start")
+}
+
+fn require_saved_ideas_rule(
+    ctx: &ChiefToolContext,
+    folder: &Path,
+    action: &str,
+    resource: &str,
+) -> Result<(), String> {
     let _ = ctx.lua.reload_if_changed();
     let spec = ApprovalSpec {
         source: RequestSource::Chief {
             thread_id: ctx.thread_id.clone(),
         },
         kind: ToolKind::Execute,
-        title: "chief.ideas.start".to_string(),
-        command: Some("chief.ideas.start".to_string()),
+        title: action.to_string(),
+        command: Some(action.to_string()),
         path: None,
         project: Some(folder.display().to_string()),
-        resource: Some("ideas://start".to_string()),
+        resource: Some(resource.to_string()),
         input: "{}".to_string(),
         requires_human: false,
     };
     let query = scoped_query(&spec, folder, Vec::new());
     match ctx.lua.decide_query(query) {
         Ok(Outcome::Allow) => Ok(()),
-        Ok(Outcome::Ask | Outcome::Deny) => Err(
-            "background ideas run stopped: a saved approval rule is required for chief.ideas.start"
-                .to_string(),
-        ),
+        Ok(Outcome::Ask | Outcome::Deny) => Err(format!(
+            "background ideas run stopped: a saved approval rule is required for {action}"
+        )),
         Err(err) => Err(format!("background ideas approval check failed: {err}")),
     }
+}
+
+async fn require_ideas_mutation(
+    ctx: &ChiefToolContext,
+    action: &str,
+    resource: &str,
+    args: &Value,
+) -> Result<(), String> {
+    let is_scheduled = ctx.thread_id.starts_with("job-");
+    if is_scheduled {
+        require_saved_ideas_rule(ctx, &ctx.folder, action, resource)
+    } else {
+        require_chief_approval(ctx, action, action, &ctx.folder, args).await
+    }
+}
+
+fn idea_rows(ideas: &[IdeaRecord]) -> Vec<Value> {
+    ideas
+        .iter()
+        .map(|idea| {
+            json!({
+                "id": idea.id,
+                "claim": idea.claim,
+                "mechanism": idea.mechanism,
+                "status": idea.status,
+                "sources": idea.sources,
+                "parent_idea_id": idea.parent_idea_id,
+                "novelty_rationale": idea.novelty_rationale,
+                "closest_match": idea.closest_match,
+                "test_status": idea.test_status,
+                "evidence": idea.evidence,
+                "is_wild": idea.is_wild,
+                "is_code": idea.is_code,
+            })
+        })
+        .collect()
+}
+
+fn expansion_summary(expansion: &IdeaExpansion) -> Value {
+    let report: String = expansion.report.chars().take(400).collect();
+    json!({
+        "id": expansion.id,
+        "idea_id": expansion.idea_id,
+        "created_at": expansion.created_at,
+        "report": report,
+        "sources": expansion.sources,
+    })
+}
+
+async fn collect_expansion_summaries(
+    store: &dyn IdeaStore,
+    ideas: &[IdeaRecord],
+) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    for idea in ideas {
+        let expansions = store
+            .list_expansions_for_idea(&AgentScope::Chief, idea.id)
+            .await
+            .map_err(|err| err.to_string())?;
+        for expansion in expansions {
+            out.push(expansion_summary(&expansion));
+        }
+    }
+    Ok(out)
 }
 
 fn require_porque(ctx: &ChiefToolContext) -> Result<&Arc<porque::AppState>, String> {
     ctx.porque
         .as_ref()
         .ok_or_else(|| "porque memory and ideas store is unavailable".to_string())
+}
+
+pub(super) async fn require_idea_in_scope(
+    store: &dyn IdeaStore,
+    idea_id: Uuid,
+) -> Result<IdeaRecord, String> {
+    match store.get_idea(&AgentScope::Chief, idea_id).await {
+        Ok(Some(idea)) => Ok(idea),
+        Ok(None) => Err(format!("idea {idea_id} not found in scope")),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 pub(super) async fn exec_ideas_start(
@@ -322,11 +408,22 @@ pub(super) async fn exec_ideas_read(ctx: &ChiefToolContext, args: &Value) -> Res
             .await
             .map_err(|err| err.to_string())?;
         return match view {
-            Some(view) => Ok(json!({
-                "ok": true,
-                "found": true,
-                "run": view,
-            })),
+            Some(view) => {
+                let ideas = state
+                    .idea_store
+                    .list_ideas_for_run(&AgentScope::Chief, run_id)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                let expansions =
+                    collect_expansion_summaries(state.idea_store.as_ref(), &ideas).await?;
+                Ok(json!({
+                    "ok": true,
+                    "found": true,
+                    "run": view,
+                    "ideas": idea_rows(&ideas),
+                    "expansions": expansions,
+                }))
+            }
             None => Ok(json!({
                 "ok": true,
                 "found": false,
@@ -392,6 +489,59 @@ pub(super) async fn exec_ideas_outcome(
         "updated": updated,
         "idea_id": idea_id.to_string(),
         "outcome": outcome.as_str(),
+    }))
+}
+
+pub(super) async fn exec_ideas_expand(
+    ctx: &ChiefToolContext,
+    args: &Value,
+) -> Result<Value, String> {
+    let raw_id = req_str(args, "idea_id", "UUID of the stored idea")?;
+    let idea_id =
+        Uuid::parse_str(&raw_id).map_err(|_| "invalid `idea_id` (expected UUID)".to_string())?;
+    let generate_followups = opt_bool(args, "generate_followups")?;
+    require_ideas_mutation(ctx, "chief.ideas.expand", "ideas://expand", args).await?;
+    let state = require_porque(ctx)?;
+    require_idea_in_scope(state.idea_store.as_ref(), idea_id).await?;
+    let engine = harn::ideas::build_ideas_engine(state)?;
+    let idea = engine
+        .start_expand_background(AgentScope::Chief, idea_id, generate_followups)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "idea_id": idea.id.to_string(),
+        "claim": idea.claim,
+        "generate_followups": generate_followups,
+        "message": "Idea expansion started in background. Call ideas_read with the idea's run_id to inspect the stored report.",
+    }))
+}
+
+pub(super) async fn exec_ideas_followups(
+    ctx: &ChiefToolContext,
+    args: &Value,
+) -> Result<Value, String> {
+    let raw_id = req_str(args, "idea_id", "UUID of the stored idea")?;
+    let idea_id =
+        Uuid::parse_str(&raw_id).map_err(|_| "invalid `idea_id` (expected UUID)".to_string())?;
+    require_ideas_mutation(ctx, "chief.ideas.followups", "ideas://followups", args).await?;
+    let state = require_porque(ctx)?;
+    require_idea_in_scope(state.idea_store.as_ref(), idea_id).await?;
+    let engine = harn::ideas::build_ideas_engine(state)?;
+    let spawned = engine
+        .start_followups(AgentScope::Chief, idea_id)
+        .await
+        .map_err(|err| err.to_string())?;
+    let run_id = spawned.run.id;
+    tokio::spawn(async move {
+        let _ = spawned.handle.await;
+    });
+    Ok(json!({
+        "ok": true,
+        "run_id": run_id.to_string(),
+        "idea_id": idea_id.to_string(),
+        "parent_idea_id": idea_id.to_string(),
+        "stage": "pending",
     }))
 }
 

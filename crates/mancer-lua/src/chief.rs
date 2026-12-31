@@ -27,6 +27,8 @@ pub const CHIEF_TOOLS: &[&str] = &[
     "research",
     "ideas_start",
     "ideas_read",
+    "ideas_expand",
+    "ideas_followups",
     "ideas_outcome",
     "ideas_topics_list",
     "ideas_topics_save",

@@ -144,6 +144,8 @@ async fn chief_tools_use_skip_policy_and_declare_required_schemas()
         ("research", &["query"]),
         ("ideas_start", &[]),
         ("ideas_read", &[]),
+        ("ideas_expand", &["idea_id"]),
+        ("ideas_followups", &["idea_id"]),
         ("ideas_outcome", &["idea_id", "outcome"]),
         ("ideas_topics_list", &[]),
         ("ideas_topics_save", &["topic"]),

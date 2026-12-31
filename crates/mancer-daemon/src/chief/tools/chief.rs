@@ -305,6 +305,41 @@ impl Tool for ChiefTool {
             .with_description(
                 "Read progress and selected ideas for one ideas run, or list recent ideas runs.",
             ),
+            ChiefToolKind::IdeasExpand => ToolSpec::new(
+                "ideas_expand",
+                tool_schema(
+                    vec![
+                        (
+                            "idea_id",
+                            prop_str("UUID of the stored idea to research more deeply."),
+                        ),
+                        (
+                            "generate_followups",
+                            json!({
+                                "type": "boolean",
+                                "description": "When true, start a follow-on ideas run after the expansion is saved. Default false."
+                            }),
+                        ),
+                    ],
+                    &["idea_id"],
+                ),
+            )
+            .with_description(
+                "Expand research on one stored idea and save the cited report. Optionally generate follow-on ideas.",
+            ),
+            ChiefToolKind::IdeasFollowups => ToolSpec::new(
+                "ideas_followups",
+                tool_schema(
+                    vec![(
+                        "idea_id",
+                        prop_str("UUID of the stored idea to generate follow-on ideas from."),
+                    )],
+                    &["idea_id"],
+                ),
+            )
+            .with_description(
+                "Start a background ideas run that generates refinements, variants, and next mechanisms from one stored idea.",
+            ),
             ChiefToolKind::IdeasOutcome => ToolSpec::new(
                 "ideas_outcome",
                 tool_schema(
@@ -408,6 +443,8 @@ impl Tool for ChiefTool {
                 ChiefToolKind::Research => research::exec_research(&self.ctx, &arguments).await,
                 ChiefToolKind::IdeasStart => exec_ideas_start(&self.ctx, &arguments).await,
                 ChiefToolKind::IdeasRead => exec_ideas_read(&self.ctx, &arguments).await,
+                ChiefToolKind::IdeasExpand => exec_ideas_expand(&self.ctx, &arguments).await,
+                ChiefToolKind::IdeasFollowups => exec_ideas_followups(&self.ctx, &arguments).await,
                 ChiefToolKind::IdeasOutcome => exec_ideas_outcome(&self.ctx, &arguments).await,
                 ChiefToolKind::IdeasTopicsList => exec_ideas_topics_list(&self.ctx).await,
                 ChiefToolKind::IdeasTopicsSave => {
